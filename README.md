@@ -80,8 +80,9 @@ Rather than reinventing established systems wheels, Schemanix builds directly up
 
 ---
 
-## 📚 Documentation
+## 📚 Documentation & Guidelines
 
+* **[GOLDEN_RULES.md](GOLDEN_RULES.md)**: **Mandatory Developer Tenets** — 7 golden rules guaranteeing cross-platform portability, zero kernel domain leakage, runtime agnosticism, and safety guardrails.
 * **[ARCHITECTURE.md](ARCHITECTURE.md)**: In-depth technical design, data structures, driver specifications, and VFS contract.
 * **[PLANNING.md](PLANNING.md)**: Phased implementation roadmap, milestone deliverables, and verification checkpoints.
 

@@ -2,6 +2,9 @@
 
 This document outlines the technical design, subsystem boundaries, data models, and driver abstractions of **Schemanix**.
 
+> [!IMPORTANT]
+> **Adherence to Golden Rules**: Every subsystem and driver design in this architecture must strictly conform to the tenets established in **[GOLDEN_RULES.md](GOLDEN_RULES.md)**. Specifically, **Rule 1 (Zero Domain Leakage)** and **Rule 2 (Strict POSIX Syscall Boundary)** guarantee that Schemanix remains a generic, portable schema operating system rather than a single-platform tool.
+
 ---
 
 ## 1. Core Architectural Model

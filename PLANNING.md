@@ -101,6 +101,9 @@ Phase 1b: Terminal UI & Modal Host ─────┘
 
 ## 🔒 Safety & Guardrail Rules
 
-1. **Destructive Command Confirmation**: By default, `rm` without `-f` must prompt for confirmation when deleting story cards or adventures.
-2. **Rate Limit Defense**: Under no circumstances should bulk operations fire unthrottled concurrent requests against the GraphQL endpoint.
-3. **Draft Safety**: Scenario updates should target draft state (`viewPublished: false`) unless explicitly instructed.
+All development must strictly adhere to **[GOLDEN_RULES.md](GOLDEN_RULES.md)**:
+1. **Zero Domain Leakage**: Core kernel and shell packages must never import or reference driver-specific entities (Rule 1).
+2. **Destructive Command Confirmation**: By default, `rm` without `-f` must prompt for confirmation when deleting story cards or adventures (Rule 7).
+3. **Rate Limit Defense**: Under no circumstances should bulk operations fire unthrottled concurrent requests against the GraphQL endpoint (Rule 6).
+4. **Universal Runtime Compatibility**: Pure JS/TS implementation runnable in browser userscripts and Node CLI without native Node dependencies in core (Rule 4).
+5. **Draft Safety**: Scenario updates should target draft state (`viewPublished: false`) unless explicitly instructed.
