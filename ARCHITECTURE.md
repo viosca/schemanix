@@ -1,156 +1,184 @@
 # Schemanix System Architecture
 
-This document outlines the technical design, subsystem boundaries, data models, and driver abstractions of **Schemanix**.
+This document outlines the monorepo package structure, subsystem boundaries, VFS contracts, shell pipeline, and driver specifications of **Schemanix**.
 
 > [!IMPORTANT]
-> **Adherence to Golden Rules**: Every subsystem and driver design in this architecture must strictly conform to the tenets established in **[GOLDEN_RULES.md](GOLDEN_RULES.md)**. Specifically, **Rule 1 (Zero Domain Leakage)** and **Rule 2 (Strict POSIX Syscall Boundary)** guarantee that Schemanix remains a generic, portable schema operating system rather than a single-platform tool.
+> **Adherence to Golden Rules**: Every subsystem and driver design in this architecture must strictly conform to **[GOLDEN_RULES.md](GOLDEN_RULES.md)**. Specifically, **Rule 1 (Zero Domain Leakage)** and **Rule 2 (Strict POSIX Syscall Boundary)** are physically enforced via isolated monorepo workspace packages.
 
 ---
 
-## 1. Core Architectural Model
+## 1. Monorepo Package Topology
 
-Schemanix models a remote Graph or GraphQL backend as a virtual POSIX operating system. The system divides into four decoupled layers:
+Schemanix is organized as a 5-package TypeScript/ESM workspace monorepo so compiler boundaries prevent domain leakage into the kernel or shell:
 
 ```
-┌────────────────────────────────────────────────────────┐
-│ Layer 1: Presentation / Terminal UI ("The Glass")      │
-│   - Xterm.js (ANSI grid, themes, cursor, input capture)│
-│   - Draggable / Resizable Window Modal Host (Browser)  │
-│   - Native TTY / Readline Interface (Node.js CLI)      │
-└───────────────────────────┬────────────────────────────┘
-                            │ Raw keystrokes & command strings
-┌───────────────────────────▼────────────────────────────┐
-│ Layer 2: Shell Interpreter & Execution Environment     │
-│   - AST Parser / Lexer (quotes, flags, environment)    │
-│   - Command Pipeline & Redirection (`|`, `>`, `<`)     │
-│   - Builtin POSIX Utilities (ls, cd, cat, grep, cp, rm)│
-│   - Process State: cwd, env ($USER, $PROMPT), history  │
-└───────────────────────────┬────────────────────────────┘
-                            │ Standard VFS Syscalls (readdir, readFile, writeFile, unlink, stat)
-┌───────────────────────────▼────────────────────────────┐
-│ Layer 3: Schemanix VFS Kernel & Caching Engine         │
-│   - In-memory Virtual Filesystem Tree                  │
-│   - Path Resolver (resolves absolute `/`, `~`, `..`)   │
-│   - Inode / Entry Cache (LRU cache with TTL)           │
-│   - Mount Manager (mounts drivers at designated paths) │
-│   - Mutation Queue & Rate Limiter                      │
-└───────────────────────────┬────────────────────────────┘
-                            │ Domain Operations (fetchEntities, queryNode, mutateNode)
-┌───────────────────────────▼────────────────────────────┐
-│ Layer 4: Schema Drivers                                │
-│   - AID Driver (`aid-driver` for AI Dungeon GraphQL)   │
-│   - Future: Generic GraphQL Driver, GitHub Driver      │
-└────────────────────────────────────────────────────────┘
+schemanix/
+├── packages/
+│   ├── core/                  # @schemanix/core — VFS Kernel, Inode Cache, Mounts, Rate Limiter, Transports
+│   ├── shell/                 # @schemanix/shell — Pluggable Shell IR, AST Adapters, picomatch, aid-getopt, Builtins
+│   ├── driver-aid/            # @schemanix/driver-aid — AI Dungeon GraphQL Schema Driver + js-yaml Serializer
+│   ├── cli/                   # @schemanix/cli — Node.js Terminal REPL, Host LocalFS Mount, Token/Env Auth
+│   └── web/                   # @schemanix/web — Xterm.js UI, Scoped Modal Host, Key-Trap, Browser FSA Mount
+├── GOLDEN_RULES.md
+├── ARCHITECTURE.md
+├── PLANNING.md
+└── package.json               # NPM Workspaces root
 ```
 
 ---
 
-## 2. Layer Details
+## 2. Four-Layer Architectural Model
 
-### Layer 1: Terminal Display
-* **Engine**: `@xterm/xterm` (v5+).
-* **Addons**:
-  * `@xterm/addon-fit`: Dynamically resizes terminal columns/rows when modal is dragged or resized.
-  * `@xterm/addon-web-links`: Makes URLs clickable.
-* **Themes**: Styled to inherit AID game theme accents (amber, electric cyan, oled black).
+Schemanix models any structured remote Graph or REST backend as a virtual POSIX operating system across four decoupled layers:
 
-### Layer 2: Shell Interpreter
-* **Engine**: Virtual Bash interpreter (leveraging `just-bash` or custom POSIX lexer).
-* **Responsibilities**:
-  * Lexing and tokenizing user input.
-  * Resolving glob patterns (e.g. `rm *.yaml`, `ls cards/Molly*`).
-  * Handling pipes (e.g. `cat memory.txt | grep "Dragon"`).
-  * Maintaining current working directory (`cwd`) state.
+```
+┌──────────────────────────────────────────────────────────────────┐
+│ Layer 1: Presentation / Terminal UI ("The Glass")                │
+│   - Browser (@schemanix/web): Xterm.js + FitAddon + Scoped Modal │
+│   - Desktop (@schemanix/cli): Node TTY / Readline REPL           │
+└────────────────────────────────┬─────────────────────────────────┘
+                                 │ Keystrokes, Signals (Ctrl+C AbortSignal), ANSI stdout/stderr
+┌────────────────────────────────▼─────────────────────────────────┐
+│ Layer 2: Shell Interpreter (@schemanix/shell)                    │
+│   - Pluggable ShellParser Adapter ➔ Normalized Shell IR          │
+│     • Default: UnbashParser (`unbash`, 0-dep POSIX/Bash AST)     │
+│     • Future Lite Adapters: `shell-quote` or Custom Tokenizer    │
+│   - Globbing (`picomatch`) & Option Parsing (`aid-getopt` POSIX) │
+│   - Async Pipeline Executor (`|`, `>`, `>>`, `&&`, `||`, `;`)    │
+│   - Builtins: pwd, cd, ls, cat, grep, cp, mv, rm, ln, echo, edit │
+└────────────────────────────────┬─────────────────────────────────┘
+                                 │ Standard Async VFS Syscalls
+┌────────────────────────────────▼─────────────────────────────────┐
+│ Layer 3: Schemanix VFS Kernel (@schemanix/core)                  │
+│   - Mount Registry (mounts schema drivers & `/local` host FS)    │
+│   - Path & Symlink Resolver (`/`, `~`, `..`, `lstat`/`readlink`) │
+│   - Inode Map (`virtualPath ➔ backendId`) & LRU Cache with TTL   │
+│   - Token-Bucket Rate Limiter & Abortable Mutation Queue         │
+└────────────────────────────────┬─────────────────────────────────┘
+                                 │ Pluggable HttpTransport / GraphQLTransport
+┌────────────────────────────────▼─────────────────────────────────┐
+│ Layer 4: Schema & Host Drivers                                   │
+│   - `@schemanix/driver-aid` (AI Dungeon GraphQL)                 │
+│   - Host `/local` Driver (Node `node:fs` / Browser FSA Picker)   │
+│   - Future: `@schemanix/driver-github`, `@schemanix/driver-wiki` │
+└──────────────────────────────────────────────────────────────────┘
+```
 
-### Layer 3: The Schemanix VFS Kernel
-The VFS Kernel exposes the standard filesystem syscall contract:
+---
+
+## 3. Layer Specifications
+
+### Layer 1: Terminal Display & Browser Isolation (`@schemanix/web` & `@schemanix/cli`)
+* **Engine**: `@xterm/xterm` (v5+) with `@xterm/addon-fit` and `@xterm/addon-web-links`.
+* **Browser Userscript Safeguards**:
+  * **CSS Encapsulation**: Bundles and scopes `xterm.css` (via Shadow DOM or scoped `GM_addStyle`) so Xterm's hidden helper `<textarea>` and character cell metrics never break on host pages.
+  * **Keyboard Event Trapping**: Captures `keydown`/`keypress`/`keyup` inside the modal (`e.stopPropagation()`) while terminal focus is active so typing commands, `Backspace`, `Escape`, or `Enter` never leaks into AI Dungeon's React hotkeys or story input box.
+  * **Lazy Initialization**: Deferred DOM/canvas instantiation until first hotkey invocation (``Alt+Ctrl+` ``).
+
+### Layer 2: Pluggable Shell Interpreter (`@schemanix/shell`)
+* **Swappable Parser Boundary**:
+  ```typescript
+  export interface ShellParser {
+    parse(commandLine: string): ShellStatement[];
+  }
+  ```
+  All builtins, glob expansion, redirection, and pipeline execution consume Schemanix's lightweight **Shell IR** (`ShellStatement` ➔ `ShellPipeline` ➔ `ShellCommand`), decoupling the shell from any single parser library:
+  * **Primary Parser**: `UnbashParser` wrapping **`unbash`** (pure ESM, zero dependencies, ~30 KB minified).
+  * **Alternative Lite Slots**: Easy ~100-line drop-in adapters for `shell-quote` or a custom micro-lexer if ultra-minimal builds are desired later.
+* **Globbing**: **`picomatch`** (zero dependencies) expands `*`, `?`, `[...]`, and `{a,b}` against cached `readdir()` entries.
+* **Flag Parsing**: **`aid-getopt`** invoked with opt-in **`{ mode: "posix" }`** (enabling clustered short flags like `ls -la` and `rm -rf`, strict `--long` options, and literal `.` / `..` path operands without touching `aid-getopt`'s default `"aid"` mode used by `Entity-Cards` and `Inner-Entity`).
+
+### Layer 3: The Schemanix VFS Kernel (`@schemanix/core`)
+Exposes the async POSIX-like syscall contract:
 
 ```typescript
-interface SchemanixFileSystem {
-  stat(path: string): Promise<VFSStat>;
-  readdir(path: string): Promise<string[]>;
-  readFile(path: string, encoding?: string): Promise<string | Uint8Array>;
-  writeFile(path: string, content: string | Uint8Array): Promise<void>;
-  unlink(path: string): Promise<void>;
-  mkdir(path: string): Promise<void>;
-  rmdir(path: string): Promise<void>;
+export interface SchemanixFileSystem {
+  stat(path: string, signal?: AbortSignal): Promise<VFSStat>;
+  lstat(path: string, signal?: AbortSignal): Promise<VFSStat>;
+  readdir(path: string, signal?: AbortSignal): Promise<VFSDirEntry[]>;
+  readFile(path: string, encoding?: BufferEncoding, signal?: AbortSignal): Promise<string | Uint8Array>;
+  writeFile(path: string, content: string | Uint8Array, signal?: AbortSignal): Promise<void>;
+  rename(oldPath: string, newPath: string, signal?: AbortSignal): Promise<void>;
+  unlink(path: string, signal?: AbortSignal): Promise<void>;
+  mkdir(path: string, signal?: AbortSignal): Promise<void>;
+  rmdir(path: string, signal?: AbortSignal): Promise<void>;
+  symlink(target: string, linkPath: string, signal?: AbortSignal): Promise<void>;
+  readlink(linkPath: string, signal?: AbortSignal): Promise<string>;
 }
 ```
 
-#### Inode Cache & Rate Limiting:
-* Graph APIs often impose strict rate limits. The kernel maintains an in-memory cache:
-  * Directory listings have a configurable TTL (e.g., 30 seconds).
-  * Explicit mutations (`writeFile`, `unlink`) immediately invalidate corresponding cache entries.
-  * Bulk operations (`cp -r`) pass through a token-bucket rate limiter (e.g., maximum 5 concurrent GraphQL mutations).
+* **Atomic `rename()`**: Prevents `mv` from degrading into destructive `writeFile` + `unlink` pairs, preserving remote database IDs, creation timestamps, and halving mutation calls.
+* **Symlink Awareness (`lstat` / `readlink`)**: Powers dynamic pointers (`/adventures/active`) and Gmail-style virtual label/type views (`/cards/by-type/Person/Molly.yaml`).
+* **Inode Cache & Rate Limiting**:
+  * Shallow `readdir()` listings are cached with configurable TTL; mutations (`writeFile`, `rename`, `unlink`) immediately invalidate affected cache keys.
+  * Batch operations pass through a token-bucket rate limiter (e.g., max 5 requests/sec) wired to `AbortSignal` (`Ctrl+C`).
 
 ---
 
-## 3. Reference Implementation: The AI Dungeon Schema Driver (`aid-driver`)
+## 4. Reference Implementation: AI Dungeon Schema Driver (`@schemanix/driver-aid`)
 
-The first production driver maps AI Dungeon's production GraphQL schema into the Schemanix VFS.
+Maps AI Dungeon's flat relational GraphQL backend (`https://api.aidungeon.com/graphql`) into a virtual POSIX tree.
 
-### Virtual Directory Layout:
+### Virtual Directory Layout
 ```
 /
 ├── adventures/
-│   ├── [active] -> symlink to current adventure
-│   ├── PPAY-feOMK7X-she-chose-you/
-│   │   ├── cards/
-│   │   │   ├── Molly.yaml
-│   │   │   ├── High_Keep.yaml
-│   │   │   └── Sword_of_Dawn.yaml
-│   │   ├── context/
-│   │   │   ├── memory.txt
-│   │   │   ├── authors_note.txt
-│   │   │   └── instructions.txt
-│   │   ├── scripts/
-│   │   │   └── adventureScripts.json
-│   │   ├── state/
-│   │   │   └── gameState.json
-│   │   └── history.log
-│   └── tLJwChUc2IK_-mixy-and-susan/
-│       └── ...
+│   ├── active -> /adventures/She_Chose_You--PPAY-feOMK7X
+│   ├── trash/                                  # Soft-deleted adventures (deletedAt != null)
+│   ├── by-tag/
+│   │   └── fantasy/                            # Symlinks to matching adventures
+│   └── She_Chose_You--PPAY-feOMK7X/            # Addressable by full slug OR raw shortId
+│       ├── cards/
+│       │   ├── Molly.yaml
+│       │   ├── Guard.yaml
+│       │   ├── Guard__2.yaml                   # Deterministic duplicate-title disambiguation
+│       │   ├── pinned/                         # Virtual symlink view (isPinned == true)
+│       │   └── by-type/
+│       │       └── Person/
+│       │           └── Molly.yaml -> ../../Molly.yaml
+│       ├── context/
+│       │   ├── memory.txt                      # adventure.memory (Plot Essentials)
+│       │   ├── authors_note.txt                # adventure.authorsNote
+│       │   └── instructions.txt                # adventure.instructions
+│       ├── scripts/
+│       │   └── attached_scripts.json           # adventureScripts (enabled/disabled module toggles)
+│       ├── state/
+│       │   └── gameState.json
+│       └── history.log                         # Formatted adventure.actionWindow
 ├── scenarios/
-│   ├── fantasy-core/
-│   │   ├── prompt.txt
-│   │   ├── cards/
-│   │   └── scripts/
-│   │       ├── sharedLibrary.js
-│   │       ├── onInput.js
-│   │       ├── onModelContext.js
-│   │       └── onOutput.js
-└── user/
-    ├── profile.json
-    └── settings.json
+│   └── Fantasy_Core--s8K2mLp9/                 # Defaults to draft state (viewPublished: false)
+│       ├── prompt.txt                          # scenario.state.prompt
+│       ├── context/
+│       │   ├── plot_essentials.txt             # scenario.state.plotEssentials
+│       │   ├── authors_note.txt                # scenario.state.authorsNote
+│       │   └── instructions.txt                # scenario.state.instructions
+│       ├── cards/
+│       └── scripts/                            # Editable QuickJS scenario hook source files
+│           ├── sharedLibrary.js
+│           ├── onInput.js
+│           ├── onModelContext.js
+│           └── onOutput.js
+├── user/
+│   ├── profile.json
+│   └── settings.json
+└── local/                                      # Host Bridge Mount (Node fs OR Browser Directory Picker)
 ```
 
-### Syscall to GraphQL Mapping Table:
-
-| Virtual Path | Syscall | GraphQL Operation | Backend Mapping |
-| :--- | :--- | :--- | :--- |
-| `/adventures/` | `readdir()` | `query SearchMyContent` | `search(input: { isCurrentUser: true, contentType: "adventure" })` |
-| `/adventures/:id` | `stat()` | `query GetGameplayAdventure` | `adventure(shortId: $shortId)` |
-| `.../cards/` | `readdir()` | `query GetStoryCards` | `adventure.storyCards.map(c => sanitize(c.title) + ".yaml")` |
-| `.../cards/:name.yaml` | `readFile()` | `query GetStoryCards` | Formats `title`, `type`, `keys`, `value`, `isPinned` as YAML/prose |
-| `.../cards/:name.yaml` | `writeFile()` | `mutation UpdateStoryCard` | Parses YAML/prose and commits `updateStoryCard(input: ...)` |
-| `.../cards/:name.yaml` | `unlink()` | `mutation DeleteStoryCard` | Commits `deleteStoryCard(input: ...)` |
-| `.../context/memory.txt` | `readFile()` | `query GetGameplayAdventure` | Returns `adventure.memory` |
-| `.../context/memory.txt` | `writeFile()`| `mutation UpdateAdventure` | Commits updated `memory` |
-| `.../scripts/sharedLibrary.js` | `readFile()` | `query GetScenarioDetails` | Returns `scenario.state.scripts.sharedLibrary` |
-| `.../scripts/sharedLibrary.js` | `writeFile()`| `mutation UpdateScenarioScripts`| Commits updated code to scenario |
+### Key Driver Safeguards & Gotcha Protections
+1. **Required GraphQL Headers**: Dispatches `operationName` both in JSON body and `x-gql-operation-name` HTTP header.
+2. **Hard-Blocked Public Publishing**: Mirrors `aid-connector`'s safety guard—`publishScenario` is strictly blocked unless an explicit `--publish-force` intent is invoked; all scenario reads/writes default to `viewPublished: false` (draft state).
+3. **Collision-Safe Card Identity**: Serializes `id` alongside `title`, `type`, `keys`, `value`, `description`, and `isPinned` via **`js-yaml`**, backed by the driver's `filename ➔ card.id` Inode Map so renaming a card or editing duplicate-titled cards always mutates the exact GraphQL `StoryCard.id`.
+4. **Live Browser UI Cache Coordination**: When mutating `/adventures/active` inside `@schemanix/web`, AI Dungeon's React/Apollo client holds its own in-memory cache. Phase 4 includes hooks to notify the user if native editor drawers are open or trigger cache refresh/re-sync cleanly.
 
 ---
 
-## 4. Multi-Target Deployment Strategy
+## 5. Multi-Target Deployment & Host Local Sync
 
-Schemanix is authored as a single TypeScript/ESM codebase that compiles into two distributions:
-
-### Target A: `schemanix-web` (Embedded Browser Bundle)
-* Bundled into a standalone userscript module or directly consumed by `AID-QoL-Tool`.
-* Uses browser `fetch` with the active Firebase Bearer token extracted from IndexedDB.
-* Renders into an AID-native styled DOM modal powered by Xterm.js.
-
-### Target B: `schemanix-cli` (Node.js Desktop Binary)
-* Installed globally (`npm install -g schemanix` or run via `npx snx`).
-* Reads authentication from `.env` or local credential store.
-* Can pipe output directly to host OS tools (e.g. `snx cat /adventures/active/cards/Molly.yaml > ./local_molly.yaml`).
+1. **`@schemanix/web` (Embedded Browser Bundle — ~260–320 KB minified, ~80 KB gzipped)**:
+   * Consumed by `AID-QoL-Tool` (e.g., via git submodule `submodules/schemanix` or `@require` single-file bundle).
+   * Acquires Firebase bearer token from `DevBridgeModule` / IndexedDB.
+   * Mounts `/local` via Chromium's **File System Access API (`window.showDirectoryPicker()`)**, with automatic fallback to `.zip`/`.yaml` blob download & drag-and-drop import on browsers without FSA support.
+2. **`@schemanix/cli` (Node.js Desktop Binary)**:
+   * Executable as `schemanix` or `snx`.
+   * Reads auth from `AID_TOKEN` / `.env` / `~/.config/schemanix/auth.json` (compatible with `aid-connector` credentials).
+   * Mounts a designated local host directory at `/local` via `node:fs` so standard `cp -r /adventures/active/cards/* /local/backup/` works out of the box.
