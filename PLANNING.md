@@ -16,7 +16,7 @@ Phase 1b: Terminal UI & Modal Host ─────┘
 
 ## 🎯 Phase Breakdown
 
-### Phase 1: Read-Only VFS & Shell MVP (Days 1–5)
+### Phase 1: Read-Only VFS & Shell MVP (Working Session 1)
 *Goal: Create an interactive shell that can browse, navigate, and inspect adventures, scenarios, and story cards.*
 
 - [ ] **Milestone 1.1: Core VFS Abstraction & Inode Cache**
@@ -41,13 +41,15 @@ Phase 1b: Terminal UI & Modal Host ─────┘
 
 ---
 
-### Phase 2: Mutation Engine & Card Management (Days 6–9)
+### Phase 2: Mutation Engine & Card Management (Working Session 2)
 *Goal: Support full create, update, and delete operations across story cards, context, and adventure attributes.*
 
-- [ ] **Milestone 2.1: Card Mutation Syscalls**
-  - Implement `writeFile` on `.../cards/:name.yaml` ➔ invokes `updateStoryCard`.
-  - Implement `unlink` on `.../cards/:name.yaml` ➔ invokes `deleteStoryCard`.
-  - Auto-generate card structure from YAML header (`Title`, `Type`, `Keys`, `Value`).
+- [ ] **Milestone 2.1: Card Mutation Syscalls & YAML Integration**
+  - Integrate **`js-yaml`** for lightweight, zero-dependency Card ⟷ YAML bidirectional conversion (`load` / `dump`).
+  - Support dual-environment loading (Node `require('js-yaml')` and browser `window.jsyaml`).
+  - Implement `writeFile` on `.../cards/:name.yaml` ➔ parses YAML and commits `updateStoryCard`.
+  - Implement `unlink` on `.../cards/:name.yaml` ➔ commits `deleteStoryCard`.
+  - Auto-generate card structure from YAML header (`Title`, `Type`, `Keys`, `Value`, `isPinned`).
 - [ ] **Milestone 2.2: Context & Text Editing**
   - Implement `writeFile` on `.../context/memory.txt`.
   - Implement `writeFile` on `.../context/authors_note.txt`.
@@ -62,7 +64,7 @@ Phase 1b: Terminal UI & Modal Host ─────┘
 
 ---
 
-### Phase 3: Bulk Operations, SCP & Local Sync (Days 10–13)
+### Phase 3: Bulk Operations, SCP & Local Sync (Working Session 3)
 *Goal: High-productivity power-user workflows: cross-adventure cloning, batch migrations, and local backups.*
 
 - [ ] **Milestone 3.1: Token-Bucket Rate Limiter & Concurrency Pool**
@@ -80,7 +82,7 @@ Phase 1b: Terminal UI & Modal Host ─────┘
 
 ---
 
-### Phase 4: Frontend UI & QoL Tool Integration (Days 14–16)
+### Phase 4: Frontend UI & QoL Tool Integration (Working Session 4)
 *Goal: Seamless integration into the AI Dungeon browser client via AID-QoL-Tool.*
 
 - [ ] **Milestone 4.1: Xterm.js Browser Bundle**
