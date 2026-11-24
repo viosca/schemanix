@@ -1,0 +1,25 @@
+{
+  "name": "schemanix",
+  "version": "0.1.0",
+  "description": "Schema-Native Virtual Operating System & POSIX Filesystem over Graph APIs",
+  "main": "src/index.js",
+  "bin": {
+    "schemanix": "./bin/schemanix.js",
+    "snx": "./bin/schemanix.js"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [
+    "graphql",
+    "vfs",
+    "virtual-filesystem",
+    "shell",
+    "posix",
+    "ai-dungeon",
+    "operating-system",
+    "schema"
+  ],
+  "author": "Randy Viosca",
+  "license": "MIT"
+}

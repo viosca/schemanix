@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+.npm/
+
+# Build and dist
+dist/
+build/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Environment and secrets
+.env
+.env.local
+
+# Editor directories and files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Operating System artifacts
+.DS_Store
+Thumbs.db
