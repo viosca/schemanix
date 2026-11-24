@@ -21,7 +21,7 @@
     "@schemanix/shell": "*"
   },
   "scripts": {
-    "build": "tsup src/index.ts src/bin.ts --format esm --dts src/index.ts --clean"
+    "build": "tsup"
   },
   "license": "MIT"
 }

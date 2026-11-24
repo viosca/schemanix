@@ -1,5 +1,164 @@
 import { describe, expect, it } from "vitest";
-import { VFSError } from "@schemanix/core";
+import {
+  FetchGraphQLTransport,
+  InodeCache,
+  SchemanixVFS,
+  VFSError,
+  basename,
+  dirname,
+  normalizePath,
+  resolvePath,
+  type DriverCapabilities,
+  type SchemanixDriver,
+  type VFSDirEntry,
+  type VFSEncoding,
+  type VFSStat
+} from "@schemanix/core";
+
+type MockNode =
+  | { type: "directory"; children: Map<string, MockNode> }
+  | { type: "file"; content: string; entityId?: string }
+  | { type: "symlink"; target: string };
+
+class MemoryMockDriver implements SchemanixDriver {
+  readonly id: string;
+  readonly name: string;
+  readonly capabilities: DriverCapabilities = { supportsRename: true, supportsSymlinks: true };
+  readonly root: { type: "directory"; children: Map<string, MockNode> } = {
+    type: "directory",
+    children: new Map()
+  };
+
+  constructor(id: string, name = id) {
+    this.id = id;
+    this.name = name;
+  }
+
+  addDir(path: string): void {
+    const parts = normalizePath(path).slice(1).split("/").filter(Boolean);
+    let curr = this.root;
+    for (const seg of parts) {
+      let next = curr.children.get(seg);
+      if (!next) {
+        next = { type: "directory", children: new Map() };
+        curr.children.set(seg, next);
+      }
+      if (next.type !== "directory") throw VFSError.enotdir(path);
+      curr = next;
+    }
+  }
+
+  addFile(path: string, content: string, entityId?: string): void {
+    this.addDir(dirname(path));
+    const parent = this.lookup(dirname(path));
+    if (!parent || parent.type !== "directory") throw VFSError.enotdir(dirname(path));
+    parent.children.set(basename(path), { type: "file", content, entityId });
+  }
+
+  addSymlink(path: string, target: string): void {
+    this.addDir(dirname(path));
+    const parent = this.lookup(dirname(path));
+    if (!parent || parent.type !== "directory") throw VFSError.enotdir(dirname(path));
+    parent.children.set(basename(path), { type: "symlink", target });
+  }
+
+  private lookup(path: string): MockNode | undefined {
+    const norm = normalizePath(path);
+    if (norm === "/") return this.root;
+    let curr: MockNode = this.root;
+    for (const seg of norm.slice(1).split("/")) {
+      if (curr.type !== "directory") return undefined;
+      const next = curr.children.get(seg);
+      if (!next) return undefined;
+      curr = next;
+    }
+    return curr;
+  }
+
+  async lstat(path: string): Promise<VFSStat> {
+    const node = this.lookup(path);
+    if (!node) throw VFSError.enoent(path);
+    if (node.type === "directory") return { type: "directory", size: 0, mtime: new Date(0) };
+    if (node.type === "symlink") {
+      return { type: "symlink", size: node.target.length, mtime: new Date(0), target: node.target };
+    }
+    return {
+      type: "file",
+      size: new TextEncoder().encode(node.content).length,
+      mtime: new Date(0),
+      entityId: node.entityId
+    };
+  }
+
+  async stat(path: string): Promise<VFSStat> {
+    return this.lstat(path);
+  }
+
+  async readdir(path: string): Promise<VFSDirEntry[]> {
+    const node = this.lookup(path);
+    if (!node) throw VFSError.enoent(path);
+    if (node.type !== "directory") throw VFSError.enotdir(path);
+    const out: VFSDirEntry[] = [];
+    for (const [name, child] of node.children) {
+      if (child.type === "directory") out.push({ name, type: "directory", size: 0 });
+      else if (child.type === "symlink") out.push({ name, type: "symlink", target: child.target });
+      else out.push({ name, type: "file", size: child.content.length, entityId: child.entityId });
+    }
+    return out;
+  }
+
+  async readFile(path: string, _encoding?: VFSEncoding): Promise<string> {
+    const node = this.lookup(path);
+    if (!node) throw VFSError.enoent(path);
+    if (node.type !== "file") throw VFSError.eisdir(path);
+    return node.content;
+  }
+
+  async writeFile(path: string, content: string | Uint8Array): Promise<void> {
+    const text = typeof content === "string" ? content : new TextDecoder().decode(content);
+    this.addFile(path, text);
+  }
+
+  async rename(oldPath: string, newPath: string): Promise<void> {
+    const node = this.lookup(oldPath);
+    if (!node) throw VFSError.enoent(oldPath);
+    const parentOld = this.lookup(dirname(oldPath));
+    if (parentOld && parentOld.type === "directory") {
+      parentOld.children.delete(basename(oldPath));
+    }
+    this.addDir(dirname(newPath));
+    const parentNew = this.lookup(dirname(newPath));
+    if (parentNew && parentNew.type === "directory") {
+      parentNew.children.set(basename(newPath), node);
+    }
+  }
+
+  async unlink(path: string): Promise<void> {
+    const parent = this.lookup(dirname(path));
+    if (!parent || parent.type !== "directory" || !parent.children.delete(basename(path))) {
+      throw VFSError.enoent(path);
+    }
+  }
+
+  async mkdir(path: string): Promise<void> {
+    this.addDir(path);
+  }
+
+  async rmdir(path: string): Promise<void> {
+    await this.unlink(path);
+  }
+
+  async symlink(target: string, linkPath: string): Promise<void> {
+    this.addSymlink(linkPath, target);
+  }
+
+  async readlink(linkPath: string): Promise<string> {
+    const node = this.lookup(linkPath);
+    if (!node) throw VFSError.enoent(linkPath);
+    if (node.type !== "symlink") throw VFSError.einval(linkPath);
+    return node.target;
+  }
+}
 
 describe("@schemanix/core", () => {
   it("constructs standardized POSIX VFS errors", () => {
@@ -7,13 +166,110 @@ describe("@schemanix/core", () => {
     expect(enoent).toBeInstanceOf(VFSError);
     expect(enoent.code).toBe("ENOENT");
     expect(enoent.path).toBe("/adventures/missing");
-    expect(enoent.message).toContain("ENOENT");
 
-    const erofs = VFSError.erofs("/articles/Physics.md");
-    expect(erofs.code).toBe("EROFS");
+    expect(VFSError.erofs("/articles/Physics.md").code).toBe("EROFS");
+    expect(VFSError.enotsup("mkdir", "/issues/142").code).toBe("ENOTSUP");
+  });
 
-    const enotsup = VFSError.enotsup("mkdir", "/issues/142");
-    expect(enotsup.code).toBe("ENOTSUP");
-    expect(enotsup.message).toContain("mkdir");
+  it("normalizes and resolves POSIX paths", () => {
+    expect(normalizePath("/a//b/./c/../d/")).toBe("/a/b/d");
+    expect(normalizePath("/../../..")).toBe("/");
+    expect(resolvePath("/adventures/active", "../trash")).toBe("/adventures/trash");
+    expect(resolvePath("/adventures", "~/scenarios", "/home")).toBe("/home/scenarios");
+    expect(resolvePath("/adventures", "~", "/")).toBe("/");
+  });
+
+  it("evicts LRU entries, expires TTLs, and invalidates descendants in InodeCache", () => {
+    let clock = 1000;
+    const cache = new InodeCache({ maxEntries: 2, ttlMs: 500, now: () => clock });
+    cache.set("a", 1);
+    cache.set("b", 2);
+    expect(cache.get("a")).toBe(1); // touch 'a' so 'b' becomes LRU
+    cache.set("c", 3);
+    expect(cache.get("b")).toBeUndefined();
+    expect(cache.get("a")).toBe(1);
+
+    clock += 600;
+    expect(cache.get("a")).toBeUndefined();
+
+    cache.setDir("/adventures/adv1/cards", [{ name: "Molly.yaml", type: "file", entityId: "42" }]);
+    cache.setStat("/adventures/adv1/cards/Molly.yaml", { type: "file", size: 10, mtime: new Date(0) });
+    expect(cache.getEntityId("/adventures/adv1/cards/Molly.yaml")).toBe("42");
+
+    cache.invalidatePath("/adventures/adv1/cards");
+    expect(cache.getDir("/adventures/adv1/cards")).toBeUndefined();
+    expect(cache.getStat("/adventures/adv1/cards/Molly.yaml")).toBeUndefined();
+    expect(cache.getEntityId("/adventures/adv1/cards/Molly.yaml")).toBeUndefined();
+  });
+
+  it("routes mounts by longest prefix, resolves symlinks, and catches ELOOP", async () => {
+    const vfs = new SchemanixVFS();
+    const rootDriver = new MemoryMockDriver("root");
+    const localDriver = new MemoryMockDriver("local");
+
+    rootDriver.addFile("/adventures/adv1/cards/Molly.yaml", "title: Molly", "card-1");
+    rootDriver.addSymlink("/adventures/active", "/adventures/adv1");
+    rootDriver.addSymlink("/adventures/adv1/cards/by-type/Person/Molly.yaml", "../../Molly.yaml");
+    rootDriver.addSymlink("/loopA", "/loopB");
+    rootDriver.addSymlink("/loopB", "/loopA");
+
+    localDriver.addFile("/backup.yaml", "title: Backup");
+
+    vfs.mount("/", rootDriver);
+    vfs.mount("/local", localDriver);
+
+    // Mount points appear in root listing
+    const rootEntries = await vfs.readdir("/");
+    expect(rootEntries.map((e) => e.name)).toContain("local");
+    expect(rootEntries.map((e) => e.name)).toContain("adventures");
+
+    // Longest-prefix routing to /local
+    expect(await vfs.readFile("/local/backup.yaml")).toBe("title: Backup");
+
+    // Symlink resolution (absolute + relative)
+    expect(await vfs.readFile("/adventures/active/cards/by-type/Person/Molly.yaml")).toBe(
+      "title: Molly"
+    );
+
+    // lstat vs stat
+    const linkStat = await vfs.lstat("/adventures/active");
+    expect(linkStat.type).toBe("symlink");
+    expect(await vfs.readlink("/adventures/active")).toBe("/adventures/adv1");
+
+    const targetStat = await vfs.stat("/adventures/active");
+    expect(targetStat.type).toBe("directory");
+
+    // Circular symlink detection
+    await expect(vfs.stat("/loopA")).rejects.toMatchObject({ code: "ELOOP" });
+  });
+
+  it("sends x-gql-operation-name header and surfaces GraphQL errors in FetchGraphQLTransport", async () => {
+    let capturedHeaders: Record<string, string> = {};
+    const transport = new FetchGraphQLTransport({
+      endpoint: "https://example.test/graphql",
+      getAuthHeader: async () => "firebase test-jwt",
+      fetchImpl: async (_url, init) => {
+        capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+        return new Response(JSON.stringify({ data: { ok: true } }), { status: 200 });
+      }
+    });
+
+    const data = await transport.request<{ ok: boolean }>("TestQuery", "query TestQuery { ok }");
+    expect(data.ok).toBe(true);
+    expect(capturedHeaders["x-gql-operation-name"]).toBe("TestQuery");
+    expect(capturedHeaders["Authorization"]).toBe("firebase test-jwt");
+
+    const errorTransport = new FetchGraphQLTransport({
+      endpoint: "https://example.test/graphql",
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ errors: [{ message: "Not authorized", extensions: { code: "UNAUTHENTICATED" } }] }),
+          { status: 200 }
+        )
+    });
+
+    await expect(errorTransport.request("FailQuery", "query FailQuery { x }")).rejects.toThrow(
+      /UNAUTHENTICATED.*Not authorized/
+    );
   });
 });

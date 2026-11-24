@@ -20,7 +20,7 @@
     "@xterm/xterm": "^5.5.0"
   },
   "scripts": {
-    "build": "tsup src/index.ts --format esm,iife --global-name SchemanixWeb --dts --clean"
+    "build": "tsup"
   },
   "license": "MIT"
 }

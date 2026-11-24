@@ -1,4 +1,4 @@
-import AIDGetopt, { type GetoptResult, type GetoptSpec } from "aid-getopt";
+import AIDGetopt, { type GetoptOptions, type GetoptResult, type GetoptSpec } from "aid-getopt";
 import picomatch from "picomatch";
 import {
   parse as unbashParse,
@@ -8,8 +8,14 @@ import {
   type Pipeline,
   type PipelineNode,
   type Redirect,
-  type Redirection
+  type Redirection,
+  type Word,
+  type WordPart
 } from "unbash";
+
+export * from "./expand.js";
+export * from "./builtins.js";
+export * from "./session.js";
 
 export type ShellLogicalOp = "&&" | "||" | ";";
 
@@ -21,9 +27,25 @@ export interface ShellRedirect {
   fd?: number;
 }
 
+export interface ShellWordSegment {
+  value: string;
+  quoted: "none" | "single" | "double";
+  hasGlob: boolean;
+}
+
+export interface ShellWord {
+  text: string;
+  value: string;
+  singleQuoted: boolean;
+  doubleQuoted: boolean;
+  hasUnquotedGlob: boolean;
+  segments: ShellWordSegment[];
+}
+
 export interface ShellCommand {
   name: string;
   args: string[];
+  words?: ShellWord[];
   redirects: ShellRedirect[];
 }
 
@@ -55,19 +77,85 @@ function mapRedirect(redir: Redirection): ShellRedirect | null {
   };
 }
 
+function partToSegments(part: WordPart): ShellWordSegment[] {
+  switch (part.type) {
+    case "Literal":
+      return [{ value: part.value, quoted: "none", hasGlob: false }];
+    case "Glob":
+    case "ExtendedGlob":
+    case "BraceExpansion":
+      return [{ value: part.text, quoted: "none", hasGlob: true }];
+    case "SimpleExpansion":
+    case "ParameterExpansion":
+      return [{ value: part.text, quoted: "none", hasGlob: false }];
+    case "SingleQuoted":
+      return [{ value: part.value, quoted: "single", hasGlob: false }];
+    case "AnsiCQuoted":
+      return [{ value: part.value, quoted: "single", hasGlob: false }];
+    case "DoubleQuoted":
+    case "LocaleString": {
+      const joined = part.parts
+        .map((child) => {
+          if (child.type === "Literal") return child.value;
+          return child.text;
+        })
+        .join("");
+      return [{ value: joined, quoted: "double", hasGlob: false }];
+    }
+    default:
+      return [{ value: part.text, quoted: "none", hasGlob: false }];
+  }
+}
+
+function mapWord(word: Word): ShellWord {
+  const segments: ShellWordSegment[] = [];
+  if (word.parts && word.parts.length > 0) {
+    for (const part of word.parts) {
+      segments.push(...partToSegments(part));
+    }
+  } else {
+    segments.push({
+      value: word.value,
+      quoted: "none",
+      hasGlob: /[*?[\]]/.test(word.value)
+    });
+  }
+
+  return {
+    text: word.text,
+    value: word.value,
+    singleQuoted: segments.length > 0 && segments.every((s) => s.quoted === "single"),
+    doubleQuoted: segments.length > 0 && segments.every((s) => s.quoted === "double"),
+    hasUnquotedGlob: segments.some((s) => s.quoted === "none" && s.hasGlob),
+    segments
+  };
+}
+
 function mapCommandNode(node: CommandNode): ShellCommand | null {
   if (node.type !== "Command") return null;
   const cmd: Command = node;
   const name = cmd.name?.value ?? cmd.name?.text ?? "";
   if (!name) return null;
 
-  const args = cmd.args.map((arg) => (arg.type === "Word" ? arg.value : arg.text));
+  const words: ShellWord[] = cmd.args.map((arg) =>
+    arg.type === "Word"
+      ? mapWord(arg)
+      : {
+          text: arg.text,
+          value: arg.text,
+          singleQuoted: false,
+          doubleQuoted: false,
+          hasUnquotedGlob: false,
+          segments: [{ value: arg.text, quoted: "none", hasGlob: false }]
+        }
+  );
+  const args = words.map((w) => w.value);
   const redirects: ShellRedirect[] = [];
   for (const r of cmd.redirects) {
     const mapped = mapRedirect(r);
     if (mapped) redirects.push(mapped);
   }
-  return { name, args, redirects };
+  return { name, args, words, redirects };
 }
 
 function mapPipelineNode(node: PipelineNode, logicalOp?: ShellLogicalOp): ShellPipeline {
@@ -120,8 +208,12 @@ export const defaultShellParser: ShellParser = new UnbashParser();
 /**
  * Parses POSIX/GNU CLI flags from pre-tokenized command arguments using aid-getopt's POSIX mode.
  */
-export function parsePosixFlags(args: string[], spec: GetoptSpec = {}): GetoptResult {
-  return AIDGetopt.posix(args, spec);
+export function parsePosixFlags(
+  args: string[],
+  spec: GetoptSpec = {},
+  options: Omit<GetoptOptions, "mode"> = {}
+): GetoptResult {
+  return AIDGetopt.posix(args, spec, options);
 }
 
 /**
@@ -132,4 +224,4 @@ export function matchGlob(pattern: string, candidates: string[]): string[] {
   return candidates.filter((name) => matcher(name));
 }
 
-export type { GetoptResult, GetoptSpec };
+export type { GetoptOptions, GetoptResult, GetoptSpec };

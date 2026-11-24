@@ -19,7 +19,7 @@
     "@types/js-yaml": "^4.0.9"
   },
   "scripts": {
-    "build": "tsup src/index.ts --format esm --dts --clean"
+    "build": "tsup"
   },
   "license": "MIT"
 }

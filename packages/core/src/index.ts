@@ -1,3 +1,8 @@
+export * from "./path.js";
+export * from "./cache.js";
+export * from "./transport.js";
+export * from "./vfs.js";
+
 export type VFSErrorCode =
   | "ENOENT"
   | "EEXIST"

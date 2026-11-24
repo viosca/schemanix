@@ -50,23 +50,23 @@ Session 4: Xterm.js Scoped Browser Modal & AID-QoL-Tool Integration
 ### Session 1: Read-Only VFS, Pluggable Shell & Node CLI MVP
 *Goal: Browse, navigate, search, and inspect AI Dungeon adventures, scenarios, and story cards interactively from a terminal.*
 
-- [ ] **Milestone 1.1: Core VFS Kernel & Inode Cache (`@schemanix/core`)**
+- [x] **Milestone 1.1: Core VFS Kernel & Inode Cache (`@schemanix/core`)**
   - Define full async `SchemanixFileSystem` syscall contract (`stat`, `lstat`, `readdir`, `readFile`, `writeFile`, `rename`, `unlink`, `mkdir`, `rmdir`, `symlink`, `readlink`) and POSIX error classes (`ENOENT`, `ENOTDIR`, `EISDIR`, `EROFS`, `ENOTSUP`).
   - Implement Path & Symlink Resolver (`/`, `~`, `.`, `..`, symlink loop protection) and Mount Registry.
   - Implement LRU Inode Cache with configurable TTL and `virtualPath ➔ backendId` mapping.
   - Define protocol-neutral `HttpTransport` and `GraphQLTransport` interfaces.
-- [ ] **Milestone 1.2: AI Dungeon Driver Read-Only Operations (`@schemanix/driver-aid`)**
+- [x] **Milestone 1.2: AI Dungeon Driver Read-Only Operations (`@schemanix/driver-aid`)**
   - Implement pure ESM/TS `AidDriver` (zero Node-only dependencies; injects `x-gql-operation-name` header and hard-blocks `publishScenario`).
   - Implement `/adventures` and `/scenarios` directory listings (`search` query) with collision-safe `Slug--shortId` naming and raw `shortId` resolution.
   - Implement `/adventures/:id/cards` (`storyCards` with duplicate-title disambiguation `Guard__2.yaml`, plus virtual `pinned/` and `by-type/:type/` symlink views).
   - Implement `/adventures/:id/context` (`memory.txt`, `authors_note.txt`, `instructions.txt`) and `history.log`.
   - Implement `/scenarios/:id` (`prompt.txt`, `context/`, `cards/`, and editable `scripts/*.js` targeting draft state `viewPublished: false`).
-- [ ] **Milestone 1.3: Pluggable Shell Interpreter & Read Builtins (`@schemanix/shell`)**
+- [x] **Milestone 1.3: Pluggable Shell Interpreter & Read Builtins (`@schemanix/shell`)**
   - Define normalized **Shell IR** (`ShellStatement`, `ShellPipeline`, `ShellCommand`) and `ShellParser` adapter interface.
   - Implement default `UnbashParser` (`unbash`), glob expansion (`picomatch`), and `aid-getopt` (`{ mode: "posix" }`) integration.
   - Implement async pipeline (`|`), environment variables (`$PWD`, `$USER`), and `AbortSignal` (`Ctrl+C`) propagation.
   - Implement read/navigation builtins: `pwd`, `cd`, `ls` (`-l`, `-a`, `-la`), `cat`, `grep` (`-i`, `-n`, `-r`), `echo`, `clear`, `history`, `help`.
-- [ ] **Milestone 1.4: Desktop Node CLI Harness (`@schemanix/cli`)**
+- [x] **Milestone 1.4: Desktop Node CLI Harness (`@schemanix/cli`)**
   - Implement `snx` / `schemanix` REPL using `node:readline` and Node `fetch` transport (reading `.env` / `AID_TOKEN`).
   - **Verification**: Run automated unit tests against mock GraphQL transport + live smoke test browsing `/adventures`, `ls -la`, `cd cards/by-type`, `cat *.yaml`, and `grep`.
 
