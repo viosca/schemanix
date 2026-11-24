@@ -1,0 +1,25 @@
+{
+  "name": "@schemanix/driver-aid",
+  "version": "0.1.0",
+  "description": "AI Dungeon GraphQL schema driver and Story Card YAML serializer for Schemanix",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@schemanix/core": "*",
+    "js-yaml": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9"
+  },
+  "scripts": {
+    "build": "tsup src/index.ts --format esm --dts --clean"
+  },
+  "license": "MIT"
+}

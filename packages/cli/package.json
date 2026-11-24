@@ -1,0 +1,27 @@
+{
+  "name": "@schemanix/cli",
+  "version": "0.1.0",
+  "description": "Standalone Node.js CLI and desktop REPL for Schemanix",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "schemanix": "./dist/bin.js",
+    "snx": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@schemanix/core": "*",
+    "@schemanix/driver-aid": "*",
+    "@schemanix/shell": "*"
+  },
+  "scripts": {
+    "build": "tsup src/index.ts src/bin.ts --format esm --dts src/index.ts --clean"
+  },
+  "license": "MIT"
+}

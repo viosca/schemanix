@@ -29,14 +29,14 @@ Session 4: Xterm.js Scoped Browser Modal & AID-QoL-Tool Integration
 ### Pre-Phase: Workspace Scaffolding & `aid-getopt` POSIX Mode
 *Goal: Establish compiler-enforced package boundaries and add opt-in POSIX flag parsing to `aid-getopt` without affecting deployed AI Dungeon scripts.*
 
-- [ ] **Milestone 0.1: `aid-getopt` Opt-In POSIX Mode (`c:\git\aid-getopt`)**
+- [x] **Milestone 0.1: `aid-getopt` Opt-In POSIX Mode (`c:\git\aid-getopt`)**
   - Keep **default mode as `"aid"`** (`{ mode: "aid" }`) so `Entity-Cards`, `Inner-Entity`, and all existing AI Dungeon scripts require **zero changes or rereleases**.
   - Add opt-in **`{ mode: "posix" }`** to `AIDGetopt.getopt()`:
     - Bypass AI Dungeon Say/Do dialogue unwrapping and trailing punctuation stripping (preserving literal `.`, `..`, and path operands).
     - Enable POSIX short-flag clustering (`-la` ➔ `-l -a`, `-rf` ➔ `-r -f`, `-n5` ➔ `-n 5`).
     - Require `--` prefix for multi-character long options (`--help`, `--force`) while keeping single-dash strictly for short flags.
   - Add unit tests verifying 100% backward compatibility in `"aid"` mode alongside new `"posix"` mode tests.
-- [ ] **Milestone 0.2: Option A Monorepo Workspace Setup (`c:\git\schemanix`)**
+- [x] **Milestone 0.2: Option A Monorepo Workspace Setup (`c:\git\schemanix`)**
   - Configure root `package.json` with `workspaces: ["packages/*"]`, shared `tsconfig.base.json`, and bundler/test runner (`tsup` + `vitest`).
   - Scaffold isolated packages:
     - `packages/core` (`@schemanix/core`)

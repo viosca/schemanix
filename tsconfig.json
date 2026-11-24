@@ -1,0 +1,10 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/core" },
+    { "path": "./packages/shell" },
+    { "path": "./packages/driver-aid" },
+    { "path": "./packages/cli" },
+    { "path": "./packages/web" }
+  ]
+}

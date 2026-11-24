@@ -1,0 +1,27 @@
+{
+  "name": "@schemanix/shell",
+  "version": "0.1.0",
+  "description": "Pluggable POSIX shell interpreter, IR adapters, globbing, and option parsing for Schemanix",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@schemanix/core": "*",
+    "aid-getopt": "file:../../../aid-getopt",
+    "picomatch": "^4.0.7",
+    "unbash": "^6.0.5"
+  },
+  "devDependencies": {
+    "@types/picomatch": "^4.0.3"
+  },
+  "scripts": {
+    "build": "tsup src/index.ts --format esm --dts --clean"
+  },
+  "license": "MIT"
+}

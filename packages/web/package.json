@@ -1,0 +1,26 @@
+{
+  "name": "@schemanix/web",
+  "version": "0.1.0",
+  "description": "Xterm.js browser terminal UI and floating modal host for Schemanix",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@schemanix/core": "*",
+    "@schemanix/driver-aid": "*",
+    "@schemanix/shell": "*",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/addon-web-links": "^0.11.0",
+    "@xterm/xterm": "^5.5.0"
+  },
+  "scripts": {
+    "build": "tsup src/index.ts --format esm,iife --global-name SchemanixWeb --dts --clean"
+  },
+  "license": "MIT"
+}

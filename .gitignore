@@ -5,6 +5,11 @@ node_modules/
 # Build and dist
 dist/
 build/
+*.tsbuildinfo
+
+# Test and coverage
+coverage/
+.vitest/
 
 # Logs
 *.log

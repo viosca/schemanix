@@ -1,25 +1,27 @@
 {
-  "name": "schemanix",
+  "name": "schemanix-workspace",
   "version": "0.1.0",
+  "private": true,
   "description": "Schema-Native Virtual Operating System & POSIX Filesystem over Graph APIs",
-  "main": "src/index.js",
-  "bin": {
-    "schemanix": "./bin/schemanix.js",
-    "snx": "./bin/schemanix.js"
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "build": "npm run build -w @schemanix/core && npm run build -w @schemanix/shell && npm run build -w @schemanix/driver-aid && npm run build -w @schemanix/cli && npm run build -w @schemanix/web",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "clean": "node -e \"const fs=require('fs'); for (const p of ['core','shell','driver-aid','cli','web']) fs.rmSync('packages/'+p+'/dist',{recursive:true,force:true});\""
   },
-  "keywords": [
-    "graphql",
-    "vfs",
-    "virtual-filesystem",
-    "shell",
-    "posix",
-    "ai-dungeon",
-    "operating-system",
-    "schema"
-  ],
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsup": "^8.5.0",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.0"
+  },
   "author": "Randy Viosca",
   "license": "MIT"
 }
