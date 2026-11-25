@@ -62,7 +62,7 @@ describe("@schemanix/cli", () => {
     const err: string[] = [];
     const session = createMockSession();
 
-    const res = await runCli(["-c", "pwd && ls /"], {
+    const res = await runCli(["-c", "pwd && ls / && ls /home/viosca"], {
       session,
       writeOut: (t) => out.push(t),
       writeErr: (t) => err.push(t)
@@ -70,9 +70,11 @@ describe("@schemanix/cli", () => {
 
     expect(res.exitCode).toBe(0);
     expect(res.stdout).toContain("/\n");
+    expect(res.stdout).toContain("bin");
+    expect(res.stdout).toContain("home");
+    expect(res.stdout).toContain("search");
     expect(res.stdout).toContain("adventures");
     expect(res.stdout).toContain("scenarios");
-    expect(res.stdout).toContain("user");
     expect(err).toEqual([]);
   });
 

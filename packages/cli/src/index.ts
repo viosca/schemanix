@@ -75,6 +75,10 @@ export function createCliSession(options: CreateCliSessionOptions = {}): ShellSe
     user: process.env.USER || process.env.USERNAME || "schemanix",
     color: options.color ?? Boolean(process.stdout.isTTY),
     onProgress: options.onProgress ?? createDefaultProgressReporter(),
+    getTerminalSize: () => ({
+      cols: process.stdout.columns || 80,
+      rows: process.stdout.rows || 24
+    }),
     confirm: options.confirm,
     openEditor: options.openEditor
   });
@@ -155,6 +159,25 @@ export async function runCli(
       mountLocal: !parsed.flags["no-local"],
       color: useColor
     });
+
+  if (!deps.session) {
+    try {
+      const rootMount = (
+        session.vfs as unknown as {
+          getMounts?: () => ReadonlyArray<{ mountPoint: string; driver: unknown }>;
+        }
+      )
+        .getMounts?.()
+        .find((m) => m.mountPoint === "/");
+      const aidDrv = rootMount?.driver as { resolveHomeDirectory?: () => Promise<{ username: string }> } | undefined;
+      if (aidDrv?.resolveHomeDirectory) {
+        const { username } = await aidDrv.resolveHomeDirectory();
+        session.setHomeUser(username);
+      }
+    } catch {
+      // Keep default '/' if auth token or user query is unavailable
+    }
+  }
 
   const oneShot =
     (parsed.flags.command as string) ||
@@ -265,6 +288,10 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
       env: session.env,
       color: Boolean(process.stdout.isTTY),
       onProgress: createDefaultProgressReporter(),
+      getTerminalSize: () => ({
+        cols: process.stdout.columns || 80,
+        rows: process.stdout.rows || 24
+      }),
       confirm: (promptText: string) =>
         new Promise<boolean>((resolveConfirm) => {
           isModalBusy = true;
@@ -291,7 +318,7 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
         return;
       }
       process.stdout.write("^C\n");
-      rl.setPrompt(`schemanix:${interactiveSession.cwd}$ `);
+      rl.setPrompt(`schemanix:${interactiveSession.formatPromptPath()}$ `);
       rl.prompt();
     });
 
@@ -317,7 +344,7 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
         }
       }
 
-      rl.setPrompt(`schemanix:${interactiveSession.cwd}$ `);
+      rl.setPrompt(`schemanix:${interactiveSession.formatPromptPath()}$ `);
       rl.prompt();
     });
 

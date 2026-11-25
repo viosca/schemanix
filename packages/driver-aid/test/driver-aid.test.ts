@@ -125,8 +125,70 @@ function createStatefulMockTransport() {
         } as T;
       }
 
+      if (operationName === "GetPublicUser") {
+        const username = String(variables.username || "");
+        if (username.toLowerCase() === "mileswinter") {
+          return {
+            user: {
+              id: "user-mw",
+              username: "MilesWinter",
+              createdAt: "2024-01-01T00:00:00Z",
+              publishedCreationsCount: 1
+            }
+          } as T;
+        }
+        return { user: null } as T;
+      }
+
       if (operationName === "SearchMyContent") {
-        const input = (variables.input ?? {}) as { contentType?: string };
+        const input = (variables.input ?? {}) as {
+          contentType?: string;
+          username?: string;
+          profileSurface?: boolean;
+          searchTerm?: string;
+          sortOrder?: string;
+        };
+        if (input.profileSurface && input.username === "MilesWinter") {
+          return {
+            search: {
+              total: 1,
+              hasMore: false,
+              items:
+                input.contentType === "scenario"
+                  ? [
+                      {
+                        id: "scn-pub",
+                        shortId: "PUB-999",
+                        title: "Public Tale",
+                        published: true,
+                        unlisted: false,
+                        adventuresPlayed: 42,
+                        user: { id: "user-mw", username: "MilesWinter" }
+                      }
+                    ]
+                  : []
+            }
+          } as T;
+        }
+        if (input.published && !input.isCurrentUser) {
+          return {
+            search: {
+              total: 1,
+              hasMore: false,
+              items: [
+                {
+                  id: "scn-pub",
+                  shortId: "PUB-999",
+                  title: "Public Tale",
+                  published: true,
+                  unlisted: false,
+                  adventuresPlayed: 42,
+                  user: { id: "user-mw", username: "MilesWinter" }
+                }
+              ]
+            }
+          } as T;
+        }
         const items =
           input.contentType === "adventure"
             ? Array.from(adventures.values())
@@ -145,7 +207,23 @@ function createStatefulMockTransport() {
       }
 
       if (operationName === "GetScenarioDetails") {
-        return { scenario: scenarios.get(String(variables.shortId)) ?? null } as T;
+        const sid = String(variables.shortId);
+        if (sid === "PUB-999") {
+          return {
+            scenario: {
+              id: "scn-pub",
+              shortId: "PUB-999",
+              title: "Public Tale",
+              published: true,
+              user: { id: "user-mw", username: "MilesWinter" },
+              state: {
+                prompt: "Public scenario prompt.",
+                storyCards: []
+              }
+            }
+          } as T;
+        }
+        return { scenario: scenarios.get(sid) ?? null } as T;
       }
 
       if (operationName === "CreateStoryCard") {
@@ -291,47 +369,88 @@ describe("@schemanix/driver-aid", () => {
     expect(() => assertPublishAllowed("query GetGameplayAdventure { adventure { id } }")).not.toThrow();
   });
 
-  it("projects AID GraphQL hierarchy into VFS with symlinks, disambiguation, and TTL caching", async () => {
+  it("projects AID GraphQL hierarchy into /home/<user> and /search with clean slugs and TTL caching", async () => {
     const { transport, calls } = createStatefulMockTransport();
     const driver = new AidDriver({ transport });
     const vfs = new SchemanixVFS();
     vfs.mount("/", driver);
 
     const rootDirs = await vfs.readdir("/");
-    expect(rootDirs.map((d) => d.name).sort()).toEqual(["adventures", "scenarios", "user"]);
-    const profile = JSON.parse((await vfs.readFile("/user/profile.json", "utf-8")) as string);
+    expect(rootDirs.map((d) => d.name).sort()).toEqual(["home", "search"]);
+
+    const homeUsers = await vfs.readdir("/home");
+    expect(homeUsers.map((d) => d.name)).toEqual(["Random_Variable"]);
+
+    const profile = JSON.parse(
+      (await vfs.readFile("/home/Random_Variable/profile.json", "utf-8")) as string
+    );
     expect(profile.username).toBe("Random_Variable");
 
-    const advDirs = await vfs.readdir("/adventures");
+    const advDirs = await vfs.readdir("/home/Random_Variable/adventures");
     expect(advDirs.map((d) => d.name)).toContain("active");
-    expect(advDirs.map((d) => d.name)).toContain("She_Chose_You--PPAY-feOMK7X");
-    expect(await vfs.readlink("/adventures/active")).toBe("/adventures/She_Chose_You--PPAY-feOMK7X");
+    expect(advDirs.map((d) => d.name)).toContain("She_Chose_You");
+    expect(await vfs.readlink("/home/Random_Variable/adventures/active")).toBe(
+      "/home/Random_Variable/adventures/She_Chose_You"
+    );
 
-    const trashDirs = await vfs.readdir("/adventures/trash");
-    expect(trashDirs.map((d) => d.name)).toEqual(["Old_Draft--DEL-111"]);
+    const trashDirs = await vfs.readdir("/home/Random_Variable/adventures/trash");
+    expect(trashDirs.map((d) => d.name)).toEqual(["Old_Draft"]);
 
-    expect(await vfs.readFile("/adventures/active/context/instructions.txt")).toBe(
+    expect(await vfs.readFile("/home/Random_Variable/adventures/active/context/instructions.txt")).toBe(
       "Write in second person."
     );
-    expect(await vfs.readFile("/adventures/active/context/story_summary.txt")).toBe(
+    expect(await vfs.readFile("/home/Random_Variable/adventures/active/context/story_summary.txt")).toBe(
       "Apprentice arrives in Oakhaven."
     );
 
-    const mollyText = (await vfs.readFile("/adventures/active/cards/by-type/Person/Molly.yaml", "utf-8")) as string;
+    const mollyText = (await vfs.readFile(
+      "/home/Random_Variable/adventures/active/cards/by-type/Person/Molly.yaml",
+      "utf-8"
+    )) as string;
     expect(mollyText).toContain("herbalist");
-    expect(await vfs.readFile("/adventures/active/cards/pinned/Molly.yaml", "utf-8")).toBe(mollyText);
-    expect(await vfs.readFile("/adventures/active/cards/Guard.yaml", "utf-8")).toContain("First gate guard.");
-    expect(await vfs.readFile("/adventures/active/cards/Guard__2.yaml", "utf-8")).toContain(
-      "Second guard card"
+    expect(await vfs.readFile("/home/Random_Variable/adventures/active/cards/pinned/Molly.yaml", "utf-8")).toBe(
+      mollyText
     );
+    expect(await vfs.readFile("/home/Random_Variable/adventures/active/cards/Guard.yaml", "utf-8")).toContain(
+      "First gate guard."
+    );
+    expect(
+      await vfs.readFile("/home/Random_Variable/adventures/active/cards/Guard__2.yaml", "utf-8")
+    ).toContain("Second guard card");
 
     const advFetches = calls.filter((c) => c.operationName === "GetGameplayAdventure");
     expect(advFetches).toHaveLength(1);
 
-    const sharedLib = await vfs.readFile("/scenarios/SCN-core1/scripts/sharedLibrary.js", "utf-8");
+    const sharedLib = await vfs.readFile(
+      "/home/Random_Variable/scenarios/Fantasy_Core/scripts/sharedLibrary.js",
+      "utf-8"
+    );
     expect(sharedLib).toBe("function helper() { return 1; }");
     const scnCall = calls.find((c) => c.operationName === "GetScenarioDetails");
     expect(scnCall?.variables.viewPublished).toBe(false);
+
+    // Public creator browsing (/home/MilesWinter) uses viewPublished: true and enforces EROFS
+    const mwScenarios = await vfs.readdir("/home/MilesWinter/scenarios");
+    expect(mwScenarios.map((e) => e.name)).toEqual(["Public_Tale"]);
+    expect(mwScenarios[0].metric).toEqual({ value: 42, unit: "p" });
+    expect(
+      await vfs.readFile("/home/MilesWinter/scenarios/Public_Tale/prompt.txt", "utf-8")
+    ).toBe("Public scenario prompt.");
+    await expect(
+      vfs.writeFile("/home/MilesWinter/scenarios/Public_Tale/prompt.txt", "nope")
+    ).rejects.toMatchObject({ code: "EROFS" });
+    await expect(vfs.readdir("/home/NoSuchUser/scenarios")).rejects.toMatchObject({ code: "ENOENT" });
+
+    // /search global feed exposes owner column and enforces EROFS
+    const searchPop = await vfs.readdir("/search/scenarios/popular");
+    expect(searchPop[0]).toMatchObject({
+      name: "Public_Tale",
+      owner: "MilesWinter",
+      entityId: "PUB-999"
+    });
+    await expect(
+      vfs.writeFile("/search/scenarios/popular/Public_Tale/prompt.txt", "nope")
+    ).rejects.toMatchObject({ code: "EROFS" });
   });
 
   it("supports StoryCard create/update/atomic-rename/unpin/delete, context edits, and scenario script updates", async () => {
@@ -342,62 +461,93 @@ describe("@schemanix/driver-aid", () => {
 
     // 1. Create new card via writeFile (always generates fresh ID even if YAML specifies another id)
     await vfs.writeFile(
-      "/adventures/active/cards/Dragon.yaml",
+      "/home/Random_Variable/adventures/active/cards/Dragon.yaml",
       "id: 'c1'\nTitle: Dragon\nType: Creature\nKeys: dragon, wyrm\nEntry: Sleeps beneath Ironridge."
     );
-    const createdText = (await vfs.readFile("/adventures/active/cards/Dragon.yaml", "utf-8")) as string;
+    const createdText = (await vfs.readFile(
+      "/home/Random_Variable/adventures/active/cards/Dragon.yaml",
+      "utf-8"
+    )) as string;
     const createdParsed = parseStoryCardYaml(createdText);
     expect(createdParsed.id).toBeTruthy();
     expect(createdParsed.id).not.toBe("c1");
     expect(createdParsed.title).toBe("Dragon");
 
     // 2. Atomic rename preserves ID, and moving across by-type changes card.type
-    await vfs.rename("/adventures/active/cards/Dragon.yaml", "/adventures/active/cards/Elder_Dragon.yaml");
+    await vfs.rename(
+      "/home/Random_Variable/adventures/active/cards/Dragon.yaml",
+      "/home/Random_Variable/adventures/active/cards/Elder_Dragon.yaml"
+    );
     const renamedParsed = parseStoryCardYaml(
-      (await vfs.readFile("/adventures/active/cards/Elder_Dragon.yaml", "utf-8")) as string
+      (await vfs.readFile(
+        "/home/Random_Variable/adventures/active/cards/Elder_Dragon.yaml",
+        "utf-8"
+      )) as string
     );
     expect(renamedParsed.id).toBe(createdParsed.id);
     expect(renamedParsed.title).toBe("Elder_Dragon");
 
     await vfs.rename(
-      "/adventures/active/cards/Elder_Dragon.yaml",
-      "/adventures/active/cards/by-type/Location/Elder_Dragon.yaml"
+      "/home/Random_Variable/adventures/active/cards/Elder_Dragon.yaml",
+      "/home/Random_Variable/adventures/active/cards/by-type/Location/Elder_Dragon.yaml"
     );
     const retypedParsed = parseStoryCardYaml(
-      (await vfs.readFile("/adventures/active/cards/Elder_Dragon.yaml", "utf-8")) as string
+      (await vfs.readFile(
+        "/home/Random_Variable/adventures/active/cards/Elder_Dragon.yaml",
+        "utf-8"
+      )) as string
     );
     expect(retypedParsed.type).toBe("Location");
     expect(retypedParsed.id).toBe(createdParsed.id);
 
     // 3. Unlinking from pinned/ unpins without deleting
-    await vfs.unlink("/adventures/active/cards/pinned/Molly.yaml");
+    await vfs.unlink("/home/Random_Variable/adventures/active/cards/pinned/Molly.yaml");
     expect(adventures.get("PPAY-feOMK7X").storyCards.find((c: any) => c.id === "c1")?.isPinned).toBe(false);
-    expect(await vfs.readFile("/adventures/active/cards/Molly.yaml", "utf-8")).toContain("Molly");
+    expect(
+      await vfs.readFile("/home/Random_Variable/adventures/active/cards/Molly.yaml", "utf-8")
+    ).toContain("Molly");
 
     // 4. Unlinking card deletes it
-    await vfs.unlink("/adventures/active/cards/Elder_Dragon.yaml");
-    await expect(vfs.stat("/adventures/active/cards/Elder_Dragon.yaml")).rejects.toMatchObject({ code: "ENOENT" });
+    await vfs.unlink("/home/Random_Variable/adventures/active/cards/Elder_Dragon.yaml");
+    await expect(
+      vfs.stat("/home/Random_Variable/adventures/active/cards/Elder_Dragon.yaml")
+    ).rejects.toMatchObject({ code: "ENOENT" });
 
     // 5. Adventure context edits preserve scenario key inside state.instructions
-    await vfs.writeFile("/adventures/active/context/memory.txt", "Updated memory");
-    await vfs.writeFile("/adventures/active/context/authors_note.txt", "Updated note");
-    await vfs.writeFile("/adventures/active/context/instructions.txt", "Updated custom instructions");
-    expect(await vfs.readFile("/adventures/active/context/memory.txt", "utf-8")).toBe("Updated memory");
-    expect(await vfs.readFile("/adventures/active/context/authors_note.txt", "utf-8")).toBe("Updated note");
-    expect(await vfs.readFile("/adventures/active/context/instructions.txt", "utf-8")).toBe(
+    await vfs.writeFile("/home/Random_Variable/adventures/active/context/memory.txt", "Updated memory");
+    await vfs.writeFile("/home/Random_Variable/adventures/active/context/authors_note.txt", "Updated note");
+    await vfs.writeFile(
+      "/home/Random_Variable/adventures/active/context/instructions.txt",
       "Updated custom instructions"
     );
+    expect(
+      await vfs.readFile("/home/Random_Variable/adventures/active/context/memory.txt", "utf-8")
+    ).toBe("Updated memory");
+    expect(
+      await vfs.readFile("/home/Random_Variable/adventures/active/context/authors_note.txt", "utf-8")
+    ).toBe("Updated note");
+    expect(
+      await vfs.readFile("/home/Random_Variable/adventures/active/context/instructions.txt", "utf-8")
+    ).toBe("Updated custom instructions");
     expect(adventures.get("PPAY-feOMK7X").state.instructions.scenario).toBe("Original scenario rules");
 
     // 6. Scenario draft script edits preserve sibling hooks
-    await vfs.writeFile("/scenarios/SCN-core1/scripts/onInput.js", "const modifier = (t) => ({ text: t.trim() });");
+    await vfs.writeFile(
+      "/home/Random_Variable/scenarios/Fantasy_Core/scripts/onInput.js",
+      "const modifier = (t) => ({ text: t.trim() });"
+    );
     expect(scenarios.get("SCN-core1").state.scripts.sharedLibrary).toBe("function helper() { return 1; }");
-    expect(scenarios.get("SCN-core1").state.scripts.onInput).toBe("const modifier = (t) => ({ text: t.trim() });");
+    expect(scenarios.get("SCN-core1").state.scripts.onInput).toBe(
+      "const modifier = (t) => ({ text: t.trim() });"
+    );
 
     // 7. Trash restore & soft-delete
-    await vfs.rename("/adventures/trash/Old_Draft--DEL-111", "/adventures/Old_Draft--DEL-111");
+    await vfs.rename(
+      "/home/Random_Variable/adventures/trash/Old_Draft",
+      "/home/Random_Variable/adventures/Old_Draft"
+    );
     expect(adventures.get("DEL-111").deletedAt).toBeNull();
-    await vfs.unlink("/adventures/Old_Draft--DEL-111");
+    await vfs.unlink("/home/Random_Variable/adventures/Old_Draft");
     expect(adventures.get("DEL-111").deletedAt).toBeTruthy();
   });
 
@@ -418,11 +568,11 @@ describe("@schemanix/driver-aid", () => {
 
     // Concurrent uncached reads hit GetGameplayAdventure & GetScenarioDetails only ONCE each
     await Promise.all([
-      vfs.readdir("/adventures/She_Chose_You--PPAY-feOMK7X/cards"),
-      vfs.readFile("/adventures/She_Chose_You--PPAY-feOMK7X/context/memory.txt"),
-      vfs.readFile("/adventures/She_Chose_You--PPAY-feOMK7X/context/authors_note.txt"),
-      vfs.readdir("/scenarios/Fantasy_Core--SCN-core1/cards"),
-      vfs.readFile("/scenarios/Fantasy_Core--SCN-core1/prompt.txt")
+      vfs.readdir("/home/Random_Variable/adventures/She_Chose_You/cards"),
+      vfs.readFile("/home/Random_Variable/adventures/She_Chose_You/context/memory.txt"),
+      vfs.readFile("/home/Random_Variable/adventures/She_Chose_You/context/authors_note.txt"),
+      vfs.readdir("/home/Random_Variable/scenarios/Fantasy_Core/cards"),
+      vfs.readFile("/home/Random_Variable/scenarios/Fantasy_Core/prompt.txt")
     ]);
 
     expect(calls.filter((c) => c.operationName === "GetGameplayAdventure")).toHaveLength(1);
@@ -431,21 +581,21 @@ describe("@schemanix/driver-aid", () => {
     // Subsequent mutations update cached storyCards in place without refetching GetGameplayAdventure
     await Promise.all([
       vfs.writeFile(
-        "/adventures/She_Chose_You--PPAY-feOMK7X/cards/CardOne.yaml",
+        "/home/Random_Variable/adventures/She_Chose_You/cards/CardOne.yaml",
         "Title: CardOne\nType: Custom\nKeys: one\nEntry: First batch card."
       ),
       vfs.writeFile(
-        "/adventures/She_Chose_You--PPAY-feOMK7X/cards/CardTwo.yaml",
+        "/home/Random_Variable/adventures/She_Chose_You/cards/CardTwo.yaml",
         "Title: CardTwo\nType: Custom\nKeys: two\nEntry: Second batch card."
       )
     ]);
     await vfs.rename(
-      "/adventures/She_Chose_You--PPAY-feOMK7X/cards/CardTwo.yaml",
-      "/adventures/She_Chose_You--PPAY-feOMK7X/cards/CardTwoRenamed.yaml"
+      "/home/Random_Variable/adventures/She_Chose_You/cards/CardTwo.yaml",
+      "/home/Random_Variable/adventures/She_Chose_You/cards/CardTwoRenamed.yaml"
     );
-    await vfs.unlink("/adventures/She_Chose_You--PPAY-feOMK7X/cards/CardOne.yaml");
+    await vfs.unlink("/home/Random_Variable/adventures/She_Chose_You/cards/CardOne.yaml");
 
-    const listed = await vfs.readdir("/adventures/She_Chose_You--PPAY-feOMK7X/cards");
+    const listed = await vfs.readdir("/home/Random_Variable/adventures/She_Chose_You/cards");
     const names = listed.map((e) => e.name);
     expect(names).toContain("CardTwoRenamed.yaml");
     expect(names).not.toContain("CardOne.yaml");
@@ -469,14 +619,16 @@ describe("@schemanix/driver-aid", () => {
     const vfs = new SchemanixVFS({ disableRateLimiting: true });
     vfs.mount("/", driver);
 
-    expect(await vfs.readlink("/adventures/active")).toBe("/adventures/She_Chose_You--PPAY-feOMK7X");
+    expect(await vfs.readlink("/home/Random_Variable/adventures/active")).toBe(
+      "/home/Random_Variable/adventures/She_Chose_You"
+    );
 
-    await vfs.writeFile("/adventures/active/context/memory.txt", "Live memory update");
+    await vfs.writeFile("/home/Random_Variable/adventures/active/context/memory.txt", "Live memory update");
     await vfs.writeFile(
-      "/adventures/active/cards/BridgeCard.yaml",
+      "/home/Random_Variable/adventures/active/cards/BridgeCard.yaml",
       "Title: BridgeCard\nType: Custom\nKeys: bridge\nEntry: Hello"
     );
-    await vfs.unlink("/adventures/active/cards/BridgeCard.yaml");
+    await vfs.unlink("/home/Random_Variable/adventures/active/cards/BridgeCard.yaml");
 
     expect(mutations).toEqual([
       { shortId: "PPAY-feOMK7X", kind: "context", operation: "write" },

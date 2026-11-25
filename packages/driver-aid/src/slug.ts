@@ -44,6 +44,48 @@ export interface CardFileEntry<T extends AidStoryCardLike = AidStoryCardLike> {
   card: T;
 }
 
+export interface AidContainerLike {
+  shortId: string;
+  title?: string | null;
+}
+
+export interface ContainerDirEntry<T extends AidContainerLike = AidContainerLike> {
+  dirName: string;
+  item: T;
+}
+
+const RESERVED_CONTAINER_NAMES = new Set([".", "..", "active", "trash", "by-tag"]);
+
+/**
+ * Deterministically maps adventures or scenarios to clean unique directory names
+ * without `--shortId` suffixes (`Title`, `Title__2`, ...).
+ */
+export function buildContainerDirMap<T extends AidContainerLike>(
+  items: ReadonlyArray<T>
+): ContainerDirEntry<T>[] {
+  const used = new Set<string>();
+  const result: ContainerDirEntry<T>[] = [];
+
+  for (const item of items) {
+    let base = sanitizeSegment(item.title, item.shortId);
+    if (RESERVED_CONTAINER_NAMES.has(base)) {
+      base = `${base}_item`;
+    }
+    let candidate = base;
+    if (used.has(candidate)) {
+      let counter = 2;
+      while (used.has(`${base}__${counter}`)) {
+        counter++;
+      }
+      candidate = `${base}__${counter}`;
+    }
+    used.add(candidate);
+    result.push({ dirName: candidate, item });
+  }
+
+  return result;
+}
+
 /**
  * Deterministically maps StoryCards to unique `<SanitizedTitle>.yaml` filenames,
  * disambiguating duplicate titles as `Title__2.yaml`, `Title__3.yaml`, etc.

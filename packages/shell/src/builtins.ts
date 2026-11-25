@@ -7,16 +7,37 @@ import {
   resolvePath,
   splitPath,
   type SchemanixFileSystem,
-  type VFSDirEntry
+  type VFSDirEntry,
+  type VFSStat
 } from "@schemanix/core";
-import { parsePosixFlags } from "./index.js";
+import { COMMAND_MANUALS } from "./bin-driver.js";
+import { matchGlob, parsePosixFlags } from "./index.js";
 import type { BatchProgressEvent, ShellCommandContext, ShellCommandHandler } from "./session.js";
 
-function formatSize(bytes: number, human: boolean): string {
-  if (!human) return String(bytes);
+function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;]*m/g, "");
+}
+
+function formatByteSize(bytes: number, human: boolean): string {
+  if (!human) return `${bytes}B`;
   if (bytes < 1024) return `${bytes}B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}K`;
   return `${(bytes / (1024 * 1024)).toFixed(1)}M`;
+}
+
+function formatMetricOrSize(entry: VFSDirEntry, human: boolean): string {
+  if (entry.metric !== undefined) {
+    const val = entry.metric.value;
+    const unit = entry.metric.unit ?? "";
+    if (!human) return `${val}${unit}`;
+    if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(1)}M${unit}`;
+    if (val >= 1_000) return `${(val / 1_000).toFixed(1)}K${unit}`;
+    return `${val}${unit}`;
+  }
+  if (entry.type === "file") {
+    return formatByteSize(entry.size ?? 0, human);
+  }
+  return "-";
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -37,24 +58,126 @@ function colorizeName(entry: VFSDirEntry, useColor: boolean): string {
   return entry.name;
 }
 
-function formatMode(type: VFSDirEntry["type"]): string {
-  if (type === "directory") return "drwxr-xr-x";
-  if (type === "symlink") return "lrwxrwxrwx";
-  return "-rw-r--r--";
+function formatModeTag(entry: VFSDirEntry): string {
+  if (entry.modeTag) return entry.modeTag.padEnd(5, " ");
+  if (entry.type === "directory") return "d:dir";
+  if (entry.type === "symlink") return "link ";
+  return "f:rw ";
 }
 
-function formatLongEntries(entries: VFSDirEntry[], user: string, human: boolean, useColor: boolean): string {
-  const sizes = entries.map((e) => formatSize(e.size ?? 0, human));
+function formatLongEntries(
+  entries: VFSDirEntry[],
+  showInode: boolean,
+  human: boolean,
+  useColor: boolean
+): string {
+  if (entries.length === 0) return "";
+  const includeId = showInode || entries.some((e) => Boolean(e.entityId));
+  const includeOwner = entries.some((e) => Boolean(e.owner));
+
+  const tags = entries.map((e) => formatModeTag(e));
+  const ids = entries.map((e) => e.entityId ?? "-");
+  const owners = entries.map((e) => e.owner ?? "-");
+  const sizes = entries.map((e) => formatMetricOrSize(e, human));
+
+  const maxIdWidth = includeId ? Math.max(1, ...ids.map((id) => id.length)) : 0;
+  const maxOwnerWidth = includeOwner ? Math.max(1, ...owners.map((o) => o.length)) : 0;
   const maxSizeWidth = Math.max(1, ...sizes.map((s) => s.length));
+
   const lines = entries.map((entry, idx) => {
-    const mode = formatMode(entry.type);
-    const sizeStr = sizes[idx].padStart(maxSizeWidth, " ");
-    const dateStr = formatDate(entry.mtime);
+    const parts: string[] = [tags[idx]];
+    if (includeId) {
+      parts.push(ids[idx].padEnd(maxIdWidth, " "));
+    }
+    if (includeOwner) {
+      parts.push(owners[idx].padEnd(maxOwnerWidth, " "));
+    }
+    parts.push(sizes[idx].padStart(maxSizeWidth, " "));
+    parts.push(formatDate(entry.mtime));
     const display = colorizeName(entry, useColor);
     const linkSuffix = entry.type === "symlink" && entry.target ? ` -> ${entry.target}` : "";
-    return `${mode}  1 ${user}  ${sizeStr}  ${dateStr}  ${display}${linkSuffix}`;
+    parts.push(`${display}${linkSuffix}`);
+    return parts.join("  ");
   });
-  return lines.length > 0 ? lines.join("\n") + "\n" : "";
+
+  return lines.join("\n") + "\n";
+}
+
+function formatColumns(items: string[], maxWidth: number): string {
+  if (items.length === 0) return "";
+  const widths = items.map((item) => stripAnsi(item).length);
+  const gap = 2;
+
+  let bestCols = 1;
+  let bestColWidths: number[] = [Math.max(...widths)];
+
+  for (let cols = items.length; cols >= 1; cols--) {
+    const rows = Math.ceil(items.length / cols);
+    const colWidths: number[] = [];
+    for (let c = 0; c < cols; c++) {
+      let maxW = 0;
+      for (let r = 0; r < rows; r++) {
+        const idx = c * rows + r;
+        if (idx < items.length) {
+          maxW = Math.max(maxW, widths[idx]);
+        }
+      }
+      if (maxW > 0) colWidths.push(maxW);
+    }
+    const totalW = colWidths.reduce((a, b) => a + b, 0) + gap * (colWidths.length - 1);
+    if (totalW <= maxWidth) {
+      bestCols = colWidths.length;
+      bestColWidths = colWidths;
+      break;
+    }
+  }
+
+  const rows = Math.ceil(items.length / bestCols);
+  const outLines: string[] = [];
+  for (let r = 0; r < rows; r++) {
+    const rowParts: string[] = [];
+    for (let c = 0; c < bestCols; c++) {
+      const idx = c * rows + r;
+      if (idx >= items.length) break;
+      const item = items[idx];
+      const hasMoreInRow = (c + 1) * rows + r < items.length;
+      if (hasMoreInRow) {
+        const pad = Math.max(0, bestColWidths[c] - widths[idx]) + gap;
+        rowParts.push(item + " ".repeat(pad));
+      } else {
+        rowParts.push(item);
+      }
+    }
+    outLines.push(rowParts.join(""));
+  }
+  return outLines.join("\n") + "\n";
+}
+
+function sortDirEntries(
+  entries: VFSDirEntry[],
+  flags: Record<string, unknown>
+): VFSDirEntry[] {
+  const byTime = Boolean(flags.time);
+  const bySize = Boolean(flags.size);
+  const reverse = Boolean(flags.reverse);
+
+  const sorted = [...entries].sort((a, b) => {
+    if (bySize) {
+      const av = a.metric?.value ?? a.size ?? 0;
+      const bv = b.metric?.value ?? b.size ?? 0;
+      if (bv !== av) return bv - av;
+    } else if (byTime) {
+      const at = a.mtime ? a.mtime.getTime() : 0;
+      const bt = b.mtime ? b.mtime.getTime() : 0;
+      if (bt !== at) return bt - at;
+    }
+    return a.name.localeCompare(b.name);
+  });
+
+  if (reverse) {
+    sorted.reverse();
+  }
+  return sorted;
 }
 
 async function listTarget(
@@ -75,12 +198,12 @@ async function listTarget(
     }
   }
 
-  const user = session.env.USER || "schemanix";
   const useColor = ctx.useColor;
   const long = Boolean(flags.long);
   const showAll = Boolean(flags.all);
   const human = Boolean(flags["human-readable"]);
   const onePerLine = Boolean(flags.one);
+  const showInode = Boolean(flags.inode);
 
   if (targetStat.type !== "directory") {
     const entry: VFSDirEntry = {
@@ -88,23 +211,30 @@ async function listTarget(
       type: linkStat.type,
       size: linkStat.size,
       mtime: linkStat.mtime,
+      modeTag: linkStat.modeTag,
+      owner: linkStat.owner,
+      metric: linkStat.metric,
+      metadata: linkStat.metadata,
+      entityId: linkStat.entityId,
       target: linkStat.target
     };
     if (long) {
-      return formatLongEntries([entry], user, human, useColor);
+      return formatLongEntries([entry], showInode, human, useColor);
     }
-    return `${colorizeName(entry, useColor)}\n`;
+    const label = colorizeName(entry, useColor);
+    return showInode && entry.entityId ? `${entry.entityId} ${label}\n` : `${label}\n`;
   }
 
   const rawEntries = await session.vfs.readdir(resolved, signal);
-  const visible = rawEntries
-    .filter((e) => showAll || !e.name.startsWith("."))
-    .sort((a, b) => a.name.localeCompare(b.name));
+  const visible = sortDirEntries(
+    rawEntries.filter((e) => showAll || !e.name.startsWith(".")),
+    flags
+  );
 
   const entries: VFSDirEntry[] = showAll
     ? [
-        { name: ".", type: "directory", size: 0, mtime: targetStat.mtime },
-        { name: "..", type: "directory", size: 0, mtime: targetStat.mtime },
+        { name: ".", type: "directory", size: 0, mtime: targetStat.mtime, modeTag: "d:dir" },
+        { name: "..", type: "directory", size: 0, mtime: targetStat.mtime, modeTag: "d:dir" },
         ...visible
       ]
     : visible;
@@ -113,12 +243,19 @@ async function listTarget(
   if (entries.length === 0) return prefix;
 
   if (long) {
-    return prefix + formatLongEntries(entries, user, human, useColor);
+    return prefix + formatLongEntries(entries, showInode, human, useColor);
   }
-  if (onePerLine) {
-    return prefix + entries.map((e) => colorizeName(e, useColor)).join("\n") + "\n";
+
+  const formattedItems = entries.map((e) => {
+    const label = colorizeName(e, useColor);
+    return showInode && e.entityId ? `${e.entityId} ${label}` : label;
+  });
+
+  if (onePerLine || ctx.isPiped) {
+    return prefix + formattedItems.join("\n") + "\n";
   }
-  return prefix + entries.map((e) => colorizeName(e, useColor)).join("  ") + "\n";
+
+  return prefix + formatColumns(formattedItems, ctx.columns);
 }
 
 function formatGrepError(err: unknown): string {
@@ -172,7 +309,11 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
       "long|l": false,
       "all|a": false,
       "one|1": false,
-      "human-readable|h": false
+      "human-readable|h": false,
+      "inode|i": false,
+      "time|t": false,
+      "size|S": false,
+      "reverse|r": false
     });
 
     if (parsed.errors.length > 0) {
@@ -1209,29 +1350,606 @@ async function executeCopyCommand(
   map.set("edit", editHandler);
   map.set("nano", editHandler);
 
+  map.set("which", async (args, ctx) => {
+    if (args.length === 0) {
+      ctx.writeErr("which: missing command operand\n");
+      return 1;
+    }
+    let exitCode = 0;
+    for (const cmd of args) {
+      if (ctx.session.hasCommand(cmd)) {
+        ctx.writeOut(`/bin/${cmd}\n`);
+      } else {
+        ctx.writeErr(`which: no ${cmd} in (${ctx.session.env.PATH || "/bin"})\n`);
+        exitCode = 1;
+      }
+    }
+    return exitCode;
+  });
+
+  map.set("man", async (args, ctx) => {
+    if (args.length !== 1) {
+      ctx.writeErr("man: usage: man <command>\n");
+      return 1;
+    }
+    const name = args[0];
+    if (name in COMMAND_MANUALS) {
+      ctx.writeOut(COMMAND_MANUALS[name]);
+      return 0;
+    }
+    try {
+      const content = await ctx.session.vfs.readFile(`/bin/${name}`, "utf-8", ctx.signal);
+      ctx.writeOut(typeof content === "string" ? content : batchTextDecoder.decode(content));
+      return 0;
+    } catch {
+      ctx.writeErr(`No manual entry for ${name}\n`);
+      return 1;
+    }
+  });
+
+  map.set("stat", async (args, ctx) => {
+    if (args.length === 0) {
+      ctx.writeErr("stat: missing operand\n");
+      return 1;
+    }
+    let exitCode = 0;
+    for (const arg of args) {
+      const resolved = resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME);
+      try {
+        const st = await ctx.session.vfs.lstat(resolved, ctx.signal);
+        const lines: string[] = [
+          `  Path: ${resolved}`,
+          `  Type: ${st.type}${st.modeTag ? ` (${st.modeTag})` : ""}`
+        ];
+        if (st.entityId) lines.push(`    ID: ${st.entityId}`);
+        if (st.owner) lines.push(` Owner: ${st.owner}`);
+        if (st.metric) {
+          lines.push(`Metric: ${st.metric.value}${st.metric.unit ?? ""}`);
+        } else {
+          lines.push(`  Size: ${st.size}B`);
+        }
+        lines.push(`Modify: ${st.mtime.toISOString()}`);
+        if (st.target) lines.push(`Target: ${st.target}`);
+        if (st.metadata) {
+          for (const [k, v] of Object.entries(st.metadata)) {
+            if (v === undefined || v === null) continue;
+            const formatted = Array.isArray(v) ? v.join(", ") : String(v);
+            lines.push(`  ${k}: ${formatted}`);
+          }
+        }
+        ctx.writeOut(lines.join("\n") + "\n");
+      } catch (err) {
+        ctx.writeErr(`stat: ${arg}: ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
+      }
+    }
+    return exitCode;
+  });
+
+  map.set("tree", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {
+      "level|L=s": "",
+      "dirs-only|d": false,
+      "all|a": false
+    });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`tree: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+
+    const dirsOnly = Boolean(parsed.flags["dirs-only"]);
+    const showAll = Boolean(parsed.flags.all);
+    const levelRaw = String(parsed.flags.level || "");
+    let explicitDepth: number | null = null;
+    if (levelRaw) {
+      const n = Number.parseInt(levelRaw, 10);
+      if (!Number.isFinite(n) || n < 1) {
+        ctx.writeErr(`tree: invalid level '${levelRaw}'\n`);
+        return 2;
+      }
+      explicitDepth = n;
+    }
+
+    const targets = parsed.operands.length > 0 ? parsed.operands : ["."];
+    let dirCount = 0;
+    let fileCount = 0;
+    let exitCode = 0;
+
+    for (const targetArg of targets) {
+      const resolved = resolvePath(ctx.session.cwd, targetArg, ctx.session.env.HOME);
+      const isBroadRoot =
+        resolved === "/" ||
+        resolved === "/home" ||
+        /^\/home\/[^/]+$/.test(resolved) ||
+        resolved === "/search";
+      const maxDepth = explicitDepth ?? (isBroadRoot ? 2 : 3);
+
+      try {
+        const rootStat = await ctx.session.vfs.stat(resolved, ctx.signal);
+        ctx.writeOut(`${colorizeName({ name: targetArg, type: rootStat.type }, ctx.useColor)}\n`);
+        if (rootStat.type !== "directory") continue;
+
+        const walkTree = async (dirPath: string, prefix: string, depth: number): Promise<void> => {
+          if (ctx.signal?.aborted) throw VFSError.eintr(dirPath);
+          if (depth >= maxDepth) return;
+          const raw = await ctx.session.vfs.readdir(dirPath, ctx.signal);
+          const entries = raw
+            .filter((e) => (showAll || !e.name.startsWith(".")) && (!dirsOnly || e.type === "directory"))
+            .sort((a, b) => a.name.localeCompare(b.name));
+
+          for (let i = 0; i < entries.length; i++) {
+            const entry = entries[i];
+            const isLast = i === entries.length - 1;
+            const connector = isLast ? "└── " : "├── ";
+            const nextPrefix = prefix + (isLast ? "    " : "│   ");
+            const suffix = entry.type === "symlink" && entry.target ? ` -> ${entry.target}` : "";
+            ctx.writeOut(`${prefix}${connector}${colorizeName(entry, ctx.useColor)}${suffix}\n`);
+
+            if (entry.type === "directory") {
+              dirCount++;
+              await walkTree(joinPath(dirPath, entry.name), nextPrefix, depth + 1);
+            } else {
+              fileCount++;
+            }
+          }
+        };
+
+        await walkTree(resolved, "", 0);
+      } catch (err) {
+        ctx.writeErr(`tree: ${targetArg}: ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
+      }
+    }
+
+    ctx.writeOut(`\n${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCount === 1 ? "" : "s"}\n`);
+    return exitCode;
+  });
+
+  map.set("find", async (args, ctx) => {
+    const startPaths: string[] = [];
+    let maxDepth = 3;
+    let namePattern: string | null = null;
+    let ignoreCase = false;
+    let typeFilter: "file" | "directory" | "symlink" | null = null;
+
+    let i = 0;
+    while (i < args.length && !args[i].startsWith("-")) {
+      startPaths.push(args[i]);
+      i++;
+    }
+    while (i < args.length) {
+      const tok = args[i];
+      if (tok === "-maxdepth" && i + 1 < args.length) {
+        const n = Number.parseInt(args[++i], 10);
+        if (!Number.isFinite(n) || n < 0) {
+          ctx.writeErr(`find: invalid argument to -maxdepth: '${args[i]}'\n`);
+          return 2;
+        }
+        maxDepth = n;
+      } else if ((tok === "-name" || tok === "-iname") && i + 1 < args.length) {
+        ignoreCase = tok === "-iname";
+        namePattern = args[++i];
+      } else if (tok === "-type" && i + 1 < args.length) {
+        const t = args[++i];
+        if (t === "f") typeFilter = "file";
+        else if (t === "d") typeFilter = "directory";
+        else if (t === "l") typeFilter = "symlink";
+        else {
+          ctx.writeErr(`find: unknown argument to -type: '${t}'\n`);
+          return 2;
+        }
+      } else {
+        ctx.writeErr(`find: unknown predicate '${tok}'\n`);
+        return 2;
+      }
+      i++;
+    }
+
+    const roots = startPaths.length > 0 ? startPaths : ["."];
+    let exitCode = 0;
+
+    const matches = (entryName: string, entryType: VFSDirEntry["type"]): boolean => {
+      if (typeFilter && entryType !== typeFilter) return false;
+      if (namePattern) {
+        if (ignoreCase) {
+          return matchGlob(namePattern.toLowerCase(), [entryName.toLowerCase()]).length > 0;
+        }
+        return matchGlob(namePattern, [entryName]).length > 0;
+      }
+      return true;
+    };
+
+    for (const rootArg of roots) {
+      const resolvedRoot = resolvePath(ctx.session.cwd, rootArg, ctx.session.env.HOME);
+      try {
+        const st = await ctx.session.vfs
+          .stat(resolvedRoot, ctx.signal)
+          .catch(() => ctx.session.vfs.lstat(resolvedRoot, ctx.signal));
+        const rootBase = basename(resolvedRoot) || "/";
+        if (matches(rootBase, st.type)) {
+          ctx.writeOut(`${rootArg}\n`);
+        }
+        if (st.type === "directory" && maxDepth > 0) {
+          const walkFind = async (absDir: string, displayPrefix: string, depth: number): Promise<void> => {
+            if (ctx.signal?.aborted) throw VFSError.eintr(absDir);
+            if (depth >= maxDepth) return;
+            const children = await ctx.session.vfs.readdir(absDir, ctx.signal);
+            children.sort((a, b) => a.name.localeCompare(b.name));
+            for (const child of children) {
+              const childDisplay =
+                displayPrefix === "/" ? `/${child.name}` : displayPrefix === "." ? `./${child.name}` : `${displayPrefix}/${child.name}`;
+              if (matches(child.name, child.type)) {
+                ctx.writeOut(`${childDisplay}\n`);
+              }
+              if (child.type === "directory") {
+                await walkFind(joinPath(absDir, child.name), childDisplay, depth + 1);
+              }
+            }
+          };
+          await walkFind(resolvedRoot, rootArg.replace(/\/+$/, "") || "/", 0);
+        }
+      } catch (err) {
+        ctx.writeErr(`find: ${rootArg}: ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
+      }
+    }
+
+    return exitCode;
+  });
+
+  const headTailHandler = (isHead: boolean): ShellCommandHandler => async (args, ctx) => {
+    const normalizedArgs = args.flatMap((a) => (/^-\d+$/.test(a) ? ["-n", a.slice(1)] : [a]));
+    const parsed = parsePosixFlags(normalizedArgs, { "lines|n=s": "10" });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`${isHead ? "head" : "tail"}: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    const lineCount = Number.parseInt(String(parsed.flags.lines || "10"), 10);
+    if (!Number.isFinite(lineCount) || lineCount < 0) {
+      ctx.writeErr(`${isHead ? "head" : "tail"}: invalid line count\n`);
+      return 2;
+    }
+
+    const sliceText = (text: string): string => {
+      if (lineCount === 0) return "";
+      const hasTrailing = text.endsWith("\n");
+      const lines = text.split(/\r?\n/);
+      if (hasTrailing && lines[lines.length - 1] === "") lines.pop();
+      const picked = isHead ? lines.slice(0, lineCount) : lines.slice(-lineCount);
+      if (picked.length === 0) return "";
+      return picked.join("\n") + (hasTrailing || picked.length < lines.length ? "\n" : "");
+    };
+
+    const targets = parsed.operands.length > 0 ? parsed.operands : ["-"];
+    let exitCode = 0;
+    for (let idx = 0; idx < targets.length; idx++) {
+      const target = targets[idx];
+      if (targets.length > 1) {
+        ctx.writeOut(`${idx > 0 ? "\n" : ""}==> ${target} <==\n`);
+      }
+      if (target === "-") {
+        ctx.writeOut(sliceText(ctx.stdin));
+        continue;
+      }
+      try {
+        const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
+        const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
+        const str = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
+        ctx.writeOut(sliceText(str));
+      } catch (err) {
+        ctx.writeErr(`${isHead ? "head" : "tail"}: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
+      }
+    }
+    return exitCode;
+  };
+
+  map.set("head", headTailHandler(true));
+  map.set("tail", headTailHandler(false));
+
+  map.set("wc", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {
+      "lines|l": false,
+      "words|w": false,
+      "bytes|c": false
+    });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`wc: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    const anyFlag = Boolean(parsed.flags.lines || parsed.flags.words || parsed.flags.bytes);
+    const showL = !anyFlag || Boolean(parsed.flags.lines);
+    const showW = !anyFlag || Boolean(parsed.flags.words);
+    const showC = !anyFlag || Boolean(parsed.flags.bytes);
+
+    const enc = new TextEncoder();
+    const countText = (text: string) => ({
+      lines: text.match(/\n/g)?.length ?? 0,
+      words: text.trim() ? text.trim().split(/\s+/).length : 0,
+      bytes: enc.encode(text).length
+    });
+    const formatCounts = (c: { lines: number; words: number; bytes: number }, label?: string): string => {
+      const cols: string[] = [];
+      if (showL) cols.push(String(c.lines).padStart(6, " "));
+      if (showW) cols.push(String(c.words).padStart(6, " "));
+      if (showC) cols.push(String(c.bytes).padStart(6, " "));
+      return label ? `${cols.join(" ")} ${label}\n` : `${cols.join(" ").trimStart()}\n`;
+    };
+
+    if (parsed.operands.length === 0) {
+      ctx.writeOut(formatCounts(countText(ctx.stdin)));
+      return 0;
+    }
+
+    let total = { lines: 0, words: 0, bytes: 0 };
+    let exitCode = 0;
+    for (const arg of parsed.operands) {
+      if (arg === "-") {
+        const c = countText(ctx.stdin);
+        total = { lines: total.lines + c.lines, words: total.words + c.words, bytes: total.bytes + c.bytes };
+        ctx.writeOut(formatCounts(c, "-"));
+        continue;
+      }
+      try {
+        const resolved = resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME);
+        const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
+        const str = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
+        const c = countText(str);
+        total = { lines: total.lines + c.lines, words: total.words + c.words, bytes: total.bytes + c.bytes };
+        ctx.writeOut(formatCounts(c, arg));
+      } catch (err) {
+        ctx.writeErr(`wc: ${arg}: ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
+      }
+    }
+    if (parsed.operands.length > 1) {
+      ctx.writeOut(formatCounts(total, "total"));
+    }
+    return exitCode;
+  });
+
+  map.set("diff", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, { "unified|u": false });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`diff: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    if (parsed.operands.length !== 2) {
+      ctx.writeErr("diff: usage: diff [-u] <file1> <file2>\n");
+      return 2;
+    }
+    const [aArg, bArg] = parsed.operands;
+    try {
+      const readStr = async (arg: string): Promise<string> => {
+        if (arg === "-") return ctx.stdin;
+        const resolved = resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME);
+        const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
+        return typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
+      };
+      const [aText, bText] = await Promise.all([readStr(aArg), readStr(bArg)]);
+      if (aText === bText) return 0;
+
+      const splitLines = (s: string): string[] => {
+        const lines = s.split(/\r?\n/);
+        if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+        return lines;
+      };
+      const aLines = splitLines(aText);
+      const bLines = splitLines(bText);
+
+      // Compute Myers/DP LCS operations
+      const m = aLines.length;
+      const n = bLines.length;
+      const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+      for (let r = m - 1; r >= 0; r--) {
+        for (let c = n - 1; c >= 0; c--) {
+          dp[r][c] = aLines[r] === bLines[c] ? dp[r + 1][c + 1] + 1 : Math.max(dp[r + 1][c], dp[r][c + 1]);
+        }
+      }
+      const ops: Array<{ type: " " | "-" | "+"; line: string }> = [];
+      let r = 0;
+      let c = 0;
+      while (r < m && c < n) {
+        if (aLines[r] === bLines[c]) {
+          ops.push({ type: " ", line: aLines[r] });
+          r++;
+          c++;
+        } else if (dp[r + 1][c] >= dp[r][c + 1]) {
+          ops.push({ type: "-", line: aLines[r] });
+          r++;
+        } else {
+          ops.push({ type: "+", line: bLines[c] });
+          c++;
+        }
+      }
+      while (r < m) ops.push({ type: "-", line: aLines[r++] });
+      while (c < n) ops.push({ type: "+", line: bLines[c++] });
+
+      ctx.writeOut(`--- ${aArg}\n+++ ${bArg}\n`);
+      ctx.writeOut(`@@ -1,${m} +1,${n} @@\n`);
+      for (const op of ops) {
+        const prefix = op.type;
+        const rendered = `${prefix}${op.line}`;
+        if (ctx.useColor && op.type === "-") ctx.writeOut(`\x1b[31m${rendered}\x1b[0m\n`);
+        else if (ctx.useColor && op.type === "+") ctx.writeOut(`\x1b[32m${rendered}\x1b[0m\n`);
+        else ctx.writeOut(`${rendered}\n`);
+      }
+      return 1;
+    } catch (err) {
+      ctx.writeErr(`diff: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 2;
+    }
+  });
+
+  const hexdumpHandler: ShellCommandHandler = async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {
+      "canonical|C": false,
+      "length|n=s": "",
+      "skip|s=s": ""
+    });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`hexdump: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+
+    const parseNum = (raw: string): number | null => {
+      if (!raw) return null;
+      const n = raw.startsWith("0x") || raw.startsWith("0X")
+        ? Number.parseInt(raw.slice(2), 16)
+        : Number.parseInt(raw, 10);
+      return Number.isFinite(n) && n >= 0 ? n : Number.NaN;
+    };
+
+    const skipParsed = parseNum(String(parsed.flags.skip || ""));
+    const lenParsed = parseNum(String(parsed.flags.length || ""));
+    if (Number.isNaN(skipParsed) || Number.isNaN(lenParsed)) {
+      ctx.writeErr("hexdump: invalid offset or length\n");
+      return 2;
+    }
+
+    const skip = skipParsed ?? 0;
+    const maxLen = lenParsed ?? Infinity;
+    const targets = parsed.operands.length > 0 ? parsed.operands : ["-"];
+    const chunks: Uint8Array[] = [];
+    const enc = new TextEncoder();
+
+    for (const target of targets) {
+      if (target === "-") {
+        chunks.push(enc.encode(ctx.stdin));
+        continue;
+      }
+      try {
+        const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
+        const raw = await ctx.session.vfs.readFile(resolved, "binary", ctx.signal);
+        chunks.push(typeof raw === "string" ? enc.encode(raw) : raw);
+      } catch (err) {
+        ctx.writeErr(`hexdump: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
+        return 1;
+      }
+    }
+
+    const totalLen = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+    const combined = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const c of chunks) {
+      combined.set(c, offset);
+      offset += c.byteLength;
+    }
+
+    const start = Math.min(skip, combined.byteLength);
+    const end = maxLen === Infinity ? combined.byteLength : Math.min(combined.byteLength, start + maxLen);
+
+    for (let pos = start; pos < end; pos += 16) {
+      const rowEnd = Math.min(pos + 16, end);
+      const addr = pos.toString(16).padStart(8, "0");
+      const hexLeft: string[] = [];
+      const hexRight: string[] = [];
+      let ascii = "";
+
+      for (let j = 0; j < 16; j++) {
+        const idx = pos + j;
+        if (idx < rowEnd) {
+          const byte = combined[idx];
+          const hex = byte.toString(16).padStart(2, "0");
+          if (j < 8) hexLeft.push(hex);
+          else hexRight.push(hex);
+          ascii += byte >= 0x20 && byte <= 0x7e ? String.fromCharCode(byte) : ".";
+        } else {
+          if (j < 8) hexLeft.push("  ");
+          else hexRight.push("  ");
+        }
+      }
+
+      ctx.writeOut(`${addr}  ${hexLeft.join(" ")}  ${hexRight.join(" ")}  |${ascii}|\n`);
+    }
+
+    ctx.writeOut(`${end.toString(16).padStart(8, "0")}\n`);
+    return 0;
+  };
+
+  map.set("hexdump", hexdumpHandler);
+  map.set("hd", hexdumpHandler);
+
+  map.set("more", async (args, ctx) => {
+    const targets = args.length > 0 ? args : ["-"];
+    let fullText = "";
+
+    for (const target of targets) {
+      if (target === "-") {
+        fullText += ctx.stdin;
+        continue;
+      }
+      try {
+        const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
+        const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
+        fullText += typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
+      } catch (err) {
+        ctx.writeErr(`more: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
+        return 1;
+      }
+    }
+
+    if (ctx.isPiped || !ctx.session.canPage) {
+      ctx.writeOut(fullText);
+      return 0;
+    }
+
+    const lines = fullText.split(/\r?\n/);
+    const endedWithNewline = fullText.endsWith("\n");
+    if (endedWithNewline && lines[lines.length - 1] === "") {
+      lines.pop();
+    }
+
+    const pageSize = Math.max(5, ctx.rows - 2);
+    let idx = 0;
+    let remainingBudget = pageSize;
+
+    while (idx < lines.length) {
+      const end = Math.min(lines.length, idx + remainingBudget);
+      const slice = lines.slice(idx, end);
+      ctx.writeOut(slice.join("\n") + (end < lines.length || endedWithNewline ? "\n" : ""));
+      idx = end;
+      if (idx >= lines.length) break;
+
+      const pct = Math.round((idx / lines.length) * 100);
+      const action = await ctx.session.pageStep(`-- More (${pct}%) -- [Space/Enter/q]`, ctx.signal);
+      if (action === "quit" || action === null) break;
+      remainingBudget = action === "line" ? 1 : pageSize;
+    }
+
+    return 0;
+  });
+
   map.set("help", async (_args, ctx) => {
     const lines = [
-      "Schemanix Builtin Commands:",
+      "Schemanix VFS Scopes:",
+      "  /bin                     Builtin command executables & manuals",
+      "  /home/<user> (~)         User-scoped adventures, scenarios, and public creators",
+      "  /local                   Host disk (CLI) or browser filesystem staging",
+      "  /search                  Global public scenario catalog (popular, trending, query)",
+      "",
+      "Navigation & Listing:",
       "  pwd                      Print current working directory",
       "  cd [dir | - | ~]         Change working directory",
-      "  ls [-la1h] [path...]     List directory entries",
+      "  ls [-la1hitSr] [path...] List directory entries (multi-column or -l long stats)",
+      "  tree [-L n] [-da] [p...] Render directory tree",
+      "  find [p...] [-name|-type] Search files and directories",
+      "  stat <path...>           Inspect full node metadata and metrics",
+      "  which <cmd...>           Locate commands in $PATH (/bin)",
+      "  man <cmd>                Show manual page for a command",
+      "",
+      "Inspect, Pipeline & Paging:",
       "  cat [-n] [file...]       Print file contents or stdin",
-      "  grep [-inrRvlc] pat [p]  Search patterns across files or stdin",
-      "  touch <file...>          Create empty file(s) if missing",
-      "  mkdir [-p] <dir...>      Create directories (e.g. inside /local)",
-      "  rmdir <dir...>           Remove empty directories",
-      "  cp [-rR] <src...> <dst>  Copy files or directories concurrently",
-      "  scp [-rR] <src...> <dst> Copy across VFS and local:/path mounts",
-      "  mv <src...> <dst>        Rename or move files (atomic when on same mount)",
-      "  rm [-fi] [-rR] <target>  Delete files/cards (prompts unless -f is passed)",
-      "  edit / nano <file>       Edit a file interactively",
-      "  echo [-n] [text...]      Print arguments (supports > and >> redirection)",
-      "  export [-f json] <s> [d] Set env vars (K=V) or export files/JSON bundle",
-      "  import <src> [dest]      Import a JSON bundle, directory, or file",
-      "  env                      Inspect environment variables",
-      "  history                  Show command history",
-      "  clear                    Clear terminal screen",
-      "  help                     Display this help reference"
+      "  head / tail [-n N] [f]   Print first or last N lines",
+      "  grep [-inrRvlc] pat [p]  Search text patterns",
+      "  wc [-lwc] [file...]      Count lines, words, and bytes",
+      "  diff [-u] <a...> <b>     Show line-by-line unified diff",
+      "  hexdump / hd [-Cns] [f]  Canonical hex + ASCII dump (binary-safe)",
+      "  more [file...]           Paginate long output interactively",
+      "",
+      "Edit, Sync & Archives:",
+      "  touch / mkdir [-p] / rmdir / cp [-rR] / scp [-rR] / mv / rm [-fi] / edit / nano",
+      "  export [-f json] <s> [d] / import <src> [dst] / echo / env / history / clear / help"
     ];
     ctx.writeOut(lines.join("\n") + "\n");
     return 0;

@@ -1,0 +1,182 @@
+import {
+  VFSError,
+  type DriverCapabilities,
+  type SchemanixDriver,
+  type VFSDirEntry,
+  type VFSEncoding,
+  type VFSStat
+} from "@schemanix/core";
+
+export const COMMAND_MANUALS: Record<string, string> = {
+  pwd: "NAME\n  pwd - print current working directory\n\nSYNOPSIS\n  pwd\n",
+  cd: "NAME\n  cd - change current working directory\n\nSYNOPSIS\n  cd [dir | - | ~]\n",
+  ls:
+    "NAME\n  ls - list directory contents\n\nSYNOPSIS\n  ls [-la1hitSr] [path...]\n\nOPTIONS\n" +
+    "  -l  long listing (tag, shortId/id, [owner], size/metric, date, name)\n" +
+    "  -a  include dotfiles and . / ..\n  -i  show shortId/id in grid mode\n" +
+    "  -1  one entry per line\n  -h  human-readable byte sizes and counts\n" +
+    "  -t  sort by modified time descending\n  -S  sort by size/metric descending\n" +
+    "  -r  reverse sort order\n",
+  cat: "NAME\n  cat - concatenate and print files\n\nSYNOPSIS\n  cat [-n] [file...]\n",
+  grep:
+    "NAME\n  grep - search lines matching a pattern\n\nSYNOPSIS\n  grep [-inrRvlc] <pattern> [path...]\n",
+  head: "NAME\n  head - output the first lines of files\n\nSYNOPSIS\n  head [-n count] [file...]\n",
+  tail: "NAME\n  tail - output the last lines of files\n\nSYNOPSIS\n  tail [-n count] [file...]\n",
+  wc: "NAME\n  wc - print newline, word, and byte counts\n\nSYNOPSIS\n  wc [-lwc] [file...]\n",
+  diff: "NAME\n  diff - compare files line by line (unified format)\n\nSYNOPSIS\n  diff [-u] <file1> <file2>\n",
+  hexdump:
+    "NAME\n  hexdump, hd - canonical hex + ASCII dump of file or stdin bytes\n\nSYNOPSIS\n" +
+    "  hexdump [-C] [-n length] [-s offset] [file...]\n\nEXAMPLES\n  hexdump ~/adventures/active/cards/Molly.yaml | more\n  cat card.yaml | hexdump -n 128\n",
+  hd: "NAME\n  hd - alias for hexdump\n\nSYNOPSIS\n  hd [-C] [-n length] [-s offset] [file...]\n",
+  more: "NAME\n  more - paginate terminal output (Space=page, Enter=line, q=quit)\n\nSYNOPSIS\n  more [file...]\n",
+  tree:
+    "NAME\n  tree - display directory tree (does not follow symlinks)\n\nSYNOPSIS\n" +
+    "  tree [-L level] [-d] [-a] [path...]\n",
+  find:
+    "NAME\n  find - search directory hierarchy for matching entries\n\nSYNOPSIS\n" +
+    "  find [path...] [-maxdepth N] [-name glob] [-iname glob] [-type f|d|l]\n",
+  stat: "NAME\n  stat - display detailed VFS and driver metadata for a node\n\nSYNOPSIS\n  stat <path...>\n",
+  which: "NAME\n  which - locate builtin commands in $PATH (/bin)\n\nSYNOPSIS\n  which <command...>\n",
+  man: "NAME\n  man - display command reference manual\n\nSYNOPSIS\n  man <command>\n",
+  touch: "NAME\n  touch - create empty file(s) or Story Card(s)\n\nSYNOPSIS\n  touch <file...>\n",
+  mkdir: "NAME\n  mkdir - create directories (for /local mounts)\n\nSYNOPSIS\n  mkdir [-p] <dir...>\n",
+  rmdir: "NAME\n  rmdir - remove empty directories\n\nSYNOPSIS\n  rmdir <dir...>\n",
+  cp: "NAME\n  cp - copy files/cards concurrently across mounts\n\nSYNOPSIS\n  cp [-rR] <src...> <dst>\n",
+  scp: "NAME\n  scp - copy files between VFS paths and local:/path\n\nSYNOPSIS\n  scp [-rR] <src...> <dst>\n",
+  mv: "NAME\n  mv - rename or move files atomically when on same mount\n\nSYNOPSIS\n  mv <src...> <dst>\n",
+  rm: "NAME\n  rm - remove files or cards (prompts unless -f is passed)\n\nSYNOPSIS\n  rm [-fi] [-rR] <target...>\n",
+  edit: "NAME\n  edit, nano - open interactive file editor\n\nSYNOPSIS\n  edit <file>\n",
+  nano: "NAME\n  nano - alias for edit\n\nSYNOPSIS\n  nano <file>\n",
+  echo: "NAME\n  echo - write arguments to stdout\n\nSYNOPSIS\n  echo [-n] [text...]\n",
+  export:
+    "NAME\n  export - set environment variables or export JSON/dir backup\n\nSYNOPSIS\n" +
+    "  export [KEY=VAL...]\n  export [-f json|dir] <src> [dest]\n",
+  import: "NAME\n  import - import a JSON archive, directory, or file into VFS\n\nSYNOPSIS\n  import <src> [dest]\n",
+  env: "NAME\n  env - print environment variables\n\nSYNOPSIS\n  env\n",
+  history: "NAME\n  history - show shell command history\n\nSYNOPSIS\n  history\n",
+  clear: "NAME\n  clear - clear terminal screen\n\nSYNOPSIS\n  clear\n",
+  help: "NAME\n  help - list available shell commands\n\nSYNOPSIS\n  help\n",
+  upload: "NAME\n  upload - stage local files into /local via file picker (web)\n\nSYNOPSIS\n  upload [dest]\n",
+  "mount-local":
+    "NAME\n  mount-local - attach a host folder at /local via browser picker (web)\n\nSYNOPSIS\n  mount-local\n"
+};
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+/**
+ * Read-only `/bin` virtual driver reflecting registered shell commands and manuals.
+ */
+export class ShellBinDriver implements SchemanixDriver {
+  readonly id = "bin";
+  readonly name = "Shell Builtin Executables Driver";
+  readonly capabilities: DriverCapabilities = {
+    readOnly: true,
+    supportsRename: false,
+    supportsSymlinks: false,
+    supportsMkdir: false
+  };
+
+  private readonly getCommandNames: () => string[];
+
+  constructor(getCommandNames: () => string[]) {
+    this.getCommandNames = getCommandNames;
+  }
+
+  private getManualText(cmdName: string): string {
+    return (
+      COMMAND_MANUALS[cmdName] ??
+      `NAME\n  ${cmdName} - registered shell command\n\nSYNOPSIS\n  ${cmdName}\n`
+    );
+  }
+
+  async stat(path: string): Promise<VFSStat> {
+    if (path === "/" || path === "") {
+      return {
+        type: "directory",
+        size: 0,
+        mtime: new Date(0),
+        modeTag: "d:dir"
+      };
+    }
+    const name = path.replace(/^\/+/, "");
+    if (!name.includes("/") && this.getCommandNames().includes(name)) {
+      const text = this.getManualText(name);
+      return {
+        type: "file",
+        size: textEncoder.encode(text).length,
+        mtime: new Date(0),
+        modeTag: "f:ro",
+        entityId: name
+      };
+    }
+    throw VFSError.enoent(path);
+  }
+
+  async lstat(path: string): Promise<VFSStat> {
+    return this.stat(path);
+  }
+
+  async readdir(path: string): Promise<VFSDirEntry[]> {
+    if (path !== "/" && path !== "") {
+      const name = path.replace(/^\/+/, "");
+      if (!name.includes("/") && this.getCommandNames().includes(name)) {
+        throw VFSError.enotdir(path);
+      }
+      throw VFSError.enoent(path);
+    }
+    const names = [...this.getCommandNames()].sort((a, b) => a.localeCompare(b));
+    return names.map((cmd) => {
+      const text = this.getManualText(cmd);
+      return {
+        name: cmd,
+        type: "file",
+        size: textEncoder.encode(text).length,
+        mtime: new Date(0),
+        modeTag: "f:ro",
+        entityId: cmd
+      };
+    });
+  }
+
+  async readFile(path: string, encoding: VFSEncoding = "utf-8"): Promise<string | Uint8Array> {
+    const name = path.replace(/^\/+/, "");
+    if (!name) throw VFSError.eisdir(path);
+    if (name.includes("/") || !this.getCommandNames().includes(name)) {
+      throw VFSError.enoent(path);
+    }
+    const text = this.getManualText(name);
+    if (encoding === "binary") {
+      return textEncoder.encode(text);
+    }
+    return textDecoder.decode(textEncoder.encode(text));
+  }
+
+  async readlink(linkPath: string): Promise<string> {
+    throw VFSError.einval(linkPath);
+  }
+
+  async writeFile(path: string): Promise<void> {
+    throw VFSError.erofs(path);
+  }
+
+  async rename(oldPath: string): Promise<void> {
+    throw VFSError.erofs(oldPath);
+  }
+
+  async unlink(path: string): Promise<void> {
+    throw VFSError.erofs(path);
+  }
+
+  async mkdir(path: string): Promise<void> {
+    throw VFSError.erofs(path);
+  }
+
+  async rmdir(path: string): Promise<void> {
+    throw VFSError.erofs(path);
+  }
+
+  async symlink(_target: string, linkPath: string): Promise<void> {
+    throw VFSError.erofs(linkPath);
+  }
+}

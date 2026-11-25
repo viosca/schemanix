@@ -1,4 +1,4 @@
-import type { ShellSession } from "@schemanix/shell";
+import type { PagerAction, ShellSession } from "@schemanix/shell";
 
 export interface TerminalLike {
   readonly cols?: number;
@@ -56,6 +56,7 @@ export class XtermReadlineController {
     resolve: (accepted: boolean) => void;
     buffer: string;
   } | null = null;
+  private pendingPager: ((action: PagerAction) => void) | null = null;
   private tabInFlight = false;
   private promptShown = false;
 
@@ -100,8 +101,42 @@ export class XtermReadlineController {
 
   formatPrompt(): string {
     const user = this.session.env.USER || "schemanix";
-    const cwd = this.session.cwd || "/";
-    return `\x1b[1;32m${user}@schemanix\x1b[0m:\x1b[1;34m${cwd}\x1b[0m$ `;
+    const displayPath = this.session.formatPromptPath();
+    return `\x1b[1;32m${user}@schemanix\x1b[0m:\x1b[1;34m${displayPath}\x1b[0m$ `;
+  }
+
+  getDimensions(): { cols: number; rows: number } {
+    return {
+      cols: this.terminal?.cols ?? 100,
+      rows: this.terminal?.rows ?? 28
+    };
+  }
+
+  readPagerKey(promptText: string, signal?: AbortSignal): Promise<PagerAction> {
+    if (!this.terminal || signal?.aborted) {
+      return Promise.resolve("quit");
+    }
+
+    return new Promise<PagerAction>((resolve) => {
+      let onAbort: (() => void) | undefined;
+      const finish = (action: PagerAction): void => {
+        if (signal && onAbort) {
+          signal.removeEventListener("abort", onAbort);
+          onAbort = undefined;
+        }
+        this.pendingPager = null;
+        this.terminal?.write("\r\x1b[2K");
+        resolve(action);
+      };
+
+      if (signal) {
+        onAbort = () => finish("quit");
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      this.pendingPager = finish;
+      this.terminal!.write(`\x1b[7m${promptText}\x1b[0m`);
+    });
   }
 
   writePrompt(): void {
@@ -234,6 +269,18 @@ export class XtermReadlineController {
 
   async handleInput(data: string): Promise<void> {
     if (!data) return;
+
+    if (this.pendingPager) {
+      const ch = data[0];
+      if (ch === "q" || ch === "Q" || ch === "\x03") {
+        this.pendingPager("quit");
+      } else if (ch === "\r" || ch === "\n") {
+        this.pendingPager("line");
+      } else {
+        this.pendingPager("page");
+      }
+      return;
+    }
 
     if (this.pendingConfirm) {
       this.handleConfirmInput(data);

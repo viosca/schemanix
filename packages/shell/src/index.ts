@@ -14,6 +14,7 @@ import {
 } from "unbash";
 
 export * from "./expand.js";
+export * from "./bin-driver.js";
 export * from "./builtins.js";
 export * from "./session.js";
 

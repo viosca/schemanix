@@ -1,7 +1,15 @@
-import { normalizePath, resolvePath, type SchemanixFileSystem } from "@schemanix/core";
+import {
+  normalizePath,
+  resolvePath,
+  type SchemanixDriver,
+  type SchemanixFileSystem
+} from "@schemanix/core";
+import { ShellBinDriver } from "./bin-driver.js";
 import { createDefaultBuiltins } from "./builtins.js";
 import { expandCommandWords, expandStringValue } from "./expand.js";
 import { defaultShellParser, type ShellCommand, type ShellParser } from "./index.js";
+
+export type PagerAction = "page" | "line" | "quit";
 
 export interface BatchProgressEvent {
   operation: "cp" | "scp" | "export" | "import";
@@ -24,9 +32,12 @@ export interface ShellSessionOptions {
   env?: Record<string, string>;
   parser?: ShellParser;
   color?: boolean;
+  mountBin?: boolean;
   onClear?: () => void;
   onProgress?: (event: BatchProgressEvent) => void;
   onDownloadArchive?: (payload: ArchiveDownloadPayload) => void | Promise<void>;
+  getTerminalSize?: () => { cols: number; rows: number };
+  readPagerAction?: (promptText: string, signal?: AbortSignal) => Promise<PagerAction>;
   confirm?: (promptText: string, signal?: AbortSignal) => Promise<boolean>;
   openEditor?: (
     filePath: string,
@@ -52,6 +63,9 @@ export interface ShellCommandContext {
   stdin: string;
   signal?: AbortSignal;
   useColor: boolean;
+  isPiped: boolean;
+  columns: number;
+  rows: number;
   writeOut(text: string): void;
   writeErr(text: string): void;
 }
@@ -79,6 +93,11 @@ export class ShellSession {
   private readonly onDownloadArchiveHook?: (
     payload: ArchiveDownloadPayload
   ) => void | Promise<void>;
+  private readonly getTerminalSizeHook?: () => { cols: number; rows: number };
+  private readonly readPagerActionHook?: (
+    promptText: string,
+    signal?: AbortSignal
+  ) => Promise<PagerAction>;
   private readonly confirmHook?: (promptText: string, signal?: AbortSignal) => Promise<boolean>;
   private readonly openEditorHook?: (
     filePath: string,
@@ -97,6 +116,8 @@ export class ShellSession {
     this.onClear = options.onClear;
     this.onProgressHook = options.onProgress;
     this.onDownloadArchiveHook = options.onDownloadArchive;
+    this.getTerminalSizeHook = options.getTerminalSize;
+    this.readPagerActionHook = options.readPagerAction;
     this.confirmHook = options.confirm;
     this.openEditorHook = options.openEditor;
 
@@ -106,9 +127,23 @@ export class ShellSession {
       HOME: home,
       PWD: this.cwd,
       OLDPWD: this.cwd,
+      PATH: "/bin",
       USER: options.user ?? "schemanix",
       ...(options.env ?? {})
     };
+
+    if (options.mountBin !== false) {
+      const mountable = options.vfs as SchemanixFileSystem & {
+        mount?: (mountPoint: string, driver: SchemanixDriver) => void;
+        getMounts?: () => ReadonlyArray<{ mountPoint: string }>;
+      };
+      if (typeof mountable.mount === "function") {
+        const alreadyMounted = mountable.getMounts?.().some((m) => m.mountPoint === "/bin");
+        if (!alreadyMounted) {
+          mountable.mount("/bin", new ShellBinDriver(() => this.getCommandNames()));
+        }
+      }
+    }
   }
 
   get hasEditor(): boolean {
@@ -117,6 +152,45 @@ export class ShellSession {
 
   get hasDownloadArchive(): boolean {
     return typeof this.onDownloadArchiveHook === "function";
+  }
+
+  get canPage(): boolean {
+    return typeof this.readPagerActionHook === "function";
+  }
+
+  getCommandNames(): string[] {
+    return Array.from(this.builtins.keys()).sort((a, b) => a.localeCompare(b));
+  }
+
+  hasCommand(name: string): boolean {
+    return this.builtins.has(name);
+  }
+
+  async pageStep(promptText: string, signal?: AbortSignal): Promise<PagerAction | null> {
+    if (!this.readPagerActionHook) return null;
+    return this.readPagerActionHook(promptText, signal);
+  }
+
+  setHomeUser(username: string): void {
+    const clean = username.trim() || "me";
+    const nextHome = `/home/${clean}`;
+    this.env.USER = clean;
+    this.env.HOME = nextHome;
+    if (this.cwd === "/" || this.cwd === "/home") {
+      this.cwd = nextHome;
+      this.env.PWD = nextHome;
+      this.env.OLDPWD = nextHome;
+    }
+  }
+
+  formatPromptPath(): string {
+    const home = this.env.HOME;
+    if (!home || home === "/") return this.cwd;
+    if (this.cwd === home) return "~";
+    if (this.cwd.startsWith(`${home}/`)) {
+      return `~${this.cwd.slice(home.length)}`;
+    }
+    return this.cwd;
   }
 
   reportProgress(event: BatchProgressEvent): void {
@@ -166,6 +240,7 @@ export class ShellSession {
     cmd: ShellCommand,
     stdin: string,
     useColor: boolean,
+    isPiped: boolean,
     signal?: AbortSignal
   ): Promise<ShellExecResult> {
     if (signal?.aborted) {
@@ -200,12 +275,17 @@ export class ShellSession {
     let stderr = "";
     const expandedArgs = await expandCommandWords(cmd, this, signal);
 
+    const size = this.getTerminalSizeHook?.() ?? { cols: 80, rows: 24 };
+
     try {
       const exitCode = await handler(expandedArgs, {
         session: this,
         stdin: effectiveStdin,
         signal,
         useColor: useColor && outputRedirects.length === 0,
+        isPiped: isPiped || outputRedirects.length > 0,
+        columns: Math.max(20, size.cols || 80),
+        rows: Math.max(5, size.rows || 24),
         writeOut: (t) => {
           stdout += t;
         },
@@ -282,6 +362,7 @@ export class ShellSession {
             cmd,
             pipeInput,
             colorWanted && isFinalStage,
+            !isFinalStage,
             options.signal
           );
           totalStderr += res.stderr;

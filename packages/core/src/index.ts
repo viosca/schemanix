@@ -80,12 +80,23 @@ export type VFSNodeType = "file" | "directory" | "symlink";
 
 export type VFSEncoding = "utf-8" | "utf8" | "binary";
 
+export interface VFSMetric {
+  value: number;
+  unit?: string;
+}
+
+export type VFSMetadataValue = string | number | boolean | string[] | null | undefined;
+
 export interface VFSStat {
   type: VFSNodeType;
   size: number;
   mtime: Date;
   ctime?: Date;
   mode?: number;
+  modeTag?: string;
+  owner?: string;
+  metric?: VFSMetric;
+  metadata?: Record<string, VFSMetadataValue>;
   entityId?: string;
   target?: string;
 }
@@ -95,6 +106,10 @@ export interface VFSDirEntry {
   type: VFSNodeType;
   size?: number;
   mtime?: Date;
+  modeTag?: string;
+  owner?: string;
+  metric?: VFSMetric;
+  metadata?: Record<string, VFSMetadataValue>;
   entityId?: string;
   target?: string;
 }

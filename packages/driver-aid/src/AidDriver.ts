@@ -15,8 +15,8 @@ import { AIDGraphQLClient } from "aid-connector/sdk";
 import { parseStoryCardYaml, serializeStoryCardYaml } from "./index.js";
 import {
   buildCardFileMap,
+  buildContainerDirMap,
   extractShortIdFromSegment,
-  formatEntityDirName,
   sanitizeSegment,
   type AidStoryCardLike
 } from "./slug.js";
@@ -67,8 +67,21 @@ export interface AidSearchItem {
   editedAt?: string | null;
   deletedAt?: string | null;
   published?: boolean | null;
+  unlisted?: boolean | null;
+  isOwner?: boolean | null;
+  usesScripts?: boolean | null;
+  thirdPerson?: boolean | null;
+  contentRating?: string | null;
   tags?: string[] | null;
   actionCount?: number | null;
+  adventuresPlayed?: number | null;
+  voteCount?: number | null;
+  saveCount?: number | null;
+  commentCount?: number | null;
+  user?: {
+    id?: string;
+    username?: string | null;
+  } | null;
 }
 
 export interface AidAdventureAction {
@@ -132,11 +145,16 @@ export interface AidScenarioDetail {
   title?: string | null;
   description?: string | null;
   published?: boolean | null;
+  unlisted?: boolean | null;
   isPublishedSnapshot?: boolean | null;
   createdAt?: string | null;
   updatedAt?: string | null;
   deletedAt?: string | null;
   tags?: string[] | null;
+  user?: {
+    id?: string;
+    username?: string | null;
+  } | null;
   state?: AidScenarioState | null;
 }
 
@@ -145,10 +163,12 @@ interface TimedEntry<T> {
   expiresAt: number;
 }
 
+type NodeDisplayProps = Pick<VFSStat, "modeTag" | "owner" | "metric" | "metadata">;
+
 type VirtualNode =
-  | { kind: "dir"; entries: VFSDirEntry[]; mtime?: Date; entityId?: string }
-  | { kind: "file"; content: string; mtime?: Date; entityId?: string }
-  | { kind: "symlink"; target: string; mtime?: Date; entityId?: string };
+  | ({ kind: "dir"; entries: VFSDirEntry[]; mtime?: Date; entityId?: string } & NodeDisplayProps)
+  | ({ kind: "file"; content: string; mtime?: Date; entityId?: string } & NodeDisplayProps)
+  | ({ kind: "symlink"; target: string; mtime?: Date; entityId?: string } & NodeDisplayProps);
 
 type ParsedTarget =
   | {
@@ -278,12 +298,26 @@ export class AidDriver implements SchemanixDriver {
   private userCache?: TimedEntry<AidUserRecord | null>;
   private adventuresCache?: TimedEntry<AidSearchItem[]>;
   private scenariosCache?: TimedEntry<AidSearchItem[]>;
+  private readonly publicUserCache = new Map<string, TimedEntry<AidUserRecord | null>>();
+  private readonly creatorCatalogCache = new Map<string, TimedEntry<AidSearchItem[]>>();
+  private readonly searchLaneCache = new Map<string, TimedEntry<AidSearchItem[]>>();
   private readonly adventureDetailCache = new Map<string, TimedEntry<AidAdventureDetail | null>>();
   private readonly adventureScriptsCache = new Map<string, TimedEntry<AidAdventureScript[]>>();
   private readonly scenarioDetailCache = new Map<string, TimedEntry<AidScenarioDetail | null>>();
+  private readonly scenarioPublishedCache = new Map<string, TimedEntry<AidScenarioDetail | null>>();
   private readonly inflightAdventures = new Map<string, Promise<AidAdventureDetail | null>>();
   private readonly inflightScenarios = new Map<string, Promise<AidScenarioDetail | null>>();
   private readonly containerEpochs = new Map<string, number>();
+  private readonly visitedCreators = new Set<string>();
+  private readonly visitedSearchTags = new Set<string>([
+    "cyberpunk",
+    "fantasy",
+    "horror",
+    "mystery",
+    "romance",
+    "scifi"
+  ]);
+  private readonly visitedSearchQueries = new Set<string>();
 
   constructor(options: AidDriverOptions) {
     this.sdk = new AIDGraphQLClient({
@@ -348,8 +382,10 @@ export class AidDriver implements SchemanixDriver {
 
   private invalidateScenario(shortId: string): void {
     this.bumpContainerEpoch("scenario", shortId);
-    this.inflightScenarios.delete(shortId);
+    this.inflightScenarios.delete(`${shortId}:draft`);
+    this.inflightScenarios.delete(`${shortId}:pub`);
     this.scenarioDetailCache.delete(shortId);
+    this.scenarioPublishedCache.delete(shortId);
   }
 
   private applyCachedCardUpdate(
@@ -397,6 +433,11 @@ export class AidDriver implements SchemanixDriver {
     } else {
       this.scenariosCache = undefined;
     }
+    for (const key of this.creatorCatalogCache.keys()) {
+      if (key.endsWith(`:${contentType}`)) {
+        this.creatorCatalogCache.delete(key);
+      }
+    }
   }
 
   private async getUser(signal?: AbortSignal): Promise<AidUserRecord | null> {
@@ -407,6 +448,22 @@ export class AidDriver implements SchemanixDriver {
     return user ?? null;
   }
 
+  private async getPublicUser(username: string, signal?: AbortSignal): Promise<AidUserRecord | null> {
+    const key = username.toLowerCase();
+    const hit = this.getCached(this.publicUserCache.get(key));
+    if (hit !== undefined) return hit;
+    const user = (await this.sdk.getUserByUsername(username, signal)) as AidUserRecord | null;
+    this.publicUserCache.set(key, this.makeTimed(user ?? null));
+    return user ?? null;
+  }
+
+  async resolveHomeDirectory(signal?: AbortSignal): Promise<{ username: string; homePath: string }> {
+    const user = await this.getUser(signal);
+    const raw = user?.username?.trim() || "me";
+    const username = raw.replace(/[/\\\0]+/g, "_");
+    return { username, homePath: `/home/${username}` };
+  }
+
   private async listCatalog(
     contentType: "adventure" | "scenario",
     signal?: AbortSignal
@@ -415,9 +472,64 @@ export class AidDriver implements SchemanixDriver {
     const hit = this.getCached(cache);
     if (hit !== undefined) return hit;
 
+    let currentUsername: string | undefined;
+    try {
+      const user = await this.getUser(signal);
+      currentUsername = user?.username?.trim() || undefined;
+    } catch {
+      currentUsername = undefined;
+    }
+
+    const input: Record<string, unknown> = {
+      isCurrentUser: true,
+      contentType,
+      limit: this.searchLimit,
+      offset: 0
+    };
+    if (currentUsername) {
+      input.username = currentUsername;
+    }
+
+    const searchRes = (await this.sdk.searchContent(input, signal)) as {
+      items?: AidSearchItem[] | null;
+    } | null;
+
+    const items = (searchRes?.items ?? []).filter((item): item is AidSearchItem => {
+      if (!item?.shortId) return false;
+      if (
+        contentType === "scenario" &&
+        currentUsername &&
+        item.user?.username &&
+        item.user.username.toLowerCase() !== currentUsername.toLowerCase()
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const timed = this.makeTimed(items);
+    if (contentType === "adventure") {
+      this.adventuresCache = timed;
+    } else {
+      this.scenariosCache = timed;
+    }
+    return items;
+  }
+
+  private async listCreatorCatalog(
+    username: string,
+    contentType: "adventure" | "scenario",
+    signal?: AbortSignal
+  ): Promise<AidSearchItem[]> {
+    const cacheKey = `${username.toLowerCase()}:${contentType}`;
+    const hit = this.getCached(this.creatorCatalogCache.get(cacheKey));
+    if (hit !== undefined) return hit;
+
     const searchRes = (await this.sdk.searchContent(
       {
-        isCurrentUser: true,
+        username,
+        profileSurface: true,
+        published: true,
         contentType,
         limit: this.searchLimit,
         offset: 0
@@ -425,13 +537,36 @@ export class AidDriver implements SchemanixDriver {
       signal
     )) as { items?: AidSearchItem[] | null } | null;
 
-    const items = (searchRes?.items ?? []).filter((item): item is AidSearchItem => Boolean(item?.shortId));
-    const timed = this.makeTimed(items);
-    if (contentType === "adventure") {
-      this.adventuresCache = timed;
-    } else {
-      this.scenariosCache = timed;
-    }
+    const items = (searchRes?.items ?? []).filter((item): item is AidSearchItem =>
+      Boolean(item?.shortId && !item.deletedAt)
+    );
+    this.creatorCatalogCache.set(cacheKey, this.makeTimed(items));
+    return items;
+  }
+
+  private async listSearchLane(
+    cacheKey: string,
+    input: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<AidSearchItem[]> {
+    const hit = this.getCached(this.searchLaneCache.get(cacheKey));
+    if (hit !== undefined) return hit;
+
+    const searchRes = (await this.sdk.searchContent(
+      {
+        contentType: "scenario",
+        published: true,
+        limit: this.searchLimit,
+        offset: 0,
+        ...input
+      },
+      signal
+    )) as { items?: AidSearchItem[] | null } | null;
+
+    const items = (searchRes?.items ?? []).filter((item): item is AidSearchItem =>
+      Boolean(item?.shortId && !item.deletedAt)
+    );
+    this.searchLaneCache.set(cacheKey, this.makeTimed(items));
     return items;
   }
 
@@ -476,34 +611,48 @@ export class AidDriver implements SchemanixDriver {
     return scripts;
   }
 
-  private async getScenario(shortId: string, signal?: AbortSignal): Promise<AidScenarioDetail | null> {
+  private async getScenario(
+    shortId: string,
+    viewPublished = false,
+    signal?: AbortSignal
+  ): Promise<AidScenarioDetail | null> {
     if (signal?.aborted) {
       throw VFSError.eintr("", "EINTR: operation aborted");
     }
-    const hit = this.getCached(this.scenarioDetailCache.get(shortId));
+    const cacheMap = viewPublished ? this.scenarioPublishedCache : this.scenarioDetailCache;
+    const hit = this.getCached(cacheMap.get(shortId));
     if (hit !== undefined) return hit;
 
-    let pending = this.inflightScenarios.get(shortId);
+    const inflightKey = `${shortId}:${viewPublished ? "pub" : "draft"}`;
+    let pending = this.inflightScenarios.get(inflightKey);
     if (!pending) {
       const epoch = this.getContainerEpoch("scenario", shortId);
-      // Default to draft state (viewPublished: false) per Golden Rule 7
-      pending = (this.sdk.getScenario(shortId, false) as Promise<AidScenarioDetail | null>)
+      pending = (this.sdk.getScenario(shortId, viewPublished) as Promise<AidScenarioDetail | null>)
         .then((scn) => {
           const normalized = scn ?? null;
           if (this.getContainerEpoch("scenario", shortId) === epoch) {
-            this.scenarioDetailCache.set(shortId, this.makeTimed(normalized));
+            cacheMap.set(shortId, this.makeTimed(normalized));
           }
           return normalized;
         })
         .finally(() => {
-          if (this.inflightScenarios.get(shortId) === pending) {
-            this.inflightScenarios.delete(shortId);
+          if (this.inflightScenarios.get(inflightKey) === pending) {
+            this.inflightScenarios.delete(inflightKey);
           }
         });
-      this.inflightScenarios.set(shortId, pending);
+      this.inflightScenarios.set(inflightKey, pending);
     }
 
     return raceWithAbort(pending, signal);
+  }
+
+  private async getCurrentUsername(signal?: AbortSignal): Promise<string> {
+    try {
+      const { username } = await this.resolveHomeDirectory(signal);
+      return username;
+    } catch {
+      return "me";
+    }
   }
 
   private async resolveActiveShortId(signal?: AbortSignal): Promise<string | null> {
@@ -520,29 +669,122 @@ export class AidDriver implements SchemanixDriver {
     return liveItems[0]?.shortId ?? null;
   }
 
-  private async resolveActiveAdventureDir(signal?: AbortSignal): Promise<string | null> {
+  private async resolveActiveAdventureDir(
+    username: string,
+    signal?: AbortSignal
+  ): Promise<string | null> {
     const targetShortId = await this.resolveActiveShortId(signal);
     if (!targetShortId) return null;
 
     const items = await this.listCatalog("adventure", signal);
-    const match = items.find((item) => item.shortId === targetShortId);
+    const liveItems = items.filter((item) => !item.deletedAt);
+    const mapped = buildContainerDirMap(liveItems);
+    const match = mapped.find((e) => e.item.shortId === targetShortId);
     if (match) {
-      return `/adventures/${formatEntityDirName(match.title, match.shortId)}`;
+      return `/home/${username}/adventures/${match.dirName}`;
     }
 
     const detail = await this.getAdventure(targetShortId, signal);
     if (!detail) return null;
-    return `/adventures/${formatEntityDirName(detail.title, detail.shortId)}`;
+    return `/home/${username}/adventures/${sanitizeSegment(detail.title, detail.shortId)}`;
+  }
+
+  private resolveShortIdFromItems(items: ReadonlyArray<AidSearchItem>, segment: string): string {
+    const mapped = buildContainerDirMap(items);
+    const byDir = mapped.find((e) => e.dirName === segment);
+    if (byDir) return byDir.item.shortId;
+    const byShortId = items.find((it) => it.shortId === segment);
+    if (byShortId) return byShortId.shortId;
+    return extractShortIdFromSegment(segment);
   }
 
   private async resolveShortIdFromSegment(
     contentType: "adventure" | "scenario",
     segment: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    inTrash = false
   ): Promise<string> {
     const items = await this.listCatalog(contentType, signal);
-    const bySlug = items.find((it) => formatEntityDirName(it.title, it.shortId) === segment);
-    return bySlug?.shortId ?? extractShortIdFromSegment(segment);
+    const scoped = items.filter((it) => (inTrash ? Boolean(it.deletedAt) : !it.deletedAt));
+    return this.resolveShortIdFromItems(scoped.length > 0 ? scoped : items, segment);
+  }
+
+  private buildContainerEntries(
+    items: ReadonlyArray<AidSearchItem>,
+    ownerFallback: string | undefined,
+    isScenario: boolean,
+    includeOwner: boolean
+  ): VFSDirEntry[] {
+    const mapped = buildContainerDirMap(items);
+    return mapped.map(({ dirName, item }) => {
+      const mtime = parseDate(item.editedAt ?? item.updatedAt ?? item.createdAt);
+      const modeTag = item.published ? (item.unlisted ? "d:unl" : "d:pub") : "d:prv";
+      const metric = isScenario
+        ? { value: item.adventuresPlayed ?? 0, unit: "p" }
+        : { value: item.actionCount ?? 0, unit: "a" };
+      return {
+        name: dirName,
+        type: "directory" as const,
+        size: 0,
+        mtime,
+        modeTag,
+        owner: includeOwner ? item.user?.username ?? ownerFallback : undefined,
+        metric,
+        metadata: {
+          shortId: item.shortId,
+          published: Boolean(item.published),
+          unlisted: Boolean(item.unlisted),
+          rating: item.contentRating ?? undefined,
+          usesScripts: item.usesScripts ?? undefined,
+          thirdPerson: item.thirdPerson ?? undefined,
+          plays: item.adventuresPlayed ?? undefined,
+          actions: item.actionCount ?? undefined,
+          votes: item.voteCount ?? undefined,
+          saves: item.saveCount ?? undefined,
+          comments: item.commentCount ?? undefined,
+          tags: item.tags && item.tags.length > 0 ? item.tags : undefined
+        },
+        entityId: item.shortId
+      };
+    });
+  }
+
+  private buildContainerNodeMeta(
+    item: AidSearchItem | undefined,
+    fallbackId: string,
+    isScenario: boolean,
+    publishedFlag?: boolean | null,
+    unlistedFlag?: boolean | null,
+    ownerName?: string | null
+  ): NodeDisplayProps {
+    const published = item?.published ?? publishedFlag ?? false;
+    const unlisted = item?.unlisted ?? unlistedFlag ?? false;
+    const modeTag = published ? (unlisted ? "d:unl" : "d:pub") : "d:prv";
+    const metric = item
+      ? {
+          value: isScenario ? item.adventuresPlayed ?? 0 : item.actionCount ?? 0,
+          unit: isScenario ? "p" : "a"
+        }
+      : undefined;
+    return {
+      modeTag,
+      owner: item?.user?.username ?? ownerName ?? undefined,
+      metric,
+      metadata: {
+        shortId: fallbackId,
+        published: Boolean(published),
+        unlisted: Boolean(unlisted),
+        rating: item?.contentRating ?? undefined,
+        usesScripts: item?.usesScripts ?? undefined,
+        thirdPerson: item?.thirdPerson ?? undefined,
+        plays: item?.adventuresPlayed ?? undefined,
+        actions: item?.actionCount ?? undefined,
+        votes: item?.voteCount ?? undefined,
+        saves: item?.saveCount ?? undefined,
+        comments: item?.commentCount ?? undefined,
+        tags: item?.tags && item.tags.length > 0 ? item.tags : undefined
+      }
+    };
   }
 
   private buildTagIndex(items: ReadonlyArray<AidSearchItem>): Map<string, AidSearchItem[]> {
@@ -564,14 +806,16 @@ export class AidDriver implements SchemanixDriver {
     cards: ReadonlyArray<AidStoryCardLike>,
     subSegments: string[],
     fullPath: string,
-    defaultMtime: Date
+    defaultMtime: Date,
+    readOnly = false
   ): VirtualNode {
     const cardEntries = buildCardFileMap(cards);
+    const fileMode = readOnly ? "f:ro" : "f:rw";
 
     if (subSegments.length === 0) {
       const entries: VFSDirEntry[] = [
-        { name: "by-type", type: "directory", size: 0, mtime: defaultMtime },
-        { name: "pinned", type: "directory", size: 0, mtime: defaultMtime }
+        { name: "by-type", type: "directory", size: 0, mtime: defaultMtime, modeTag: "d:dir" },
+        { name: "pinned", type: "directory", size: 0, mtime: defaultMtime, modeTag: "d:dir" }
       ];
       for (const item of cardEntries) {
         const yamlText = serializeStoryCardYaml({
@@ -589,10 +833,18 @@ export class AidDriver implements SchemanixDriver {
           type: "file",
           size: byteLength(yamlText),
           mtime: parseDate(item.card.updatedAt ?? undefined),
+          modeTag: fileMode,
+          metadata: {
+            id: String(item.card.id),
+            type: item.card.type ?? "Custom",
+            pinned: Boolean(item.card.isPinned),
+            characterCreation: Boolean(item.card.useForCharacterCreation),
+            keys: item.card.keys ?? ""
+          },
           entityId: String(item.card.id)
         });
       }
-      return { kind: "dir", entries, mtime: defaultMtime };
+      return { kind: "dir", entries, mtime: defaultMtime, modeTag: "d:dir" };
     }
 
     const head = subSegments[0];
@@ -603,10 +855,12 @@ export class AidDriver implements SchemanixDriver {
         return {
           kind: "dir",
           mtime: defaultMtime,
+          modeTag: "d:dir",
           entries: pinned.map((item) => ({
             name: item.fileName,
             type: "symlink",
             target: `../${item.fileName}`,
+            modeTag: "link",
             entityId: String(item.card.id)
           }))
         };
@@ -618,6 +872,7 @@ export class AidDriver implements SchemanixDriver {
           kind: "symlink",
           target: `../${match.fileName}`,
           mtime: parseDate(match.card.updatedAt ?? undefined),
+          modeTag: "link",
           entityId: String(match.card.id)
         };
       }
@@ -637,9 +892,16 @@ export class AidDriver implements SchemanixDriver {
         return {
           kind: "dir",
           mtime: defaultMtime,
+          modeTag: "d:dir",
           entries: Array.from(byType.keys())
             .sort()
-            .map((typeName) => ({ name: typeName, type: "directory", size: 0, mtime: defaultMtime }))
+            .map((typeName) => ({
+              name: typeName,
+              type: "directory",
+              size: 0,
+              mtime: defaultMtime,
+              modeTag: "d:dir"
+            }))
         };
       }
 
@@ -650,10 +912,12 @@ export class AidDriver implements SchemanixDriver {
         return {
           kind: "dir",
           mtime: defaultMtime,
+          modeTag: "d:dir",
           entries: bucket.map((item) => ({
             name: item.fileName,
             type: "symlink",
             target: `../../${item.fileName}`,
+            modeTag: "link",
             entityId: String(item.card.id)
           }))
         };
@@ -666,6 +930,7 @@ export class AidDriver implements SchemanixDriver {
           kind: "symlink",
           target: `../../${match.fileName}`,
           mtime: parseDate(match.card.updatedAt ?? undefined),
+          modeTag: "link",
           entityId: String(match.card.id)
         };
       }
@@ -690,6 +955,14 @@ export class AidDriver implements SchemanixDriver {
         kind: "file",
         content: yamlText,
         mtime: parseDate(match.card.updatedAt ?? undefined),
+        modeTag: fileMode,
+        metadata: {
+          id: String(match.card.id),
+          type: match.card.type ?? "Custom",
+          pinned: Boolean(match.card.isPinned),
+          characterCreation: Boolean(match.card.useForCharacterCreation),
+          keys: match.card.keys ?? ""
+        },
         entityId: String(match.card.id)
       };
     }
@@ -697,39 +970,43 @@ export class AidDriver implements SchemanixDriver {
     throw VFSError.enoent(fullPath);
   }
 
-  private async resolveAdventureSubtree(
-    advKey: string,
+  private async resolveAdventureSubtreeByShortId(
+    shortId: string,
     subSegments: string[],
     fullPath: string,
+    readOnly: boolean,
+    catalogItem?: AidSearchItem,
     signal?: AbortSignal
   ): Promise<VirtualNode> {
-    const shortId = await this.resolveShortIdFromSegment("adventure", advKey, signal);
     const adv = await this.getAdventure(shortId, signal);
     if (!adv) {
       throw VFSError.enoent(fullPath);
     }
 
     const mtime = parseDate(adv.editedAt ?? adv.createdAt);
+    const ctxMode = readOnly ? "f:ro" : "f:rw";
+    const metaProps = this.buildContainerNodeMeta(catalogItem, adv.shortId, false);
 
     if (subSegments.length === 0) {
       const historyText = this.formatActionHistory(adv.actionWindow ?? []);
       return {
         kind: "dir",
         mtime,
-        entityId: adv.id,
+        entityId: adv.shortId,
+        ...metaProps,
         entries: [
-          { name: "cards", type: "directory", size: 0, mtime },
-          { name: "context", type: "directory", size: 0, mtime },
-          { name: "history.log", type: "file", size: byteLength(historyText), mtime },
-          { name: "scripts", type: "directory", size: 0, mtime },
-          { name: "state", type: "directory", size: 0, mtime }
+          { name: "cards", type: "directory", size: 0, mtime, modeTag: "d:dir" },
+          { name: "context", type: "directory", size: 0, mtime, modeTag: "d:dir" },
+          { name: "history.log", type: "file", size: byteLength(historyText), mtime, modeTag: "f:ro" },
+          { name: "scripts", type: "directory", size: 0, mtime, modeTag: "d:dir" },
+          { name: "state", type: "directory", size: 0, mtime, modeTag: "d:dir" }
         ]
       };
     }
 
     const section = subSegments[0];
     if (section === "cards") {
-      return this.resolveCardsNode(adv.storyCards ?? [], subSegments.slice(1), fullPath, mtime);
+      return this.resolveCardsNode(adv.storyCards ?? [], subSegments.slice(1), fullPath, mtime, readOnly);
     }
 
     if (section === "context") {
@@ -743,16 +1020,18 @@ export class AidDriver implements SchemanixDriver {
         return {
           kind: "dir",
           mtime,
+          modeTag: "d:dir",
           entries: Object.entries(files).map(([name, text]) => ({
             name,
             type: "file",
             size: byteLength(text),
-            mtime
+            mtime,
+            modeTag: ctxMode
           }))
         };
       }
       if (subSegments.length === 2 && subSegments[1] in files) {
-        return { kind: "file", content: files[subSegments[1]], mtime };
+        return { kind: "file", content: files[subSegments[1]], mtime, modeTag: ctxMode };
       }
       throw VFSError.enoent(fullPath);
     }
@@ -764,11 +1043,14 @@ export class AidDriver implements SchemanixDriver {
         return {
           kind: "dir",
           mtime,
-          entries: [{ name: "attached_scripts.json", type: "file", size: byteLength(jsonText), mtime }]
+          modeTag: "d:dir",
+          entries: [
+            { name: "attached_scripts.json", type: "file", size: byteLength(jsonText), mtime, modeTag: "f:ro" }
+          ]
         };
       }
       if (subSegments.length === 2 && subSegments[1] === "attached_scripts.json") {
-        return { kind: "file", content: jsonText, mtime };
+        return { kind: "file", content: jsonText, mtime, modeTag: "f:ro" };
       }
       throw VFSError.enoent(fullPath);
     }
@@ -779,11 +1061,12 @@ export class AidDriver implements SchemanixDriver {
         return {
           kind: "dir",
           mtime,
-          entries: [{ name: "gameState.json", type: "file", size: byteLength(jsonText), mtime }]
+          modeTag: "d:dir",
+          entries: [{ name: "gameState.json", type: "file", size: byteLength(jsonText), mtime, modeTag: ctxMode }]
         };
       }
       if (subSegments.length === 2 && subSegments[1] === "gameState.json") {
-        return { kind: "file", content: jsonText, mtime };
+        return { kind: "file", content: jsonText, mtime, modeTag: ctxMode };
       }
       throw VFSError.enoent(fullPath);
     }
@@ -792,21 +1075,24 @@ export class AidDriver implements SchemanixDriver {
       return {
         kind: "file",
         content: this.formatActionHistory(adv.actionWindow ?? []),
-        mtime
+        mtime,
+        modeTag: "f:ro"
       };
     }
 
     throw VFSError.enoent(fullPath);
   }
 
-  private async resolveScenarioSubtree(
-    scnKey: string,
+  private async resolveScenarioSubtreeByShortId(
+    shortId: string,
     subSegments: string[],
     fullPath: string,
+    readOnly: boolean,
+    viewPublished: boolean,
+    catalogItem?: AidSearchItem,
     signal?: AbortSignal
   ): Promise<VirtualNode> {
-    const shortId = await this.resolveShortIdFromSegment("scenario", scnKey, signal);
-    const scn = await this.getScenario(shortId, signal);
+    const scn = await this.getScenario(shortId, viewPublished, signal);
     if (!scn) {
       throw VFSError.enoent(fullPath);
     }
@@ -814,28 +1100,38 @@ export class AidDriver implements SchemanixDriver {
     const mtime = parseDate(scn.updatedAt ?? scn.createdAt);
     const state = scn.state ?? {};
     const promptText = state.prompt ?? "";
+    const fileMode = readOnly ? "f:ro" : "f:rw";
+    const metaProps = this.buildContainerNodeMeta(
+      catalogItem,
+      scn.shortId,
+      true,
+      scn.published,
+      scn.unlisted,
+      scn.user?.username
+    );
 
     if (subSegments.length === 0) {
       return {
         kind: "dir",
         mtime,
-        entityId: scn.id,
+        entityId: scn.shortId,
+        ...metaProps,
         entries: [
-          { name: "cards", type: "directory", size: 0, mtime },
-          { name: "context", type: "directory", size: 0, mtime },
-          { name: "prompt.txt", type: "file", size: byteLength(promptText), mtime },
-          { name: "scripts", type: "directory", size: 0, mtime }
+          { name: "cards", type: "directory", size: 0, mtime, modeTag: "d:dir" },
+          { name: "context", type: "directory", size: 0, mtime, modeTag: "d:dir" },
+          { name: "prompt.txt", type: "file", size: byteLength(promptText), mtime, modeTag: fileMode },
+          { name: "scripts", type: "directory", size: 0, mtime, modeTag: "d:dir" }
         ]
       };
     }
 
     const section = subSegments[0];
     if (section === "prompt.txt" && subSegments.length === 1) {
-      return { kind: "file", content: promptText, mtime };
+      return { kind: "file", content: promptText, mtime, modeTag: fileMode };
     }
 
     if (section === "cards") {
-      return this.resolveCardsNode(state.storyCards ?? [], subSegments.slice(1), fullPath, mtime);
+      return this.resolveCardsNode(state.storyCards ?? [], subSegments.slice(1), fullPath, mtime, readOnly);
     }
 
     if (section === "context") {
@@ -849,16 +1145,18 @@ export class AidDriver implements SchemanixDriver {
         return {
           kind: "dir",
           mtime,
+          modeTag: "d:dir",
           entries: Object.entries(files).map(([name, text]) => ({
             name,
             type: "file",
             size: byteLength(text),
-            mtime
+            mtime,
+            modeTag: fileMode
           }))
         };
       }
       if (subSegments.length === 2 && subSegments[1] in files) {
-        return { kind: "file", content: files[subSegments[1]], mtime };
+        return { kind: "file", content: files[subSegments[1]], mtime, modeTag: fileMode };
       }
       throw VFSError.enoent(fullPath);
     }
@@ -875,16 +1173,18 @@ export class AidDriver implements SchemanixDriver {
         return {
           kind: "dir",
           mtime,
+          modeTag: "d:dir",
           entries: Object.entries(files).map(([name, text]) => ({
             name,
             type: "file",
             size: byteLength(text),
-            mtime
+            mtime,
+            modeTag: fileMode
           }))
         };
       }
       if (subSegments.length === 2 && subSegments[1] in files) {
-        return { kind: "file", content: files[subSegments[1]], mtime };
+        return { kind: "file", content: files[subSegments[1]], mtime, modeTag: fileMode };
       }
       throw VFSError.enoent(fullPath);
     }
@@ -917,193 +1217,487 @@ export class AidDriver implements SchemanixDriver {
     if (segments.length === 0) {
       return {
         kind: "dir",
+        modeTag: "d:dir",
         entries: [
-          { name: "adventures", type: "directory", size: 0 },
-          { name: "scenarios", type: "directory", size: 0 },
-          { name: "user", type: "directory", size: 0 }
+          { name: "home", type: "directory", size: 0, modeTag: "d:dir" },
+          { name: "search", type: "directory", size: 0, modeTag: "d:dir" }
         ]
       };
     }
 
     const rootSection = segments[0];
 
-    if (rootSection === "user") {
-      const user = await this.getUser(signal);
-      const profileObj = user
-        ? {
-            id: user.id,
-            publicId: user.publicId ?? null,
-            username: user.username ?? null,
-            email: user.email ?? null,
-            firebaseUid: user.firebaseUid ?? null,
-            createdAt: user.createdAt ?? null,
-            publishedCreationsCount: user.publishedCreationsCount ?? 0,
-            continueAdventure: user.continueAdventure ?? null
-          }
-        : {};
-      const profileText = toJsonText(profileObj);
-      const settingsText = toJsonText(user?.settings ?? {});
-      const mtime = parseDate(user?.createdAt);
-
+    if (rootSection === "home") {
+      const currentUsername = await this.getCurrentUsername(signal);
       if (segments.length === 1) {
+        const names = new Set<string>([currentUsername, ...this.visitedCreators]);
         return {
           kind: "dir",
-          mtime,
+          modeTag: "d:dir",
+          entries: Array.from(names)
+            .sort((a, b) => a.localeCompare(b))
+            .map((name) => ({ name, type: "directory", size: 0, modeTag: "d:dir" }))
+        };
+      }
+
+      const targetUserSeg = segments[1];
+      const isSelf = targetUserSeg.toLowerCase() === currentUsername.toLowerCase();
+
+      if (isSelf) {
+        const user = await this.getUser(signal);
+        const profileObj = user
+          ? {
+              id: user.id,
+              publicId: user.publicId ?? null,
+              username: user.username ?? null,
+              email: user.email ?? null,
+              firebaseUid: user.firebaseUid ?? null,
+              createdAt: user.createdAt ?? null,
+              publishedCreationsCount: user.publishedCreationsCount ?? 0,
+              continueAdventure: user.continueAdventure ?? null
+            }
+          : {};
+        const profileText = toJsonText(profileObj);
+        const settingsText = toJsonText(user?.settings ?? {});
+        const mtime = parseDate(user?.createdAt);
+
+        if (segments.length === 2) {
+          return {
+            kind: "dir",
+            mtime,
+            modeTag: "d:dir",
+            entries: [
+              { name: "adventures", type: "directory", size: 0, mtime, modeTag: "d:dir" },
+              { name: "profile.json", type: "file", size: byteLength(profileText), mtime, modeTag: "f:ro" },
+              { name: "scenarios", type: "directory", size: 0, mtime, modeTag: "d:dir" },
+              { name: "settings.json", type: "file", size: byteLength(settingsText), mtime, modeTag: "f:ro" }
+            ]
+          };
+        }
+
+        const area = segments[2];
+        if (area === "profile.json" && segments.length === 3) {
+          return { kind: "file", content: profileText, mtime, modeTag: "f:ro", entityId: user?.id };
+        }
+        if (area === "settings.json" && segments.length === 3) {
+          return { kind: "file", content: settingsText, mtime, modeTag: "f:ro", entityId: user?.id };
+        }
+
+        if (area === "adventures" || area === "scenarios") {
+          const contentType = area === "adventures" ? "adventure" : "scenario";
+          const isScenario = contentType === "scenario";
+          const items = await this.listCatalog(contentType, signal);
+          const liveItems = items.filter((item) => !item.deletedAt);
+          const trashItems = items.filter((item) => Boolean(item.deletedAt));
+          const byTag = this.buildTagIndex(items);
+
+          if (segments.length === 3) {
+            const entries: VFSDirEntry[] = [];
+            if (!isScenario) {
+              const activeTarget = await this.resolveActiveAdventureDir(currentUsername, signal);
+              if (activeTarget) {
+                entries.push({ name: "active", type: "symlink", target: activeTarget, modeTag: "link" });
+              }
+            }
+            entries.push({ name: "by-tag", type: "directory", size: 0, modeTag: "d:dir" });
+            entries.push({ name: "trash", type: "directory", size: 0, modeTag: "d:dir" });
+            entries.push(...this.buildContainerEntries(liveItems, currentUsername, isScenario, false));
+            return { kind: "dir", modeTag: "d:dir", entries };
+          }
+
+          const sub = segments[3];
+          if (!isScenario && sub === "active") {
+            const activeTarget = await this.resolveActiveAdventureDir(currentUsername, signal);
+            if (!activeTarget) throw VFSError.enoent(norm);
+            if (segments.length === 4 && !followFinalSymlink) {
+              return { kind: "symlink", target: activeTarget, modeTag: "link" };
+            }
+            const rest = segments.slice(4);
+            const redirected = rest.length > 0 ? joinPath(activeTarget, ...rest) : activeTarget;
+            return this.resolveNode(redirected, followFinalSymlink, signal, depth + 1);
+          }
+
+          if (sub === "trash") {
+            if (segments.length === 4) {
+              return {
+                kind: "dir",
+                modeTag: "d:dir",
+                entries: this.buildContainerEntries(trashItems, currentUsername, isScenario, false)
+              };
+            }
+            const shortId = this.resolveShortIdFromItems(trashItems, segments[4]);
+            const catItem = trashItems.find((it) => it.shortId === shortId);
+            const resolvedSub = isScenario
+              ? await this.resolveScenarioSubtreeByShortId(
+                  shortId,
+                  segments.slice(5),
+                  norm,
+                  false,
+                  false,
+                  catItem,
+                  signal
+                )
+              : await this.resolveAdventureSubtreeByShortId(
+                  shortId,
+                  segments.slice(5),
+                  norm,
+                  false,
+                  catItem,
+                  signal
+                );
+            if (resolvedSub.kind === "symlink" && followFinalSymlink) {
+              const targetAbs = resolvedSub.target.startsWith("/")
+                ? normalizePath(resolvedSub.target)
+                : joinPath(dirname(norm), resolvedSub.target);
+              return this.resolveNode(targetAbs, true, signal, depth + 1);
+            }
+            return resolvedSub;
+          }
+
+          if (sub === "by-tag") {
+            if (segments.length === 4) {
+              return {
+                kind: "dir",
+                modeTag: "d:dir",
+                entries: Array.from(byTag.keys())
+                  .sort()
+                  .map((tag) => ({ name: tag, type: "directory", size: 0, modeTag: "d:dir" }))
+              };
+            }
+            const tagBucket = byTag.get(segments[4]);
+            if (!tagBucket) throw VFSError.enoent(norm);
+            const tagMapped = buildContainerDirMap(tagBucket);
+            if (segments.length === 5) {
+              return {
+                kind: "dir",
+                modeTag: "d:dir",
+                entries: tagMapped.map(({ dirName, item }) => ({
+                  name: dirName,
+                  type: "symlink",
+                  target: `../../${dirName}`,
+                  modeTag: "link",
+                  entityId: item.shortId
+                }))
+              };
+            }
+            const match = tagMapped.find(
+              (entry) => entry.dirName === segments[5] || entry.item.shortId === segments[5]
+            );
+            if (!match) throw VFSError.enoent(norm);
+            const liveMapped = buildContainerDirMap(liveItems);
+            const targetDir =
+              liveMapped.find((e) => e.item.shortId === match.item.shortId)?.dirName ?? match.dirName;
+            if (segments.length === 6 && !followFinalSymlink) {
+              return { kind: "symlink", target: `../../${targetDir}`, modeTag: "link", entityId: match.item.shortId };
+            }
+            const targetAbs = `/home/${currentUsername}/${area}/${targetDir}`;
+            const rest = segments.slice(6);
+            return this.resolveNode(
+              rest.length > 0 ? joinPath(targetAbs, ...rest) : targetAbs,
+              followFinalSymlink,
+              signal,
+              depth + 1
+            );
+          }
+
+          const shortId = this.resolveShortIdFromItems(liveItems, sub);
+          const catItem = liveItems.find((it) => it.shortId === shortId);
+          const resolvedSub = isScenario
+            ? await this.resolveScenarioSubtreeByShortId(
+                shortId,
+                segments.slice(4),
+                norm,
+                false,
+                false,
+                catItem,
+                signal
+              )
+            : await this.resolveAdventureSubtreeByShortId(
+                shortId,
+                segments.slice(4),
+                norm,
+                false,
+                catItem,
+                signal
+              );
+          if (resolvedSub.kind === "symlink" && followFinalSymlink) {
+            const targetAbs = resolvedSub.target.startsWith("/")
+              ? normalizePath(resolvedSub.target)
+              : joinPath(dirname(norm), resolvedSub.target);
+            return this.resolveNode(targetAbs, true, signal, depth + 1);
+          }
+          return resolvedSub;
+        }
+
+        throw VFSError.enoent(norm);
+      }
+
+      // Autofs-like public creator directory: /home/<other_username>
+      const pubUser = await this.getPublicUser(targetUserSeg, signal);
+      if (!pubUser) {
+        throw VFSError.enoent(norm);
+      }
+      const canonicalUser = pubUser.username || targetUserSeg;
+      this.visitedCreators.add(canonicalUser);
+
+      const profileText = toJsonText({
+        id: pubUser.id,
+        publicId: pubUser.publicId ?? null,
+        username: canonicalUser,
+        createdAt: pubUser.createdAt ?? null,
+        publishedCreationsCount: pubUser.publishedCreationsCount ?? 0
+      });
+      const userMtime = parseDate(pubUser.createdAt);
+
+      if (segments.length === 2) {
+        return {
+          kind: "dir",
+          mtime: userMtime,
+          modeTag: "d:dir",
+          owner: canonicalUser,
           entries: [
-            { name: "profile.json", type: "file", size: byteLength(profileText), mtime },
-            { name: "settings.json", type: "file", size: byteLength(settingsText), mtime }
+            { name: "adventures", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir" },
+            { name: "profile.json", type: "file", size: byteLength(profileText), mtime: userMtime, modeTag: "f:ro" },
+            { name: "scenarios", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir" }
           ]
         };
       }
-      if (segments.length === 2 && segments[1] === "profile.json") {
-        return { kind: "file", content: profileText, mtime, entityId: user?.id };
-      }
-      if (segments.length === 2 && segments[1] === "settings.json") {
-        return { kind: "file", content: settingsText, mtime, entityId: user?.id };
-      }
-      throw VFSError.enoent(norm);
-    }
 
-    if (rootSection === "adventures" || rootSection === "scenarios") {
-      const contentType = rootSection === "adventures" ? "adventure" : "scenario";
-      const items = await this.listCatalog(contentType, signal);
-      const liveItems = items.filter((item) => !item.deletedAt);
-      const trashItems = items.filter((item) => Boolean(item.deletedAt));
-      const byTag = this.buildTagIndex(items);
-
-      if (segments.length === 1) {
-        const entries: VFSDirEntry[] = [];
-        if (rootSection === "adventures") {
-          const activeTarget = await this.resolveActiveAdventureDir(signal);
-          if (activeTarget) {
-            entries.push({ name: "active", type: "symlink", target: activeTarget });
-          }
-        }
-        entries.push({ name: "by-tag", type: "directory", size: 0 });
-        entries.push({ name: "trash", type: "directory", size: 0 });
-        for (const item of liveItems) {
-          entries.push({
-            name: formatEntityDirName(item.title, item.shortId),
-            type: "directory",
-            size: 0,
-            mtime: parseDate(item.editedAt ?? item.updatedAt ?? item.createdAt),
-            entityId: item.id
-          });
-        }
-        return { kind: "dir", entries };
+      const area = segments[2];
+      if (area === "profile.json" && segments.length === 3) {
+        return { kind: "file", content: profileText, mtime: userMtime, modeTag: "f:ro", entityId: pubUser.id };
       }
 
-      const sub = segments[1];
-
-      if (rootSection === "adventures" && sub === "active") {
-        const activeTarget = await this.resolveActiveAdventureDir(signal);
-        if (!activeTarget) {
-          throw VFSError.enoent(norm);
-        }
-        if (segments.length === 2 && !followFinalSymlink) {
-          return { kind: "symlink", target: activeTarget };
-        }
-        const rest = segments.slice(2);
-        const redirected = rest.length > 0 ? joinPath(activeTarget, ...rest) : activeTarget;
-        return this.resolveNode(redirected, followFinalSymlink, signal, depth + 1);
-      }
-
-      if (sub === "trash") {
-        if (segments.length === 2) {
-          return {
-            kind: "dir",
-            entries: trashItems.map((item) => ({
-              name: formatEntityDirName(item.title, item.shortId),
-              type: "directory",
-              size: 0,
-              mtime: parseDate(item.deletedAt ?? item.updatedAt),
-              entityId: item.id
-            }))
-          };
-        }
-        return contentType === "adventure"
-          ? this.resolveAdventureSubtree(segments[2], segments.slice(3), norm, signal)
-          : this.resolveScenarioSubtree(segments[2], segments.slice(3), norm, signal);
-      }
-
-      if (sub === "by-tag") {
-        if (segments.length === 2) {
-          return {
-            kind: "dir",
-            entries: Array.from(byTag.keys())
-              .sort()
-              .map((tag) => ({ name: tag, type: "directory", size: 0 }))
-          };
-        }
-        const tagBucket = byTag.get(segments[2]);
-        if (!tagBucket) throw VFSError.enoent(norm);
+      if (area === "adventures" || area === "scenarios") {
+        const isScenario = area === "scenarios";
+        const items = await this.listCreatorCatalog(
+          canonicalUser,
+          isScenario ? "scenario" : "adventure",
+          signal
+        );
         if (segments.length === 3) {
           return {
             kind: "dir",
-            entries: tagBucket.map((item) => {
-              const dirName = formatEntityDirName(item.title, item.shortId);
-              return {
-                name: dirName,
-                type: "symlink",
-                target: `../../${dirName}`,
-                entityId: item.id
-              };
-            })
+            modeTag: "d:dir",
+            entries: this.buildContainerEntries(items, canonicalUser, isScenario, false)
           };
         }
-        const match = tagBucket.find(
-          (item) =>
-            formatEntityDirName(item.title, item.shortId) === segments[3] ||
-            item.shortId === segments[3]
-        );
-        if (!match) throw VFSError.enoent(norm);
-        const targetDir = formatEntityDirName(match.title, match.shortId);
-        if (segments.length === 4 && !followFinalSymlink) {
-          return { kind: "symlink", target: `../../${targetDir}`, entityId: match.id };
+        const shortId = this.resolveShortIdFromItems(items, segments[3]);
+        const catItem = items.find((it) => it.shortId === shortId);
+        const resolvedSub = isScenario
+          ? await this.resolveScenarioSubtreeByShortId(
+              shortId,
+              segments.slice(4),
+              norm,
+              true,
+              true,
+              catItem,
+              signal
+            )
+          : await this.resolveAdventureSubtreeByShortId(
+              shortId,
+              segments.slice(4),
+              norm,
+              true,
+              catItem,
+              signal
+            );
+        if (resolvedSub.kind === "symlink" && followFinalSymlink) {
+          const targetAbs = resolvedSub.target.startsWith("/")
+            ? normalizePath(resolvedSub.target)
+            : joinPath(dirname(norm), resolvedSub.target);
+          return this.resolveNode(targetAbs, true, signal, depth + 1);
         }
-        const targetAbs = `/${rootSection}/${targetDir}`;
-        const rest = segments.slice(4);
-        return this.resolveNode(
-          rest.length > 0 ? joinPath(targetAbs, ...rest) : targetAbs,
-          followFinalSymlink,
-          signal,
-          depth + 1
+        return resolvedSub;
+      }
+
+      throw VFSError.enoent(norm);
+    }
+
+    if (rootSection === "search") {
+      if (segments.length === 1) {
+        return {
+          kind: "dir",
+          modeTag: "d:dir",
+          entries: [
+            { name: "by-id", type: "directory", size: 0, modeTag: "d:dir" },
+            { name: "scenarios", type: "directory", size: 0, modeTag: "d:dir" }
+          ]
+        };
+      }
+
+      if (segments[1] === "by-id") {
+        if (segments.length === 2) {
+          return { kind: "dir", modeTag: "d:dir", entries: [] };
+        }
+        const targetId = segments[2];
+        const rest = segments.slice(3);
+        const scn = await this.getScenario(targetId, true, signal).catch(() => null);
+        if (scn) {
+          const resolved = await this.resolveScenarioSubtreeByShortId(
+            targetId,
+            rest,
+            norm,
+            true,
+            true,
+            undefined,
+            signal
+          );
+          if (resolved.kind === "symlink" && followFinalSymlink) {
+            const targetAbs = resolved.target.startsWith("/")
+              ? normalizePath(resolved.target)
+              : joinPath(dirname(norm), resolved.target);
+            return this.resolveNode(targetAbs, true, signal, depth + 1);
+          }
+          return resolved;
+        }
+        const adv = await this.getAdventure(targetId, signal).catch(() => null);
+        if (adv) {
+          const resolved = await this.resolveAdventureSubtreeByShortId(
+            targetId,
+            rest,
+            norm,
+            true,
+            undefined,
+            signal
+          );
+          if (resolved.kind === "symlink" && followFinalSymlink) {
+            const targetAbs = resolved.target.startsWith("/")
+              ? normalizePath(resolved.target)
+              : joinPath(dirname(norm), resolved.target);
+            return this.resolveNode(targetAbs, true, signal, depth + 1);
+          }
+          return resolved;
+        }
+        throw VFSError.enoent(norm);
+      }
+
+      if (segments[1] === "scenarios") {
+        if (segments.length === 2) {
+          return {
+            kind: "dir",
+            modeTag: "d:dir",
+            entries: [
+              { name: "by-tag", type: "directory", size: 0, modeTag: "d:dir" },
+              { name: "newest", type: "directory", size: 0, modeTag: "d:dir" },
+              { name: "popular", type: "directory", size: 0, modeTag: "d:dir" },
+              { name: "query", type: "directory", size: 0, modeTag: "d:dir" },
+              { name: "trending", type: "directory", size: 0, modeTag: "d:dir" }
+            ]
+          };
+        }
+
+        const lane = segments[2];
+        let items: AidSearchItem[] | null = null;
+        let containerOffset = 3;
+
+        if (lane === "popular" || lane === "trending" || lane === "newest") {
+          items = await this.listSearchLane(`lane:${lane}`, { sortOrder: lane }, signal);
+          containerOffset = 3;
+        } else if (lane === "by-tag") {
+          if (segments.length === 3) {
+            return {
+              kind: "dir",
+              modeTag: "d:dir",
+              entries: Array.from(this.visitedSearchTags)
+                .sort()
+                .map((tag) => ({ name: tag, type: "directory", size: 0, modeTag: "d:dir" }))
+            };
+          }
+          const tag = segments[3];
+          this.visitedSearchTags.add(tag);
+          items = await this.listSearchLane(
+            `tag:${tag}`,
+            { tags: [tag], sortOrder: "popular" },
+            signal
+          );
+          containerOffset = 4;
+        } else if (lane === "query") {
+          if (segments.length === 3) {
+            return {
+              kind: "dir",
+              modeTag: "d:dir",
+              entries: Array.from(this.visitedSearchQueries)
+                .sort()
+                .map((q) => ({ name: q, type: "directory", size: 0, modeTag: "d:dir" }))
+            };
+          }
+          const term = segments[3];
+          this.visitedSearchQueries.add(term);
+          items = await this.listSearchLane(`query:${term}`, { searchTerm: term }, signal);
+          containerOffset = 4;
+        }
+
+        if (!items) {
+          throw VFSError.enoent(norm);
+        }
+
+        if (segments.length === containerOffset) {
+          return {
+            kind: "dir",
+            modeTag: "d:dir",
+            entries: this.buildContainerEntries(items, "unknown", true, true)
+          };
+        }
+
+        const shortId = this.resolveShortIdFromItems(items, segments[containerOffset]);
+        const catItem = items.find((it) => it.shortId === shortId);
+        const resolved = await this.resolveScenarioSubtreeByShortId(
+          shortId,
+          segments.slice(containerOffset + 1),
+          norm,
+          true,
+          true,
+          catItem,
+          signal
         );
+        if (resolved.kind === "symlink" && followFinalSymlink) {
+          const targetAbs = resolved.target.startsWith("/")
+            ? normalizePath(resolved.target)
+            : joinPath(dirname(norm), resolved.target);
+          return this.resolveNode(targetAbs, true, signal, depth + 1);
+        }
+        return resolved;
       }
 
-      const resolvedSubtree =
-        contentType === "adventure"
-          ? await this.resolveAdventureSubtree(sub, segments.slice(2), norm, signal)
-          : await this.resolveScenarioSubtree(sub, segments.slice(2), norm, signal);
-
-      if (resolvedSubtree.kind === "symlink" && followFinalSymlink) {
-        const targetAbs = resolvedSubtree.target.startsWith("/")
-          ? normalizePath(resolvedSubtree.target)
-          : joinPath(dirname(norm), resolvedSubtree.target);
-        return this.resolveNode(targetAbs, true, signal, depth + 1);
-      }
-
-      return resolvedSubtree;
+      throw VFSError.enoent(norm);
     }
 
     throw VFSError.enoent(norm);
   }
 
   /**
-   * Parses a virtual AID path into a structured mutable target descriptor.
+   * Parses a virtual AID path under `/home/<self>/...` into a mutable target descriptor.
    */
   private async parseMutableTarget(rawPath: string, signal?: AbortSignal): Promise<ParsedTarget> {
     const norm = normalizePath(rawPath);
     const segments = splitPath(norm);
 
-    if (segments.length < 2 || (segments[0] !== "adventures" && segments[0] !== "scenarios")) {
+    if (segments[0] === "search") {
+      throw VFSError.erofs(rawPath);
+    }
+
+    if (segments.length < 4 || segments[0] !== "home") {
       throw VFSError.enotsup("mutate", rawPath);
     }
 
-    const contentType = segments[0] === "adventures" ? "adventure" : "scenario";
+    const currentUsername = await this.getCurrentUsername(signal);
+    if (segments[1].toLowerCase() !== currentUsername.toLowerCase()) {
+      throw VFSError.erofs(rawPath);
+    }
+
+    const area = segments[2];
+    if (area !== "adventures" && area !== "scenarios") {
+      if (area === "profile.json" || area === "settings.json") {
+        throw VFSError.erofs(rawPath);
+      }
+      throw VFSError.enotsup("mutate", rawPath);
+    }
+
+    const contentType = area === "adventures" ? "adventure" : "scenario";
     let inTrash = false;
-    let rawSegment = segments[1];
-    let rest = segments.slice(2);
+    let rawSegment = segments[3];
+    let rest = segments.slice(4);
     let shortId: string;
 
     if (contentType === "adventure" && rawSegment === "active") {
@@ -1111,19 +1705,19 @@ export class AidDriver implements SchemanixDriver {
       if (!resolved) throw VFSError.enoent(rawPath);
       shortId = resolved;
     } else if (rawSegment === "trash") {
-      if (segments.length < 3) {
+      if (segments.length < 5) {
         throw VFSError.enotsup("mutate trash root", rawPath);
       }
       inTrash = true;
-      rawSegment = segments[2];
-      rest = segments.slice(3);
-      shortId = await this.resolveShortIdFromSegment(contentType, rawSegment, signal);
+      rawSegment = segments[4];
+      rest = segments.slice(5);
+      shortId = await this.resolveShortIdFromSegment(contentType, rawSegment, signal, true);
     } else if (rawSegment === "by-tag") {
-      if (segments.length < 4) {
+      if (segments.length < 6) {
         throw VFSError.enotsup("mutate by-tag directory", rawPath);
       }
-      rawSegment = segments[3];
-      rest = segments.slice(4);
+      rawSegment = segments[5];
+      rest = segments.slice(6);
       shortId = await this.resolveShortIdFromSegment(contentType, rawSegment, signal);
     } else {
       shortId = await this.resolveShortIdFromSegment(contentType, rawSegment, signal);
@@ -1134,6 +1728,10 @@ export class AidDriver implements SchemanixDriver {
     }
 
     const section = rest[0];
+
+    if (section === "history.log" && contentType === "adventure") {
+      throw VFSError.erofs(rawPath);
+    }
 
     if (section === "cards") {
       if (rest.length === 2 && rest[1] !== "pinned" && rest[1] !== "by-type") {
@@ -1215,7 +1813,7 @@ export class AidDriver implements SchemanixDriver {
       if (!adv) throw VFSError.enoent(pathForError);
       return adv.storyCards ?? [];
     }
-    const scn = await this.getScenario(shortId, signal);
+    const scn = await this.getScenario(shortId, false, signal);
     if (!scn) throw VFSError.enoent(pathForError);
     return scn.state?.storyCards ?? [];
   }
@@ -1230,8 +1828,14 @@ export class AidDriver implements SchemanixDriver {
 
   private nodeToStat(node: VirtualNode): VFSStat {
     const mtime = node.mtime ?? new Date(0);
+    const extra = {
+      modeTag: node.modeTag,
+      owner: node.owner,
+      metric: node.metric,
+      metadata: node.metadata
+    };
     if (node.kind === "dir") {
-      return { type: "directory", size: 0, mtime, entityId: node.entityId };
+      return { type: "directory", size: 0, mtime, entityId: node.entityId, ...extra };
     }
     if (node.kind === "symlink") {
       return {
@@ -1239,14 +1843,16 @@ export class AidDriver implements SchemanixDriver {
         size: byteLength(node.target),
         mtime,
         target: node.target,
-        entityId: node.entityId
+        entityId: node.entityId,
+        ...extra
       };
     }
     return {
       type: "file",
       size: byteLength(node.content),
       mtime,
-      entityId: node.entityId
+      entityId: node.entityId,
+      ...extra
     };
   }
 
@@ -1520,7 +2126,7 @@ export class AidDriver implements SchemanixDriver {
     }
 
     if (target.kind === "script") {
-      const scn = await this.getScenario(target.shortId, signal);
+      const scn = await this.getScenario(target.shortId, false, signal);
       if (!scn) throw VFSError.enoent(path);
       const existing = scn.state?.scripts ?? {};
       const hookKey = target.fileName.replace(/\.js$/, "") as

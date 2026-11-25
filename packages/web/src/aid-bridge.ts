@@ -275,6 +275,8 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
     onDownloadArchive: (payload) => {
       localDriver.triggerBrowserDownload(payload.filename, payload.content, payload.mimeType);
     },
+    getTerminalSize: () => readline.getDimensions(),
+    readPagerAction: (promptText, signal) => readline.readPagerKey(promptText, signal),
     confirm: (promptText, signal) => readline.confirmPrompt(promptText, signal),
     openEditor: (filePath, initialContent, signal) =>
       modal.openEditor(filePath, initialContent, signal)
@@ -346,13 +348,15 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
     onExitRequest: () => modal.close()
   });
 
+  let homeInitialized = false;
   const refreshActiveContext = (): AidUrlContext => {
     const next = getUrlContext();
     const changed = next.adventureShortId !== currentContext.adventureShortId;
     currentContext = next;
     aidDriver.setActiveAdventureShortId(next.adventureShortId);
     if (changed) {
-      vfs.cache.invalidatePath("/adventures/active");
+      vfs.cache.invalidatePath("/home");
+      vfs.cache.invalidatePath(`${session.env.HOME}/adventures/active`);
     }
     modal.setBadge(formatBadge(next));
     return next;
@@ -363,8 +367,17 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
     hotkey: cfg.hotkey,
     trapKeyboardEvents: cfg.trapKeyboardEvents,
     initialBadge: formatBadge(currentContext),
-    onBeforeOpen: () => {
+    onBeforeOpen: async () => {
       refreshActiveContext();
+      if (!homeInitialized) {
+        homeInitialized = true;
+        try {
+          const home = await aidDriver.resolveHomeDirectory();
+          session.setHomeUser(home.username);
+        } catch {
+          // Keep default cwd if user query fails before first auth
+        }
+      }
     },
     onMountLocalClick: async () => {
       try {

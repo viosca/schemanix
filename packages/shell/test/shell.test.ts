@@ -224,6 +224,8 @@ function createTestSession(options: {
   return new ShellSession({
     vfs,
     user: "viosca",
+    home: "/home/viosca",
+    cwd: "/home/viosca",
     color: false,
     confirm: options.confirm,
     openEditor: options.openEditor
@@ -265,20 +267,28 @@ describe("@schemanix/shell", () => {
     expect(res.errors).toEqual([]);
   });
 
-  it("supports cd, pwd, ls -la, symlinks, cat, globs, and grep pipelines", async () => {
+  it("supports cd, pwd, ls columns & -l, symlinks, cat, globs, and grep pipelines", async () => {
     const session = createTestSession();
 
-    expect((await session.execute("pwd")).stdout).toBe("/\n");
+    expect((await session.execute("pwd")).stdout).toBe("/home/viosca\n");
+    expect(session.formatPromptPath()).toBe("~");
 
-    const cdRes = await session.execute("cd /adventures/active/cards");
+    const cdRes = await session.execute("cd ~/adventures/active/cards");
     expect(cdRes.exitCode).toBe(0);
-    expect((await session.execute("pwd")).stdout).toBe("/adventures/active/cards\n");
+    expect((await session.execute("pwd")).stdout).toBe("/home/viosca/adventures/active/cards\n");
+    expect(session.formatPromptPath()).toBe("~/adventures/active/cards");
 
     const lsRes = await session.execute("ls -la");
     expect(lsRes.exitCode).toBe(0);
+    expect(lsRes.stdout).toContain("f:rw");
     expect(lsRes.stdout).toContain("Molly.yaml");
     expect(lsRes.stdout).toContain("Chiba_Clinic.yaml");
     expect(lsRes.stdout).toContain("by-type");
+
+    // Piped ls emits 1 entry per line cleanly for grep
+    const pipedLs = await session.execute('ls | grep -i "molly"');
+    expect(pipedLs.exitCode).toBe(0);
+    expect(pipedLs.stdout.trim()).toBe("Molly.yaml");
 
     const lsLinkRes = await session.execute("ls -l by-type/Person");
     expect(lsLinkRes.stdout).toContain("Molly.yaml -> ../../Molly.yaml");
@@ -287,24 +297,24 @@ describe("@schemanix/shell", () => {
     expect(pipeRes.exitCode).toBe(0);
     expect(pipeRes.stdout).toContain("herbalist");
 
-    const recGrep = await session.execute('grep -rn "silver" /adventures/active');
+    const recGrep = await session.execute('grep -rn "silver" ~/adventures/active');
     expect(recGrep.exitCode).toBe(0);
     const lines = recGrep.stdout.trim().split("\n");
     expect(lines).toHaveLength(2);
 
     await session.execute("cd ..");
-    expect((await session.execute("pwd")).stdout).toBe("/adventures/active\n");
+    expect((await session.execute("pwd")).stdout).toBe("/home/viosca/adventures/active\n");
     const backRes = await session.execute("cd -");
-    expect(backRes.stdout).toBe("/adventures/active/cards\n");
+    expect(backRes.stdout).toBe("/home/viosca/adventures/active/cards\n");
     await session.execute("cd ~");
-    expect((await session.execute("pwd")).stdout).toBe("/\n");
+    expect((await session.execute("pwd")).stdout).toBe("/home/viosca\n");
   });
 
   it("handles env expansions, single-quote preservation, &&/||, cancellation, and tab completion", async () => {
     const session = createTestSession();
-    await session.execute("cd /adventures/active");
+    await session.execute("cd ~/adventures/active");
 
-    expect((await session.execute("echo $PWD")).stdout).toBe("/adventures/active\n");
+    expect((await session.execute("echo $PWD")).stdout).toBe("/home/viosca/adventures/active\n");
     expect((await session.execute("echo '$PWD'")).stdout).toBe("$PWD\n");
 
     const logic1 = await session.execute("cd /missing && echo ok || echo fallback");
@@ -334,7 +344,7 @@ describe("@schemanix/shell", () => {
       }
     });
 
-    await session.execute("cd /adventures/active");
+    await session.execute("cd ~/adventures/active");
 
     // 1. Output redirection > and >>
     const redirCreate = await session.execute('echo "Title: Armitage" > cards/Armitage.yaml');
@@ -379,7 +389,7 @@ describe("@schemanix/shell", () => {
 
     // Non-interactive rm without -f refuses safely
     const nonInteractive = createTestSession();
-    await nonInteractive.execute("cd /adventures/active");
+    await nonInteractive.execute("cd ~/adventures/active");
     const refused = await nonInteractive.execute("rm cards/Molly.yaml");
     expect(refused.exitCode).toBe(1);
     expect(refused.stderr).toContain("refusing to remove");
@@ -400,6 +410,8 @@ describe("@schemanix/shell", () => {
     const session = new ShellSession({
       vfs: base.vfs,
       user: "viosca",
+      home: "/home/viosca",
+      cwd: "/home/viosca",
       color: false,
       onProgress: (ev) => progressEvents.push(ev),
       onDownloadArchive: (payload) => {
@@ -411,8 +423,10 @@ describe("@schemanix/shell", () => {
     expect((await session.execute("mkdir -p /local/nested/temp")).exitCode).toBe(0);
     expect((await session.execute("rmdir /local/nested/temp /local/nested")).exitCode).toBe(0);
 
-    // Concurrent cp -r from /adventures/active/cards/ to /local/backup/
-    const cpRes = await session.execute("cp -r /adventures/active/cards/Molly.yaml /adventures/active/cards/Chiba_Clinic.yaml /local/backup/");
+    // Concurrent cp -r from ~/adventures/active/cards/ to /local/backup/
+    const cpRes = await session.execute(
+      "cp -r ~/adventures/active/cards/Molly.yaml ~/adventures/active/cards/Chiba_Clinic.yaml /local/backup/"
+    );
     expect(cpRes.exitCode).toBe(0);
     expect(cpRes.stdout).toContain("Copied 2 files");
     expect(progressEvents.some((e) => e.operation === "cp" && e.completed === 2 && e.total === 2)).toBe(true);
@@ -421,9 +435,13 @@ describe("@schemanix/shell", () => {
     // scp with local:/ normalization
     const scpOut = await session.execute("scp /local/backup/Molly.yaml local:/staged/Molly_Staged.yaml");
     expect(scpOut.exitCode).toBe(0);
-    const scpIn = await session.execute("scp local:/staged/Molly_Staged.yaml /adventures/active/cards/Molly_Restored.yaml");
+    const scpIn = await session.execute(
+      "scp local:/staged/Molly_Staged.yaml ~/adventures/active/cards/Molly_Restored.yaml"
+    );
     expect(scpIn.exitCode).toBe(0);
-    expect((await session.execute("cat /adventures/active/cards/Molly_Restored.yaml")).stdout).toContain("Molly_Restored");
+    expect((await session.execute("cat ~/adventures/active/cards/Molly_Restored.yaml")).stdout).toContain(
+      "Molly_Restored"
+    );
 
     // export -f json to file AND browser download hook when dest is omitted
     const expFile = await session.execute("export -f json /local/backup /local/cards.json");
@@ -449,5 +467,49 @@ describe("@schemanix/shell", () => {
       signal: controller.signal
     });
     expect(aborted.exitCode).toBe(130);
+  });
+
+  it("provides /bin, which, man, tree, find, stat, head, tail, wc, diff, hexdump, and more", async () => {
+    const session = createTestSession();
+    expect((await session.execute("ls /bin")).stdout).toContain("hexdump");
+    expect((await session.execute("which grep hexdump")).stdout).toBe("/bin/grep\n/bin/hexdump\n");
+    expect((await session.execute("which nonexistent")).exitCode).toBe(1);
+    expect((await session.execute("man hexdump")).stdout).toContain("canonical hex + ASCII dump");
+
+    const statRes = await session.execute("stat ~/adventures/active/cards/Molly.yaml");
+    expect(statRes.exitCode).toBe(0);
+    expect(statRes.stdout).toContain("ID: c1");
+    expect(statRes.stdout).toContain("pinned: true");
+
+    const treeRes = await session.execute("tree ~/adventures/active");
+    expect(treeRes.exitCode).toBe(0);
+    expect(treeRes.stdout).toContain("cards");
+    expect(treeRes.stdout).toContain("Molly.yaml");
+
+    const findRes = await session.execute('find ~/adventures/active -name "*.yaml"');
+    expect(findRes.exitCode).toBe(0);
+    expect(findRes.stdout).toContain("Molly.yaml");
+
+    const headRes = await session.execute("head -n 2 ~/adventures/active/cards/Molly.yaml");
+    expect(headRes.stdout.trim().split("\n")).toHaveLength(2);
+    const tailRes = await session.execute("tail -n 1 ~/adventures/active/cards/Molly.yaml");
+    expect(tailRes.stdout).toContain("value:");
+
+    const wcRes = await session.execute("wc -l ~/adventures/active/context/memory.txt");
+    expect(wcRes.exitCode).toBe(0);
+
+    const diffRes = await session.execute(
+      "diff ~/adventures/active/cards/Molly.yaml ~/adventures/active/cards/Chiba_Clinic.yaml"
+    );
+    expect(diffRes.exitCode).toBe(1);
+    expect(diffRes.stdout).toContain("-title: Molly");
+
+    const hexFileMore = await session.execute("hexdump -n 16 ~/adventures/active/cards/Molly.yaml | more");
+    expect(hexFileMore.exitCode).toBe(0);
+    expect(hexFileMore.stdout).toContain("00000000  ");
+    expect(hexFileMore.stdout).toContain("00000010");
+
+    const catHexMore = await session.execute("cat ~/adventures/active/cards/Molly.yaml | hd -n 16 | more");
+    expect(catHexMore.stdout).toBe(hexFileMore.stdout);
   });
 });

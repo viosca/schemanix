@@ -342,17 +342,23 @@ describe("@schemanix/web", () => {
       false
     );
 
-    expect(await app.vfs.readlink("/adventures/active")).toBe("/adventures/Alpha--ADV_A");
+    expect(await app.vfs.readlink("/home/viosca/adventures/active")).toBe("/home/viosca/adventures/Alpha");
 
     // Mutate active adventure -> triggers Apollo refetch, bridge notice, and terminal warning
-    await app.vfs.writeFile("/adventures/active/cards/NewCard.yaml", "Title: NewCard\nEntry: Hi");
+    await app.vfs.writeFile("/home/viosca/adventures/active/cards/NewCard.yaml", "Title: NewCard\nEntry: Hi");
     expect(refetched).toHaveLength(1);
     expect(bridgeNotified).toHaveLength(1);
     expect(termOutput).toContain("Story Card Editor");
 
-    // SPA navigation rebinds /adventures/active dynamically
+    // SPA navigation rebinds /home/viosca/adventures/active dynamically
     fakeWindow!.history.pushState({}, "", "/adventure/ADV_B/play");
-    expect(await app.vfs.readlink("/adventures/active")).toBe("/adventures/Beta--ADV_B");
+    expect(await app.vfs.readlink("/home/viosca/adventures/active")).toBe("/home/viosca/adventures/Beta");
+
+    // Test interactive `more` pager keystroke in XtermReadlineController
+    const pagerPromise = app.readline.readPagerKey("-- More (50%) --");
+    await app.readline.handleInput("q");
+    expect(await pagerPromise).toBe("quit");
+
     app.dispose();
   });
 });
