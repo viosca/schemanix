@@ -145,6 +145,9 @@ function createStatefulMockTransport() {
           contentType?: string;
           username?: string;
           profileSurface?: boolean;
+          published?: boolean;
+          isCurrentUser?: boolean;
+          contentFilters?: string[];
           searchTerm?: string;
           sortOrder?: string;
         };
@@ -189,10 +192,12 @@ function createStatefulMockTransport() {
             }
           } as T;
         }
-        const items =
+        const rawItems =
           input.contentType === "adventure"
             ? Array.from(adventures.values())
             : Array.from(scenarios.values());
+        const wantsDeleted = Array.isArray(input.contentFilters) && input.contentFilters.includes("deleted");
+        const items = rawItems.filter((it) => (wantsDeleted ? Boolean(it.deletedAt) : !it.deletedAt));
         return { search: { total: items.length, hasMore: false, items } } as T;
       }
 
@@ -541,9 +546,16 @@ describe("@schemanix/driver-aid", () => {
       "const modifier = (t) => ({ text: t.trim() });"
     );
 
-    // 7. Trash restore & soft-delete
+    // 7. Trash listing via contentFilters:["deleted"], ~/trash symlink scope, restore & soft-delete
+    const homeEntries = await vfs.readdir("/home/Random_Variable");
+    expect(homeEntries.map((e) => e.name)).toContain("trash");
+    const rootTrashEntries = await vfs.readdir("/home/Random_Variable/trash");
+    expect(rootTrashEntries.map((e) => e.name)).toEqual(["adventures", "scenarios"]);
+    const trashedAdvs = await vfs.readdir("/home/Random_Variable/trash/adventures");
+    expect(trashedAdvs.map((e) => e.name)).toContain("Old_Draft");
+
     await vfs.rename(
-      "/home/Random_Variable/adventures/trash/Old_Draft",
+      "/home/Random_Variable/trash/adventures/Old_Draft",
       "/home/Random_Variable/adventures/Old_Draft"
     );
     expect(adventures.get("DEL-111").deletedAt).toBeNull();

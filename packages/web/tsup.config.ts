@@ -2,7 +2,7 @@ import { defineConfig } from "tsup";
 
 const USERSCRIPT_BANNER = `// ==UserScript==
 // @name         Schemanix Terminal for AI Dungeon
-// @version      0.3.1
+// @version      0.3.2
 // @description  Lazy-loaded scoped Xterm.js POSIX virtual filesystem shell over AI Dungeon (companion to AID-QoL-Tool or standalone).
 // @author       Randy Viosca
 // @match        https://aidungeon.com/*

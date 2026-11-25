@@ -298,6 +298,8 @@ export class AidDriver implements SchemanixDriver {
   private userCache?: TimedEntry<AidUserRecord | null>;
   private adventuresCache?: TimedEntry<AidSearchItem[]>;
   private scenariosCache?: TimedEntry<AidSearchItem[]>;
+  private adventuresTrashCache?: TimedEntry<AidSearchItem[]>;
+  private scenariosTrashCache?: TimedEntry<AidSearchItem[]>;
   private readonly publicUserCache = new Map<string, TimedEntry<AidUserRecord | null>>();
   private readonly creatorCatalogCache = new Map<string, TimedEntry<AidSearchItem[]>>();
   private readonly searchLaneCache = new Map<string, TimedEntry<AidSearchItem[]>>();
@@ -430,8 +432,10 @@ export class AidDriver implements SchemanixDriver {
   private invalidateCatalog(contentType: "adventure" | "scenario"): void {
     if (contentType === "adventure") {
       this.adventuresCache = undefined;
+      this.adventuresTrashCache = undefined;
     } else {
       this.scenariosCache = undefined;
+      this.scenariosTrashCache = undefined;
     }
     for (const key of this.creatorCatalogCache.keys()) {
       if (key.endsWith(`:${contentType}`)) {
@@ -512,6 +516,60 @@ export class AidDriver implements SchemanixDriver {
       this.adventuresCache = timed;
     } else {
       this.scenariosCache = timed;
+    }
+    return items;
+  }
+
+  private async listTrashCatalog(
+    contentType: "adventure" | "scenario",
+    signal?: AbortSignal
+  ): Promise<AidSearchItem[]> {
+    const cache =
+      contentType === "adventure" ? this.adventuresTrashCache : this.scenariosTrashCache;
+    const hit = this.getCached(cache);
+    if (hit !== undefined) return hit;
+
+    let currentUsername: string | undefined;
+    try {
+      const user = await this.getUser(signal);
+      currentUsername = user?.username?.trim() || undefined;
+    } catch {
+      currentUsername = undefined;
+    }
+
+    const input: Record<string, unknown> = {
+      isCurrentUser: true,
+      contentType,
+      contentFilters: ["deleted"],
+      limit: this.searchLimit,
+      offset: 0
+    };
+    if (currentUsername) {
+      input.username = currentUsername;
+    }
+
+    const searchRes = (await this.sdk.searchContent(input, signal)) as {
+      items?: AidSearchItem[] | null;
+    } | null;
+
+    const items = (searchRes?.items ?? []).filter((item): item is AidSearchItem => {
+      if (!item?.shortId || !item.deletedAt) return false;
+      if (
+        contentType === "scenario" &&
+        currentUsername &&
+        item.user?.username &&
+        item.user.username.toLowerCase() !== currentUsername.toLowerCase()
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const timed = this.makeTimed(items);
+    if (contentType === "adventure") {
+      this.adventuresTrashCache = timed;
+    } else {
+      this.scenariosTrashCache = timed;
     }
     return items;
   }
@@ -704,9 +762,13 @@ export class AidDriver implements SchemanixDriver {
     signal?: AbortSignal,
     inTrash = false
   ): Promise<string> {
+    if (inTrash) {
+      const trashed = await this.listTrashCatalog(contentType, signal);
+      return this.resolveShortIdFromItems(trashed, segment);
+    }
     const items = await this.listCatalog(contentType, signal);
-    const scoped = items.filter((it) => (inTrash ? Boolean(it.deletedAt) : !it.deletedAt));
-    return this.resolveShortIdFromItems(scoped.length > 0 ? scoped : items, segment);
+    const live = items.filter((it) => !it.deletedAt);
+    return this.resolveShortIdFromItems(live.length > 0 ? live : items, segment);
   }
 
   private buildContainerEntries(
@@ -716,7 +778,7 @@ export class AidDriver implements SchemanixDriver {
   ): VFSDirEntry[] {
     const mapped = buildContainerDirMap(items);
     return mapped.map(({ dirName, item }) => {
-      const mtime = parseDate(item.editedAt ?? item.updatedAt ?? item.createdAt);
+      const mtime = parseDate(item.deletedAt ?? item.editedAt ?? item.updatedAt ?? item.createdAt);
       const modeTag = item.published ? (item.unlisted ? "d:unl" : "d:pub") : "d:prv";
       const metric = isScenario
         ? { value: item.adventuresPlayed ?? 0, unit: "p" }
@@ -741,6 +803,7 @@ export class AidDriver implements SchemanixDriver {
           votes: item.voteCount ?? undefined,
           saves: item.saveCount ?? undefined,
           comments: item.commentCount ?? undefined,
+          deletedAt: item.deletedAt ?? undefined,
           tags: item.tags && item.tags.length > 0 ? item.tags : undefined
         },
         entityId: item.shortId
@@ -781,6 +844,7 @@ export class AidDriver implements SchemanixDriver {
         votes: item?.voteCount ?? undefined,
         saves: item?.saveCount ?? undefined,
         comments: item?.commentCount ?? undefined,
+        deletedAt: item?.deletedAt ?? undefined,
         tags: item?.tags && item.tags.length > 0 ? item.tags : undefined
       }
     };
@@ -1303,7 +1367,8 @@ export class AidDriver implements SchemanixDriver {
               { name: "adventures", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
               { name: "profile.json", type: "file", size: byteLength(profileText), mtime, modeTag: "f:ro", owner: currentUsername },
               { name: "scenarios", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
-              { name: "settings.json", type: "file", size: byteLength(settingsText), mtime, modeTag: "f:ro", owner: currentUsername }
+              { name: "settings.json", type: "file", size: byteLength(settingsText), mtime, modeTag: "f:ro", owner: currentUsername },
+              { name: "trash", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername }
             ]
           };
         }
@@ -1315,13 +1380,36 @@ export class AidDriver implements SchemanixDriver {
         if (area === "settings.json" && segments.length === 3) {
           return { kind: "file", content: settingsText, mtime, modeTag: "f:ro", owner: currentUsername, entityId: user?.id };
         }
+        if (area === "trash") {
+          if (segments.length === 3) {
+            return {
+              kind: "dir",
+              mtime,
+              modeTag: "d:dir",
+              owner: currentUsername,
+              entries: [
+                { name: "adventures", type: "symlink", target: "../adventures/trash", modeTag: "link", owner: currentUsername },
+                { name: "scenarios", type: "symlink", target: "../scenarios/trash", modeTag: "link", owner: currentUsername }
+              ]
+            };
+          }
+          const trashArea = segments[3];
+          if (trashArea === "adventures" || trashArea === "scenarios") {
+            if (segments.length === 4 && !followFinalSymlink) {
+              return { kind: "symlink", target: `../${trashArea}/trash`, modeTag: "link", owner: currentUsername };
+            }
+            const rest = segments.slice(4);
+            const targetAbs = joinPath(`/home/${currentUsername}/${trashArea}/trash`, ...rest);
+            return this.resolveNode(targetAbs, followFinalSymlink, signal, depth + 1);
+          }
+          throw VFSError.enoent(norm);
+        }
 
         if (area === "adventures" || area === "scenarios") {
           const contentType = area === "adventures" ? "adventure" : "scenario";
           const isScenario = contentType === "scenario";
           const items = await this.listCatalog(contentType, signal);
           const liveItems = items.filter((item) => !item.deletedAt);
-          const trashItems = items.filter((item) => Boolean(item.deletedAt));
           const byTag = this.buildTagIndex(items);
 
           if (segments.length === 3) {
@@ -1351,6 +1439,7 @@ export class AidDriver implements SchemanixDriver {
           }
 
           if (sub === "trash") {
+            const trashItems = await this.listTrashCatalog(contentType, signal);
             if (segments.length === 4) {
               return {
                 kind: "dir",
@@ -1742,6 +1831,17 @@ export class AidDriver implements SchemanixDriver {
     }
 
     const area = segments[2];
+    if (area === "trash") {
+      const trashArea = segments[3];
+      if (trashArea === "adventures" || trashArea === "scenarios") {
+        const delegatedPath = joinPath(
+          `/home/${currentUsername}/${trashArea}/trash`,
+          ...segments.slice(4)
+        );
+        return this.parseMutableTarget(delegatedPath, signal);
+      }
+      throw VFSError.enotsup("mutate trash root", rawPath);
+    }
     if (area !== "adventures" && area !== "scenarios") {
       if (area === "profile.json" || area === "settings.json") {
         throw VFSError.erofs(rawPath);
