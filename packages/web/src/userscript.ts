@@ -6,15 +6,17 @@ declare const GM_registerMenuCommand:
   | undefined;
 
 (function bootstrapSchemanixUserscript(): void {
-  const app = createWebSchemanixApp();
-  app.modal.install();
-
   const targetWindow =
     typeof unsafeWindow !== "undefined"
       ? unsafeWindow
       : typeof window !== "undefined"
         ? (window as Window & { Schemanix?: unknown })
         : undefined;
+
+  const app = createWebSchemanixApp({
+    windowObj: targetWindow as Window | undefined
+  });
+  app.modal.install();
 
   if (targetWindow) {
     targetWindow.Schemanix = app;

@@ -159,11 +159,12 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
     trapKeyboardEvents: options.trapKeyboardEvents
   });
 
+  const rawUnsafeWin = (globalThis as unknown as { unsafeWindow?: Window }).unsafeWindow;
   const win =
     options.windowObj ??
-    (typeof window !== "undefined"
-      ? (window as Window & { __AID_QOL_BRIDGE__?: AidQolBridgeLike; __APOLLO_CLIENT__?: unknown })
-      : undefined);
+    ((rawUnsafeWin ?? (typeof window !== "undefined" ? window : undefined)) as
+      | (Window & { __AID_QOL_BRIDGE__?: AidQolBridgeLike; __APOLLO_CLIENT__?: unknown })
+      | undefined);
   const doc = options.documentObj ?? (typeof document !== "undefined" ? document : undefined);
 
   const getBridge = (): AidQolBridgeLike | null => {
