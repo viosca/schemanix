@@ -9,13 +9,18 @@ import {
 
 export const COMMAND_MANUALS: Record<string, string> = {
   pwd: "NAME\n  pwd - print current working directory\n\nSYNOPSIS\n  pwd\n",
-  cd: "NAME\n  cd - change current working directory\n\nSYNOPSIS\n  cd [dir | - | ~]\n",
+  cd:
+    "NAME\n  cd - change current working directory\n\nSYNOPSIS\n  cd [-o | --owner] [dir | - | ~ | ~user]\n\nOPTIONS\n" +
+    "  -o, --owner   jump to /home/<owner> of [dir] (or current directory if omitted)\n\nEXAMPLES\n" +
+    "  cd -o Cyber_Sprawl\n  cd -o\n  cd ~Random_Variable/scenarios\n",
   ls:
-    "NAME\n  ls - list directory contents\n\nSYNOPSIS\n  ls [-la1hitSrTv] [-O cols] [path...]\n\nOPTIONS\n" +
-    "  -l  long listing (tag, id, [owner], size/metric, date with year, name)\n" +
+    "NAME\n  ls - list directory contents\n\nSYNOPSIS\n  ls [-la1hitSrTv] [-O cols] [-s field] [-w expr] [path...]\n\nOPTIONS\n" +
+    "  -l  long listing (tag, id, owner, size/metric, date with year, name)\n" +
     "  -T, --full-time  long listing with YYYY-MM-DD-HH:MM:SS.TZ timestamps\n" +
     "  -O, --stats <c>  include stat columns (plays,actions,votes,saves,comments,rating,flags,tags,owner,all)\n" +
     "  -v, --verbose    long listing showing all available stat columns + header\n" +
+    "  -s, --sort <f>   sort by field (name,time,size,owner,mode,type,plays,actions,votes,saves,comments,rating; prefix -/+)\n" +
+    "  -w, --where <e>  filter by attribute expression (e.g. -w 'plays>=1k' -w 'scripts && !prv' -w tags~noir)\n" +
     "  -a  include dotfiles and . / ..\n  -i  show shortId/id in grid mode\n" +
     "  -1  one entry per line\n  -h  human-readable byte sizes and counts\n" +
     "  -t  sort by modified time descending\n  -S  sort by size/metric descending\n" +
@@ -110,7 +115,8 @@ export class ShellBinDriver implements SchemanixDriver {
         type: "directory",
         size: 0,
         mtime: new Date(0),
-        modeTag: "d:dir"
+        modeTag: "d:dir",
+        owner: "root"
       };
     }
     const name = path.replace(/^\/+/, "");
@@ -121,6 +127,7 @@ export class ShellBinDriver implements SchemanixDriver {
         size: textEncoder.encode(text).length,
         mtime: new Date(0),
         modeTag: "f:ro",
+        owner: "root",
         entityId: name
       };
     }
@@ -148,6 +155,7 @@ export class ShellBinDriver implements SchemanixDriver {
         size: textEncoder.encode(text).length,
         mtime: new Date(0),
         modeTag: "f:ro",
+        owner: "root",
         entityId: cmd
       };
     });

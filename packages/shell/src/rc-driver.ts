@@ -132,7 +132,8 @@ export class ShellEtcDriver implements SchemanixDriver {
         type: "directory",
         size: 0,
         mtime: new Date(),
-        modeTag: "d:dir"
+        modeTag: "d:dir",
+        owner: "root"
       };
     }
     const name = this.normalizeName(path);
@@ -143,7 +144,8 @@ export class ShellEtcDriver implements SchemanixDriver {
       type: "file",
       size: textEncoder.encode(rec.content).byteLength,
       mtime: new Date(rec.mtime),
-      modeTag: "f:rw"
+      modeTag: "f:rw",
+      owner: "root"
     };
   }
 
@@ -164,7 +166,8 @@ export class ShellEtcDriver implements SchemanixDriver {
         type: "file" as const,
         size: textEncoder.encode(rec.content).byteLength,
         mtime: new Date(rec.mtime),
-        modeTag: "f:rw"
+        modeTag: "f:rw",
+        owner: "root"
       }));
   }
 
@@ -226,6 +229,7 @@ export class ShellEtcDriver implements SchemanixDriver {
 export interface SingleFilePersistenceOptions {
   storageKey: string;
   defaultContent: string;
+  owner?: string;
   persistence?: KeyValuePersistence;
 }
 
@@ -246,6 +250,7 @@ export class SingleFilePersistenceDriver implements SchemanixDriver {
 
   private readonly storageKey: string;
   private readonly defaultContent: string;
+  private readonly owner: string;
   private readonly persistence?: KeyValuePersistence;
   private content: string | null;
   private mtime: number;
@@ -253,6 +258,7 @@ export class SingleFilePersistenceDriver implements SchemanixDriver {
   constructor(options: SingleFilePersistenceOptions) {
     this.storageKey = options.storageKey;
     this.defaultContent = options.defaultContent;
+    this.owner = options.owner ?? "root";
     this.persistence = options.persistence;
     this.content = options.defaultContent;
     this.mtime = Date.now();
@@ -320,7 +326,8 @@ export class SingleFilePersistenceDriver implements SchemanixDriver {
       type: "file",
       size: textEncoder.encode(this.content).byteLength,
       mtime: new Date(this.mtime),
-      modeTag: "f:rw"
+      modeTag: "f:rw",
+      owner: this.owner
     };
   }
 

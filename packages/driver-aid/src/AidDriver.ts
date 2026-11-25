@@ -712,8 +712,7 @@ export class AidDriver implements SchemanixDriver {
   private buildContainerEntries(
     items: ReadonlyArray<AidSearchItem>,
     ownerFallback: string | undefined,
-    isScenario: boolean,
-    includeOwner: boolean
+    isScenario: boolean
   ): VFSDirEntry[] {
     const mapped = buildContainerDirMap(items);
     return mapped.map(({ dirName, item }) => {
@@ -728,7 +727,7 @@ export class AidDriver implements SchemanixDriver {
         size: 0,
         mtime,
         modeTag,
-        owner: includeOwner ? item.user?.username ?? ownerFallback : undefined,
+        owner: item.user?.username ?? ownerFallback,
         metric,
         metadata: {
           shortId: item.shortId,
@@ -807,15 +806,16 @@ export class AidDriver implements SchemanixDriver {
     subSegments: string[],
     fullPath: string,
     defaultMtime: Date,
-    readOnly = false
+    readOnly = false,
+    owner?: string
   ): VirtualNode {
     const cardEntries = buildCardFileMap(cards);
     const fileMode = readOnly ? "f:ro" : "f:rw";
 
     if (subSegments.length === 0) {
       const entries: VFSDirEntry[] = [
-        { name: "by-type", type: "directory", size: 0, mtime: defaultMtime, modeTag: "d:dir" },
-        { name: "pinned", type: "directory", size: 0, mtime: defaultMtime, modeTag: "d:dir" }
+        { name: "by-type", type: "directory", size: 0, mtime: defaultMtime, modeTag: "d:dir", owner },
+        { name: "pinned", type: "directory", size: 0, mtime: defaultMtime, modeTag: "d:dir", owner }
       ];
       for (const item of cardEntries) {
         const yamlText = serializeStoryCardYaml({
@@ -834,6 +834,7 @@ export class AidDriver implements SchemanixDriver {
           size: byteLength(yamlText),
           mtime: parseDate(item.card.updatedAt ?? undefined),
           modeTag: fileMode,
+          owner,
           metadata: {
             id: String(item.card.id),
             type: item.card.type ?? "Custom",
@@ -844,7 +845,7 @@ export class AidDriver implements SchemanixDriver {
           entityId: String(item.card.id)
         });
       }
-      return { kind: "dir", entries, mtime: defaultMtime, modeTag: "d:dir" };
+      return { kind: "dir", entries, mtime: defaultMtime, modeTag: "d:dir", owner };
     }
 
     const head = subSegments[0];
@@ -856,11 +857,13 @@ export class AidDriver implements SchemanixDriver {
           kind: "dir",
           mtime: defaultMtime,
           modeTag: "d:dir",
+          owner,
           entries: pinned.map((item) => ({
             name: item.fileName,
             type: "symlink",
             target: `../${item.fileName}`,
             modeTag: "link",
+            owner,
             entityId: String(item.card.id)
           }))
         };
@@ -873,6 +876,7 @@ export class AidDriver implements SchemanixDriver {
           target: `../${match.fileName}`,
           mtime: parseDate(match.card.updatedAt ?? undefined),
           modeTag: "link",
+          owner,
           entityId: String(match.card.id)
         };
       }
@@ -893,6 +897,7 @@ export class AidDriver implements SchemanixDriver {
           kind: "dir",
           mtime: defaultMtime,
           modeTag: "d:dir",
+          owner,
           entries: Array.from(byType.keys())
             .sort()
             .map((typeName) => ({
@@ -900,7 +905,8 @@ export class AidDriver implements SchemanixDriver {
               type: "directory",
               size: 0,
               mtime: defaultMtime,
-              modeTag: "d:dir"
+              modeTag: "d:dir",
+              owner
             }))
         };
       }
@@ -913,11 +919,13 @@ export class AidDriver implements SchemanixDriver {
           kind: "dir",
           mtime: defaultMtime,
           modeTag: "d:dir",
+          owner,
           entries: bucket.map((item) => ({
             name: item.fileName,
             type: "symlink",
             target: `../../${item.fileName}`,
             modeTag: "link",
+            owner,
             entityId: String(item.card.id)
           }))
         };
@@ -931,6 +939,7 @@ export class AidDriver implements SchemanixDriver {
           target: `../../${match.fileName}`,
           mtime: parseDate(match.card.updatedAt ?? undefined),
           modeTag: "link",
+          owner,
           entityId: String(match.card.id)
         };
       }
@@ -956,6 +965,7 @@ export class AidDriver implements SchemanixDriver {
         content: yamlText,
         mtime: parseDate(match.card.updatedAt ?? undefined),
         modeTag: fileMode,
+        owner,
         metadata: {
           id: String(match.card.id),
           type: match.card.type ?? "Custom",
@@ -976,7 +986,8 @@ export class AidDriver implements SchemanixDriver {
     fullPath: string,
     readOnly: boolean,
     catalogItem?: AidSearchItem,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    fallbackOwner?: string
   ): Promise<VirtualNode> {
     const adv = await this.getAdventure(shortId, signal);
     if (!adv) {
@@ -985,7 +996,15 @@ export class AidDriver implements SchemanixDriver {
 
     const mtime = parseDate(adv.editedAt ?? adv.createdAt);
     const ctxMode = readOnly ? "f:ro" : "f:rw";
-    const metaProps = this.buildContainerNodeMeta(catalogItem, adv.shortId, false);
+    const owner = catalogItem?.user?.username ?? fallbackOwner;
+    const metaProps = this.buildContainerNodeMeta(
+      catalogItem,
+      adv.shortId,
+      false,
+      undefined,
+      undefined,
+      owner
+    );
 
     if (subSegments.length === 0) {
       const historyText = this.formatActionHistory(adv.actionWindow ?? []);
@@ -995,18 +1014,18 @@ export class AidDriver implements SchemanixDriver {
         entityId: adv.shortId,
         ...metaProps,
         entries: [
-          { name: "cards", type: "directory", size: 0, mtime, modeTag: "d:dir" },
-          { name: "context", type: "directory", size: 0, mtime, modeTag: "d:dir" },
-          { name: "history.log", type: "file", size: byteLength(historyText), mtime, modeTag: "f:ro" },
-          { name: "scripts", type: "directory", size: 0, mtime, modeTag: "d:dir" },
-          { name: "state", type: "directory", size: 0, mtime, modeTag: "d:dir" }
+          { name: "cards", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
+          { name: "context", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
+          { name: "history.log", type: "file", size: byteLength(historyText), mtime, modeTag: "f:ro", owner },
+          { name: "scripts", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
+          { name: "state", type: "directory", size: 0, mtime, modeTag: "d:dir", owner }
         ]
       };
     }
 
     const section = subSegments[0];
     if (section === "cards") {
-      return this.resolveCardsNode(adv.storyCards ?? [], subSegments.slice(1), fullPath, mtime, readOnly);
+      return this.resolveCardsNode(adv.storyCards ?? [], subSegments.slice(1), fullPath, mtime, readOnly, owner);
     }
 
     if (section === "context") {
@@ -1021,17 +1040,19 @@ export class AidDriver implements SchemanixDriver {
           kind: "dir",
           mtime,
           modeTag: "d:dir",
+          owner,
           entries: Object.entries(files).map(([name, text]) => ({
             name,
             type: "file",
             size: byteLength(text),
             mtime,
-            modeTag: ctxMode
+            modeTag: ctxMode,
+            owner
           }))
         };
       }
       if (subSegments.length === 2 && subSegments[1] in files) {
-        return { kind: "file", content: files[subSegments[1]], mtime, modeTag: ctxMode };
+        return { kind: "file", content: files[subSegments[1]], mtime, modeTag: ctxMode, owner };
       }
       throw VFSError.enoent(fullPath);
     }
@@ -1044,13 +1065,14 @@ export class AidDriver implements SchemanixDriver {
           kind: "dir",
           mtime,
           modeTag: "d:dir",
+          owner,
           entries: [
-            { name: "attached_scripts.json", type: "file", size: byteLength(jsonText), mtime, modeTag: "f:ro" }
+            { name: "attached_scripts.json", type: "file", size: byteLength(jsonText), mtime, modeTag: "f:ro", owner }
           ]
         };
       }
       if (subSegments.length === 2 && subSegments[1] === "attached_scripts.json") {
-        return { kind: "file", content: jsonText, mtime, modeTag: "f:ro" };
+        return { kind: "file", content: jsonText, mtime, modeTag: "f:ro", owner };
       }
       throw VFSError.enoent(fullPath);
     }
@@ -1062,11 +1084,12 @@ export class AidDriver implements SchemanixDriver {
           kind: "dir",
           mtime,
           modeTag: "d:dir",
-          entries: [{ name: "gameState.json", type: "file", size: byteLength(jsonText), mtime, modeTag: ctxMode }]
+          owner,
+          entries: [{ name: "gameState.json", type: "file", size: byteLength(jsonText), mtime, modeTag: ctxMode, owner }]
         };
       }
       if (subSegments.length === 2 && subSegments[1] === "gameState.json") {
-        return { kind: "file", content: jsonText, mtime, modeTag: ctxMode };
+        return { kind: "file", content: jsonText, mtime, modeTag: ctxMode, owner };
       }
       throw VFSError.enoent(fullPath);
     }
@@ -1076,7 +1099,8 @@ export class AidDriver implements SchemanixDriver {
         kind: "file",
         content: this.formatActionHistory(adv.actionWindow ?? []),
         mtime,
-        modeTag: "f:ro"
+        modeTag: "f:ro",
+        owner
       };
     }
 
@@ -1090,7 +1114,8 @@ export class AidDriver implements SchemanixDriver {
     readOnly: boolean,
     viewPublished: boolean,
     catalogItem?: AidSearchItem,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    fallbackOwner?: string
   ): Promise<VirtualNode> {
     const scn = await this.getScenario(shortId, viewPublished, signal);
     if (!scn) {
@@ -1101,13 +1126,14 @@ export class AidDriver implements SchemanixDriver {
     const state = scn.state ?? {};
     const promptText = state.prompt ?? "";
     const fileMode = readOnly ? "f:ro" : "f:rw";
+    const owner = scn.user?.username ?? catalogItem?.user?.username ?? fallbackOwner;
     const metaProps = this.buildContainerNodeMeta(
       catalogItem,
       scn.shortId,
       true,
       scn.published,
       scn.unlisted,
-      scn.user?.username
+      owner
     );
 
     if (subSegments.length === 0) {
@@ -1117,21 +1143,21 @@ export class AidDriver implements SchemanixDriver {
         entityId: scn.shortId,
         ...metaProps,
         entries: [
-          { name: "cards", type: "directory", size: 0, mtime, modeTag: "d:dir" },
-          { name: "context", type: "directory", size: 0, mtime, modeTag: "d:dir" },
-          { name: "prompt.txt", type: "file", size: byteLength(promptText), mtime, modeTag: fileMode },
-          { name: "scripts", type: "directory", size: 0, mtime, modeTag: "d:dir" }
+          { name: "cards", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
+          { name: "context", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
+          { name: "prompt.txt", type: "file", size: byteLength(promptText), mtime, modeTag: fileMode, owner },
+          { name: "scripts", type: "directory", size: 0, mtime, modeTag: "d:dir", owner }
         ]
       };
     }
 
     const section = subSegments[0];
     if (section === "prompt.txt" && subSegments.length === 1) {
-      return { kind: "file", content: promptText, mtime, modeTag: fileMode };
+      return { kind: "file", content: promptText, mtime, modeTag: fileMode, owner };
     }
 
     if (section === "cards") {
-      return this.resolveCardsNode(state.storyCards ?? [], subSegments.slice(1), fullPath, mtime, readOnly);
+      return this.resolveCardsNode(state.storyCards ?? [], subSegments.slice(1), fullPath, mtime, readOnly, owner);
     }
 
     if (section === "context") {
@@ -1146,17 +1172,19 @@ export class AidDriver implements SchemanixDriver {
           kind: "dir",
           mtime,
           modeTag: "d:dir",
+          owner,
           entries: Object.entries(files).map(([name, text]) => ({
             name,
             type: "file",
             size: byteLength(text),
             mtime,
-            modeTag: fileMode
+            modeTag: fileMode,
+            owner
           }))
         };
       }
       if (subSegments.length === 2 && subSegments[1] in files) {
-        return { kind: "file", content: files[subSegments[1]], mtime, modeTag: fileMode };
+        return { kind: "file", content: files[subSegments[1]], mtime, modeTag: fileMode, owner };
       }
       throw VFSError.enoent(fullPath);
     }
@@ -1174,17 +1202,19 @@ export class AidDriver implements SchemanixDriver {
           kind: "dir",
           mtime,
           modeTag: "d:dir",
+          owner,
           entries: Object.entries(files).map(([name, text]) => ({
             name,
             type: "file",
             size: byteLength(text),
             mtime,
-            modeTag: fileMode
+            modeTag: fileMode,
+            owner
           }))
         };
       }
       if (subSegments.length === 2 && subSegments[1] in files) {
-        return { kind: "file", content: files[subSegments[1]], mtime, modeTag: fileMode };
+        return { kind: "file", content: files[subSegments[1]], mtime, modeTag: fileMode, owner };
       }
       throw VFSError.enoent(fullPath);
     }
@@ -1218,9 +1248,10 @@ export class AidDriver implements SchemanixDriver {
       return {
         kind: "dir",
         modeTag: "d:dir",
+        owner: "root",
         entries: [
-          { name: "home", type: "directory", size: 0, modeTag: "d:dir" },
-          { name: "search", type: "directory", size: 0, modeTag: "d:dir" }
+          { name: "home", type: "directory", size: 0, modeTag: "d:dir", owner: "root" },
+          { name: "search", type: "directory", size: 0, modeTag: "d:dir", owner: "root" }
         ]
       };
     }
@@ -1234,9 +1265,10 @@ export class AidDriver implements SchemanixDriver {
         return {
           kind: "dir",
           modeTag: "d:dir",
+          owner: "root",
           entries: Array.from(names)
             .sort((a, b) => a.localeCompare(b))
-            .map((name) => ({ name, type: "directory", size: 0, modeTag: "d:dir" }))
+            .map((name) => ({ name, type: "directory", size: 0, modeTag: "d:dir", owner: name }))
         };
       }
 
@@ -1266,21 +1298,22 @@ export class AidDriver implements SchemanixDriver {
             kind: "dir",
             mtime,
             modeTag: "d:dir",
+            owner: currentUsername,
             entries: [
-              { name: "adventures", type: "directory", size: 0, mtime, modeTag: "d:dir" },
-              { name: "profile.json", type: "file", size: byteLength(profileText), mtime, modeTag: "f:ro" },
-              { name: "scenarios", type: "directory", size: 0, mtime, modeTag: "d:dir" },
-              { name: "settings.json", type: "file", size: byteLength(settingsText), mtime, modeTag: "f:ro" }
+              { name: "adventures", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
+              { name: "profile.json", type: "file", size: byteLength(profileText), mtime, modeTag: "f:ro", owner: currentUsername },
+              { name: "scenarios", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
+              { name: "settings.json", type: "file", size: byteLength(settingsText), mtime, modeTag: "f:ro", owner: currentUsername }
             ]
           };
         }
 
         const area = segments[2];
         if (area === "profile.json" && segments.length === 3) {
-          return { kind: "file", content: profileText, mtime, modeTag: "f:ro", entityId: user?.id };
+          return { kind: "file", content: profileText, mtime, modeTag: "f:ro", owner: currentUsername, entityId: user?.id };
         }
         if (area === "settings.json" && segments.length === 3) {
-          return { kind: "file", content: settingsText, mtime, modeTag: "f:ro", entityId: user?.id };
+          return { kind: "file", content: settingsText, mtime, modeTag: "f:ro", owner: currentUsername, entityId: user?.id };
         }
 
         if (area === "adventures" || area === "scenarios") {
@@ -1296,13 +1329,13 @@ export class AidDriver implements SchemanixDriver {
             if (!isScenario) {
               const activeTarget = await this.resolveActiveAdventureDir(currentUsername, signal);
               if (activeTarget) {
-                entries.push({ name: "active", type: "symlink", target: activeTarget, modeTag: "link" });
+                entries.push({ name: "active", type: "symlink", target: activeTarget, modeTag: "link", owner: currentUsername });
               }
             }
-            entries.push({ name: "by-tag", type: "directory", size: 0, modeTag: "d:dir" });
-            entries.push({ name: "trash", type: "directory", size: 0, modeTag: "d:dir" });
-            entries.push(...this.buildContainerEntries(liveItems, currentUsername, isScenario, false));
-            return { kind: "dir", modeTag: "d:dir", entries };
+            entries.push({ name: "by-tag", type: "directory", size: 0, modeTag: "d:dir", owner: currentUsername });
+            entries.push({ name: "trash", type: "directory", size: 0, modeTag: "d:dir", owner: currentUsername });
+            entries.push(...this.buildContainerEntries(liveItems, currentUsername, isScenario));
+            return { kind: "dir", modeTag: "d:dir", owner: currentUsername, entries };
           }
 
           const sub = segments[3];
@@ -1310,7 +1343,7 @@ export class AidDriver implements SchemanixDriver {
             const activeTarget = await this.resolveActiveAdventureDir(currentUsername, signal);
             if (!activeTarget) throw VFSError.enoent(norm);
             if (segments.length === 4 && !followFinalSymlink) {
-              return { kind: "symlink", target: activeTarget, modeTag: "link" };
+              return { kind: "symlink", target: activeTarget, modeTag: "link", owner: currentUsername };
             }
             const rest = segments.slice(4);
             const redirected = rest.length > 0 ? joinPath(activeTarget, ...rest) : activeTarget;
@@ -1322,7 +1355,8 @@ export class AidDriver implements SchemanixDriver {
               return {
                 kind: "dir",
                 modeTag: "d:dir",
-                entries: this.buildContainerEntries(trashItems, currentUsername, isScenario, false)
+                owner: currentUsername,
+                entries: this.buildContainerEntries(trashItems, currentUsername, isScenario)
               };
             }
             const shortId = this.resolveShortIdFromItems(trashItems, segments[4]);
@@ -1335,7 +1369,8 @@ export class AidDriver implements SchemanixDriver {
                   false,
                   false,
                   catItem,
-                  signal
+                  signal,
+                  currentUsername
                 )
               : await this.resolveAdventureSubtreeByShortId(
                   shortId,
@@ -1343,7 +1378,8 @@ export class AidDriver implements SchemanixDriver {
                   norm,
                   false,
                   catItem,
-                  signal
+                  signal,
+                  currentUsername
                 );
             if (resolvedSub.kind === "symlink" && followFinalSymlink) {
               const targetAbs = resolvedSub.target.startsWith("/")
@@ -1359,9 +1395,10 @@ export class AidDriver implements SchemanixDriver {
               return {
                 kind: "dir",
                 modeTag: "d:dir",
+                owner: currentUsername,
                 entries: Array.from(byTag.keys())
                   .sort()
-                  .map((tag) => ({ name: tag, type: "directory", size: 0, modeTag: "d:dir" }))
+                  .map((tag) => ({ name: tag, type: "directory", size: 0, modeTag: "d:dir", owner: currentUsername }))
               };
             }
             const tagBucket = byTag.get(segments[4]);
@@ -1371,11 +1408,13 @@ export class AidDriver implements SchemanixDriver {
               return {
                 kind: "dir",
                 modeTag: "d:dir",
+                owner: currentUsername,
                 entries: tagMapped.map(({ dirName, item }) => ({
                   name: dirName,
                   type: "symlink",
                   target: `../../${dirName}`,
                   modeTag: "link",
+                  owner: item.user?.username ?? currentUsername,
                   entityId: item.shortId
                 }))
               };
@@ -1388,7 +1427,13 @@ export class AidDriver implements SchemanixDriver {
             const targetDir =
               liveMapped.find((e) => e.item.shortId === match.item.shortId)?.dirName ?? match.dirName;
             if (segments.length === 6 && !followFinalSymlink) {
-              return { kind: "symlink", target: `../../${targetDir}`, modeTag: "link", entityId: match.item.shortId };
+              return {
+                kind: "symlink",
+                target: `../../${targetDir}`,
+                modeTag: "link",
+                owner: match.item.user?.username ?? currentUsername,
+                entityId: match.item.shortId
+              };
             }
             const targetAbs = `/home/${currentUsername}/${area}/${targetDir}`;
             const rest = segments.slice(6);
@@ -1410,7 +1455,8 @@ export class AidDriver implements SchemanixDriver {
                 false,
                 false,
                 catItem,
-                signal
+                signal,
+                currentUsername
               )
             : await this.resolveAdventureSubtreeByShortId(
                 shortId,
@@ -1418,7 +1464,8 @@ export class AidDriver implements SchemanixDriver {
                 norm,
                 false,
                 catItem,
-                signal
+                signal,
+                currentUsername
               );
           if (resolvedSub.kind === "symlink" && followFinalSymlink) {
             const targetAbs = resolvedSub.target.startsWith("/")
@@ -1456,16 +1503,16 @@ export class AidDriver implements SchemanixDriver {
           modeTag: "d:dir",
           owner: canonicalUser,
           entries: [
-            { name: "adventures", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir" },
-            { name: "profile.json", type: "file", size: byteLength(profileText), mtime: userMtime, modeTag: "f:ro" },
-            { name: "scenarios", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir" }
+            { name: "adventures", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir", owner: canonicalUser },
+            { name: "profile.json", type: "file", size: byteLength(profileText), mtime: userMtime, modeTag: "f:ro", owner: canonicalUser },
+            { name: "scenarios", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir", owner: canonicalUser }
           ]
         };
       }
 
       const area = segments[2];
       if (area === "profile.json" && segments.length === 3) {
-        return { kind: "file", content: profileText, mtime: userMtime, modeTag: "f:ro", entityId: pubUser.id };
+        return { kind: "file", content: profileText, mtime: userMtime, modeTag: "f:ro", owner: canonicalUser, entityId: pubUser.id };
       }
 
       if (area === "adventures" || area === "scenarios") {
@@ -1479,7 +1526,8 @@ export class AidDriver implements SchemanixDriver {
           return {
             kind: "dir",
             modeTag: "d:dir",
-            entries: this.buildContainerEntries(items, canonicalUser, isScenario, false)
+            owner: canonicalUser,
+            entries: this.buildContainerEntries(items, canonicalUser, isScenario)
           };
         }
         const shortId = this.resolveShortIdFromItems(items, segments[3]);
@@ -1492,7 +1540,8 @@ export class AidDriver implements SchemanixDriver {
               true,
               true,
               catItem,
-              signal
+              signal,
+              canonicalUser
             )
           : await this.resolveAdventureSubtreeByShortId(
               shortId,
@@ -1500,7 +1549,8 @@ export class AidDriver implements SchemanixDriver {
               norm,
               true,
               catItem,
-              signal
+              signal,
+              canonicalUser
             );
         if (resolvedSub.kind === "symlink" && followFinalSymlink) {
           const targetAbs = resolvedSub.target.startsWith("/")
@@ -1519,16 +1569,17 @@ export class AidDriver implements SchemanixDriver {
         return {
           kind: "dir",
           modeTag: "d:dir",
+          owner: "root",
           entries: [
-            { name: "by-id", type: "directory", size: 0, modeTag: "d:dir" },
-            { name: "scenarios", type: "directory", size: 0, modeTag: "d:dir" }
+            { name: "by-id", type: "directory", size: 0, modeTag: "d:dir", owner: "root" },
+            { name: "scenarios", type: "directory", size: 0, modeTag: "d:dir", owner: "root" }
           ]
         };
       }
 
       if (segments[1] === "by-id") {
         if (segments.length === 2) {
-          return { kind: "dir", modeTag: "d:dir", entries: [] };
+          return { kind: "dir", modeTag: "d:dir", owner: "root", entries: [] };
         }
         const targetId = segments[2];
         const rest = segments.slice(3);
@@ -1577,12 +1628,13 @@ export class AidDriver implements SchemanixDriver {
           return {
             kind: "dir",
             modeTag: "d:dir",
+            owner: "root",
             entries: [
-              { name: "by-tag", type: "directory", size: 0, modeTag: "d:dir" },
-              { name: "newest", type: "directory", size: 0, modeTag: "d:dir" },
-              { name: "popular", type: "directory", size: 0, modeTag: "d:dir" },
-              { name: "query", type: "directory", size: 0, modeTag: "d:dir" },
-              { name: "trending", type: "directory", size: 0, modeTag: "d:dir" }
+              { name: "by-tag", type: "directory", size: 0, modeTag: "d:dir", owner: "root" },
+              { name: "newest", type: "directory", size: 0, modeTag: "d:dir", owner: "root" },
+              { name: "popular", type: "directory", size: 0, modeTag: "d:dir", owner: "root" },
+              { name: "query", type: "directory", size: 0, modeTag: "d:dir", owner: "root" },
+              { name: "trending", type: "directory", size: 0, modeTag: "d:dir", owner: "root" }
             ]
           };
         }
@@ -1599,9 +1651,10 @@ export class AidDriver implements SchemanixDriver {
             return {
               kind: "dir",
               modeTag: "d:dir",
+              owner: "root",
               entries: Array.from(this.visitedSearchTags)
                 .sort()
-                .map((tag) => ({ name: tag, type: "directory", size: 0, modeTag: "d:dir" }))
+                .map((tag) => ({ name: tag, type: "directory", size: 0, modeTag: "d:dir", owner: "root" }))
             };
           }
           const tag = segments[3];
@@ -1617,9 +1670,10 @@ export class AidDriver implements SchemanixDriver {
             return {
               kind: "dir",
               modeTag: "d:dir",
+              owner: "root",
               entries: Array.from(this.visitedSearchQueries)
                 .sort()
-                .map((q) => ({ name: q, type: "directory", size: 0, modeTag: "d:dir" }))
+                .map((q) => ({ name: q, type: "directory", size: 0, modeTag: "d:dir", owner: "root" }))
             };
           }
           const term = segments[3];
@@ -1636,7 +1690,8 @@ export class AidDriver implements SchemanixDriver {
           return {
             kind: "dir",
             modeTag: "d:dir",
-            entries: this.buildContainerEntries(items, "unknown", true, true)
+            owner: "root",
+            entries: this.buildContainerEntries(items, "unknown", true)
           };
         }
 

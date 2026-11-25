@@ -40,6 +40,10 @@ export function resolvePath(cwd: string, target: string, homeDir = "/"): string 
   if (target.startsWith("~/")) {
     return joinPath(normHome, target.slice(2));
   }
+  const userTilde = target.match(/^~([A-Za-z0-9_.-]+)(\/.*)?$/);
+  if (userTilde) {
+    return joinPath("/home", userTilde[1], userTilde[2] ?? "");
+  }
   if (target.startsWith("/")) {
     return normalizePath(target);
   }

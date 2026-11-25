@@ -678,4 +678,258 @@ describe("@schemanix/shell", () => {
     expect((await session2.execute("unalias lv")).exitCode).toBe(0);
     expect(session2.aliases.has("lv")).toBe(false);
   });
+
+  it("displays owner in ls -l, supports cd -o & ~user shortcuts, and sorts/filters ls by schema attributes", async () => {
+    const publicScenarios = [
+      {
+        id: "p1",
+        shortId: "PUB1",
+        title: "Neon Rain",
+        published: true,
+        unlisted: false,
+        usesScripts: true,
+        thirdPerson: true,
+        contentRating: "Mature",
+        adventuresPlayed: 2400,
+        actionCount: 150,
+        voteCount: 95,
+        saveCount: 30,
+        commentCount: 12,
+        tags: ["cyberpunk", "noir"],
+        user: { id: "u_alice", username: "alice" },
+        editedAt: "2026-11-20T10:00:00Z"
+      },
+      {
+        id: "p2",
+        shortId: "PUB2",
+        title: "Starfall Keep",
+        published: true,
+        unlisted: false,
+        usesScripts: false,
+        thirdPerson: false,
+        contentRating: "Teen",
+        adventuresPlayed: 450,
+        actionCount: 80,
+        voteCount: 310,
+        saveCount: 64,
+        commentCount: 25,
+        tags: ["fantasy"],
+        user: { id: "u_bob", username: "bob" },
+        editedAt: "2026-11-22T10:00:00Z"
+      },
+      {
+        id: "p3",
+        shortId: "PUB3",
+        title: "Unlisted Lab",
+        published: true,
+        unlisted: true,
+        usesScripts: true,
+        thirdPerson: false,
+        contentRating: "Everyone",
+        adventuresPlayed: 85,
+        actionCount: 20,
+        voteCount: 4,
+        saveCount: 2,
+        commentCount: 0,
+        tags: ["scifi", "noir"],
+        user: { id: "u_alice", username: "alice" },
+        editedAt: "2026-11-23T10:00:00Z"
+      }
+    ];
+
+    const transport: GraphQLTransport = {
+      async request<T>(operationName: string, _q: string, variables: Record<string, unknown> = {}): Promise<T> {
+        if (operationName === "UserContextGetUser") {
+          return {
+            user: {
+              id: "u_self",
+              username: "viosca",
+              createdAt: "2024-01-01T00:00:00Z",
+              publishedCreationsCount: 1
+            }
+          } as T;
+        }
+        if (operationName === "GetPublicUser") {
+          const uname = String(variables.username || "").toLowerCase();
+          if (uname === "alice") {
+            return {
+              user: {
+                id: "u_alice",
+                publicId: "pub_alice",
+                username: "alice",
+                createdAt: "2024-06-01T00:00:00Z",
+                publishedCreationsCount: 2
+              }
+            } as T;
+          }
+          if (uname === "bob") {
+            return {
+              user: {
+                id: "u_bob",
+                publicId: "pub_bob",
+                username: "bob",
+                createdAt: "2025-01-01T00:00:00Z",
+                publishedCreationsCount: 1
+              }
+            } as T;
+          }
+          return { user: null } as T;
+        }
+        if (operationName === "SearchMyContent") {
+          const input = (variables.input ?? {}) as { username?: string; sortOrder?: string; contentType?: string };
+          if (input.username === "alice") {
+            return { search: { items: publicScenarios.filter((s) => s.user.username === "alice") } } as T;
+          }
+          if (input.username === "bob") {
+            return { search: { items: publicScenarios.filter((s) => s.user.username === "bob") } } as T;
+          }
+          if (input.sortOrder === "popular") {
+            return { search: { items: publicScenarios } } as T;
+          }
+          return {
+            search: {
+              items: [
+                {
+                  id: "my_s1",
+                  shortId: "MYS1",
+                  title: "My Draft",
+                  published: false,
+                  unlisted: false,
+                  usesScripts: true,
+                  contentRating: "Teen",
+                  adventuresPlayed: 0,
+                  tags: ["draft"],
+                  user: { id: "u_self", username: "viosca" },
+                  editedAt: "2026-11-24T10:00:00Z"
+                }
+              ]
+            }
+          } as T;
+        }
+        if (operationName === "GetScenarioDetails") {
+          const sid = String(variables.shortId || "");
+          const match = publicScenarios.find((s) => s.shortId === sid);
+          if (match) {
+            return {
+              scenario: {
+                id: match.id,
+                shortId: match.shortId,
+                title: match.title,
+                published: match.published,
+                unlisted: match.unlisted,
+                updatedAt: match.editedAt,
+                user: match.user,
+                state: {
+                  prompt: "You wake in the rain.",
+                  storyCards: [
+                    {
+                      id: "sc1",
+                      title: "Cipher",
+                      type: "Person",
+                      keys: "cipher, hacker",
+                      value: "Netrunner",
+                      isPinned: true
+                    },
+                    {
+                      id: "sc2",
+                      title: "Neon Dock",
+                      type: "Location",
+                      keys: "dock",
+                      value: "Rainy harbor",
+                      isPinned: false
+                    }
+                  ]
+                }
+              }
+            } as T;
+          }
+          return { scenario: null } as T;
+        }
+        throw new Error(`Unexpected GQL op: ${operationName}`);
+      }
+    };
+
+    const vfs = new SchemanixVFS();
+    vfs.mount("/", new AidDriver({ transport }));
+    const session = new ShellSession({
+      vfs,
+      user: "viosca",
+      home: "/home/viosca",
+      cwd: "/home/viosca",
+      color: false
+    });
+
+    // 1. Always-on owner column in ls -l across system & AID paths
+    expect((await session.execute("ls -l /etc")).stdout).toContain("root");
+    expect((await session.execute("ls -l ~/scenarios")).stdout).toContain("viosca");
+    expect((await session.execute("ls -la ~")).stdout).toContain("viosca");
+
+    // 2. Owner column and schema sorting (-s / --sort) in /search/scenarios/popular
+    const popLs = await session.execute("ls -l /search/scenarios/popular");
+    expect(popLs.stdout).toContain("alice");
+    expect(popLs.stdout).toContain("bob");
+
+    const byVotes = await session.execute("ls -1 -s votes /search/scenarios/popular");
+    expect(byVotes.stdout.trim().split("\n")).toEqual(["Starfall_Keep", "Neon_Rain", "Unlisted_Lab"]);
+
+    const byPlaysAsc = await session.execute("ls -1 --sort=+plays /search/scenarios/popular");
+    expect(byPlaysAsc.stdout.trim().split("\n")).toEqual(["Unlisted_Lab", "Starfall_Keep", "Neon_Rain"]);
+
+    const byOwnerDesc = await session.execute("ls -1 -s owner -r /search/scenarios/popular");
+    expect(byOwnerDesc.stdout.trim().split("\n")[0]).toBe("Starfall_Keep");
+
+    // 3. Schema filtering (-w / --where / --filter)
+    const highPlaysScripts = await session.execute(
+      'ls -1 -w "plays>=1k" -w scripts /search/scenarios/popular'
+    );
+    expect(highPlaysScripts.stdout.trim()).toBe("Neon_Rain");
+
+    const noirUnlisted = await session.execute(
+      'ls -1 --where "tags~noir && unl" /search/scenarios/popular'
+    );
+    expect(noirUnlisted.stdout.trim()).toBe("Unlisted_Lab");
+
+    const notAlice = await session.execute(
+      "ls -1 --filter owner!=alice /search/scenarios/popular"
+    );
+    expect(notAlice.stdout.trim()).toBe("Starfall_Keep");
+
+    const draftCheck = await session.execute("ls -1 -w prv ~/scenarios");
+    expect(draftCheck.stdout.trim()).toBe("My_Draft");
+
+    // Card metadata filtering (-w pinned && type=Person)
+    const cardFilter = await session.execute(
+      "ls -1 -w pinned -w type=Person /search/scenarios/popular/Neon_Rain/cards"
+    );
+    expect(cardFilter.exitCode).toBe(0);
+    expect(cardFilter.stdout.trim()).toBe("Cipher.yaml");
+
+    // 4. Creator home shortcuts: cd -o <file>, cd -o (from inside), ~user tilde expansion, Tab completion
+    const cdOwnerFromSearch = await session.execute("cd -o /search/scenarios/popular/Neon_Rain");
+    expect(cdOwnerFromSearch.exitCode).toBe(0);
+    expect(cdOwnerFromSearch.stdout.trim()).toBe("/home/alice");
+    expect((await session.execute("pwd")).stdout.trim()).toBe("/home/alice");
+
+    // cd -o from inside a nested card/scenario directory
+    await session.execute("cd /search/scenarios/popular/Starfall_Keep/cards");
+    const cdOwnerHere = await session.execute("cd -o");
+    expect(cdOwnerHere.exitCode).toBe(0);
+    expect(cdOwnerHere.stdout.trim()).toBe("/home/bob");
+
+    // Tab completion for ~a -> ~alice/ (now cached in /home)
+    const tabRes = await session.complete("cd ~al");
+    expect(tabRes.completions).toEqual(["~alice/"]);
+
+    // POSIX ~username tilde expansion in ls and cd
+    const tildeLs = await session.execute("ls -1 ~alice/scenarios");
+    expect(tildeLs.stdout.trim().split("\n")).toEqual(["Neon_Rain", "Unlisted_Lab"]);
+    expect((await session.execute("cd ~alice/scenarios && pwd")).stdout.trim()).toBe(
+      "/home/alice/scenarios"
+    );
+
+    // Non-creator system file rejects cd -o gracefully
+    const rootErr = await session.execute("cd -o /etc/bashrc");
+    expect(rootErr.exitCode).toBe(1);
+    expect(rootErr.stderr).toContain("no creator home directory");
+  });
 });

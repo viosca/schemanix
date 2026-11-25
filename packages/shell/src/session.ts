@@ -203,6 +203,7 @@ export class ShellSession {
         new SingleFilePersistenceDriver({
           storageKey: `schemanix:bashrc:${userKey}`,
           defaultContent: DEFAULT_USER_BASHRC,
+          owner: userKey,
           persistence: this.persistence
         })
       );
@@ -608,6 +609,20 @@ export class ShellSession {
     const match = linePrefix.match(/(?:^|\s)([^\s]*)$/);
     const token = match ? match[1] : "";
     const slashIdx = token.lastIndexOf("/");
+
+    if (slashIdx === -1 && token.startsWith("~") && token !== "~") {
+      try {
+        const homeEntries = await this.vfs.readdir("/home", signal);
+        const prefix = token.slice(1);
+        const completions = homeEntries
+          .filter((e) => e.type === "directory" && e.name.startsWith(prefix))
+          .map((e) => `~${e.name}/`)
+          .sort();
+        return { completions, token };
+      } catch {
+        return { completions: [], token };
+      }
+    }
 
     let dirPrefix = "";
     let basePrefix = token;

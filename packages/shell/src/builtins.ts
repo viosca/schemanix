@@ -263,7 +263,7 @@ function formatLongEntries(
   if (entries.length === 0) return "";
   const { showInode, human, useColor, fullTime, verbose, rawStats, isPiped, tzEnv } = options;
   const includeId = showInode || entries.some((e) => Boolean(e.entityId));
-  const includeOwner = entries.some((e) => Boolean(e.owner));
+  const includeOwner = true;
   const extraCols = resolveStatColumns(entries, verbose, rawStats, includeOwner);
   const showHeader = (verbose || extraCols.length > 0) && !isPiped;
 
@@ -382,23 +382,311 @@ function formatColumns(items: string[], maxWidth: number): string {
   return outLines.join("\n") + "\n";
 }
 
+function parseFilterNumber(raw: string): number | null {
+  const m = raw.trim().match(/^(-?\d+(?:\.\d+)?)\s*([kmb])?$/i);
+  if (!m) return null;
+  const base = Number.parseFloat(m[1]);
+  if (!Number.isFinite(base)) return null;
+  const unit = (m[2] ?? "").toLowerCase();
+  if (unit === "k") return base * 1_000;
+  if (unit === "m") return base * 1_000_000;
+  return base;
+}
+
+function wildcardToRegex(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`, "i");
+}
+
+function getEntryFieldValue(entry: VFSDirEntry, rawField: string): unknown {
+  const f = rawField.trim().toLowerCase();
+  switch (f) {
+    case "name":
+      return entry.name;
+    case "owner":
+    case "creator":
+    case "user":
+      return entry.owner;
+    case "mode":
+    case "visibility":
+      return formatModeTag(entry).trim();
+    case "type":
+      return entry.metadata?.type ?? entry.type;
+    case "id":
+    case "shortid":
+      return entry.entityId;
+    case "size":
+    case "metric":
+      return entry.metric?.value ?? entry.size ?? 0;
+    case "plays":
+      return entry.metadata?.plays;
+    case "actions":
+    case "acts":
+      return entry.metadata?.actions;
+    case "votes":
+      return entry.metadata?.votes;
+    case "saves":
+      return entry.metadata?.saves;
+    case "comments":
+    case "cmts":
+      return entry.metadata?.comments;
+    case "rating":
+    case "rate":
+      return entry.metadata?.rating;
+    case "tag":
+    case "tags":
+      return entry.metadata?.tags;
+    case "keys":
+      return entry.metadata?.keys;
+    default:
+      return entry.metadata?.[rawField.trim()];
+  }
+}
+
+function evalBooleanShorthand(entry: VFSDirEntry, token: string): { matched: boolean; valid: boolean } {
+  const f = token.trim().toLowerCase();
+  const md = entry.metadata;
+  const tag = (entry.modeTag ?? "").trim();
+  switch (f) {
+    case "pub":
+    case "published":
+      return { matched: md?.published === true || tag === "d:pub", valid: true };
+    case "prv":
+    case "private":
+    case "draft":
+      return {
+        matched: (md?.published === false && !md?.unlisted) || tag === "d:prv",
+        valid: true
+      };
+    case "unl":
+    case "unlisted":
+      return { matched: md?.unlisted === true || tag === "d:unl", valid: true };
+    case "scripts":
+    case "usesscripts":
+      return { matched: md?.usesScripts === true, valid: true };
+    case "3p":
+    case "thirdperson":
+      return { matched: md?.thirdPerson === true, valid: true };
+    case "pin":
+    case "pinned":
+      return { matched: md?.pinned === true, valid: true };
+    case "cc":
+    case "charactercreation":
+      return { matched: md?.characterCreation === true, valid: true };
+    case "dir":
+    case "directory":
+      return { matched: entry.type === "directory", valid: true };
+    case "file":
+      return { matched: entry.type === "file", valid: true };
+    case "link":
+    case "symlink":
+      return { matched: entry.type === "symlink", valid: true };
+    default: {
+      if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(token.trim())) {
+        return { matched: false, valid: false };
+      }
+      return { matched: Boolean(md?.[token.trim()]), valid: true };
+    }
+  }
+}
+
+function compileEntryPredicates(rawFilters: string[]): {
+  predicates: Array<(entry: VFSDirEntry) => boolean>;
+  error?: string;
+} {
+  const predicates: Array<(entry: VFSDirEntry) => boolean> = [];
+
+  for (const rawExpr of rawFilters) {
+    const clauses = rawExpr
+      .split(/\s*&&\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (clauses.length === 0) {
+      return { predicates: [], error: `empty filter expression '${rawExpr}'` };
+    }
+
+    for (const clause of clauses) {
+      const opMatch = clause.match(/^(!?)([A-Za-z0-9_.-]+)\s*(>=|<=|!=|==|=|>|<|~)\s*(.+)$/);
+      if (opMatch) {
+        const negate = opMatch[1] === "!";
+        const field = opMatch[2];
+        const op = opMatch[3];
+        const rawVal = opMatch[4].trim().replace(/^(['"])(.*)\1$/, "$2");
+        const normField = field.toLowerCase();
+
+        predicates.push((entry) => {
+          const val = getEntryFieldValue(entry, field);
+          let pass = false;
+
+          if (op === ">" || op === ">=" || op === "<" || op === "<=") {
+            const rhsNum = parseFilterNumber(rawVal);
+            const lhsNum =
+              typeof val === "number"
+                ? val
+                : typeof val === "string"
+                  ? parseFilterNumber(val)
+                  : null;
+            if (rhsNum !== null && lhsNum !== null) {
+              if (op === ">") pass = lhsNum > rhsNum;
+              else if (op === ">=") pass = lhsNum >= rhsNum;
+              else if (op === "<") pass = lhsNum < rhsNum;
+              else pass = lhsNum <= rhsNum;
+            }
+          } else if (op === "~") {
+            const needle = rawVal.toLowerCase();
+            if (Array.isArray(val)) {
+              pass = val.some((el) => String(el).toLowerCase().includes(needle));
+            } else if (val !== undefined && val !== null) {
+              pass = String(val).toLowerCase().includes(needle);
+            }
+          } else {
+            // =, ==, !=
+            const isNeq = op === "!=";
+            const eqMatch = (): boolean => {
+              if (val === undefined || val === null) return false;
+              if (typeof val === "number") {
+                const rhsNum = parseFilterNumber(rawVal);
+                if (rhsNum !== null) return val === rhsNum;
+              }
+              if (typeof val === "boolean") {
+                if (/^(true|1|yes)$/i.test(rawVal)) return val === true;
+                if (/^(false|0|no)$/i.test(rawVal)) return val === false;
+                return false;
+              }
+              if (Array.isArray(val)) {
+                const hasGlob = /[*?]/.test(rawVal);
+                const re = hasGlob ? wildcardToRegex(rawVal) : null;
+                return val.some((el) =>
+                  re ? re.test(String(el)) : String(el).toLowerCase() === rawVal.toLowerCase()
+                );
+              }
+              const sVal = String(val);
+              if (normField === "mode" || normField === "visibility") {
+                const shortMode = sVal.includes(":") ? sVal.split(":")[1] : sVal;
+                if (!rawVal.includes(":") && shortMode.toLowerCase() === rawVal.toLowerCase()) {
+                  return true;
+                }
+              }
+              if (/[*?]/.test(rawVal)) {
+                return wildcardToRegex(rawVal).test(sVal);
+              }
+              return sVal.toLowerCase() === rawVal.toLowerCase();
+            };
+            const matchedEq = eqMatch();
+            pass = isNeq ? !matchedEq : matchedEq;
+          }
+
+          return negate ? !pass : pass;
+        });
+        continue;
+      }
+
+      const bareMatch = clause.match(/^(!?)([A-Za-z0-9_-]+)$/);
+      if (!bareMatch) {
+        return { predicates: [], error: `invalid filter expression '${clause}'` };
+      }
+      const negate = bareMatch[1] === "!";
+      const flagToken = bareMatch[2];
+      // Validate syntax up-front with dummy entry
+      const check = evalBooleanShorthand({ name: "", type: "file" }, flagToken);
+      if (!check.valid) {
+        return { predicates: [], error: `invalid filter token '${clause}'` };
+      }
+      predicates.push((entry) => {
+        const res = evalBooleanShorthand(entry, flagToken).matched;
+        return negate ? !res : res;
+      });
+    }
+  }
+
+  return { predicates };
+}
+
+const RATING_ORDER: Record<string, number> = {
+  everyone: 1,
+  teen: 2,
+  mature: 3,
+  unrated: 4
+};
+
+function compareSortField(a: VFSDirEntry, b: VFSDirEntry, sortKey: string): { cmp: number; defaultDesc: boolean } {
+  const k = sortKey.toLowerCase();
+  if (k === "name") {
+    return { cmp: a.name.localeCompare(b.name), defaultDesc: false };
+  }
+  if (k === "time" || k === "mtime" || k === "date") {
+    const at = a.mtime ? a.mtime.getTime() : 0;
+    const bt = b.mtime ? b.mtime.getTime() : 0;
+    return { cmp: at - bt, defaultDesc: true };
+  }
+  if (k === "size" || k === "metric") {
+    const av = a.metric?.value ?? a.size ?? 0;
+    const bv = b.metric?.value ?? b.size ?? 0;
+    return { cmp: av - bv, defaultDesc: true };
+  }
+  if (k === "owner" || k === "creator" || k === "user") {
+    return {
+      cmp: (a.owner ?? "").toLowerCase().localeCompare((b.owner ?? "").toLowerCase()),
+      defaultDesc: false
+    };
+  }
+  if (k === "mode" || k === "visibility") {
+    return { cmp: formatModeTag(a).localeCompare(formatModeTag(b)), defaultDesc: false };
+  }
+  if (k === "rating" || k === "rate") {
+    const ar = String(a.metadata?.rating ?? "").toLowerCase();
+    const br = String(b.metadata?.rating ?? "").toLowerCase();
+    const ao = RATING_ORDER[ar] ?? 99;
+    const bo = RATING_ORDER[br] ?? 99;
+    if (ao !== bo) return { cmp: ao - bo, defaultDesc: false };
+    return { cmp: ar.localeCompare(br), defaultDesc: false };
+  }
+
+  const av = getEntryFieldValue(a, sortKey);
+  const bv = getEntryFieldValue(b, sortKey);
+  if (typeof av === "number" || typeof bv === "number") {
+    const an = typeof av === "number" ? av : -1;
+    const bn = typeof bv === "number" ? bv : -1;
+    return { cmp: an - bn, defaultDesc: true };
+  }
+
+  const as = Array.isArray(av) ? av.join(",") : String(av ?? "");
+  const bs = Array.isArray(bv) ? bv.join(",") : String(bv ?? "");
+  return { cmp: as.toLowerCase().localeCompare(bs.toLowerCase()), defaultDesc: false };
+}
+
 function sortDirEntries(
   entries: VFSDirEntry[],
   flags: Record<string, unknown>
 ): VFSDirEntry[] {
+  const rawSort = String(flags.sort || "").trim();
   const byTime = Boolean(flags.time);
   const bySize = Boolean(flags.size);
   const reverse = Boolean(flags.reverse);
 
+  let explicitDir: "asc" | "desc" | null = null;
+  let sortField = rawSort;
+  if (sortField.startsWith("-")) {
+    explicitDir = "desc";
+    sortField = sortField.slice(1).trim();
+  } else if (sortField.startsWith("+")) {
+    explicitDir = "asc";
+    sortField = sortField.slice(1).trim();
+  }
+
+  if (!sortField) {
+    if (bySize) sortField = "size";
+    else if (byTime) sortField = "time";
+  }
+
   const sorted = [...entries].sort((a, b) => {
-    if (bySize) {
-      const av = a.metric?.value ?? a.size ?? 0;
-      const bv = b.metric?.value ?? b.size ?? 0;
-      if (bv !== av) return bv - av;
-    } else if (byTime) {
-      const at = a.mtime ? a.mtime.getTime() : 0;
-      const bt = b.mtime ? b.mtime.getTime() : 0;
-      if (bt !== at) return bt - at;
+    if (sortField) {
+      const { cmp, defaultDesc } = compareSortField(a, b, sortField);
+      if (cmp !== 0) {
+        const desc = explicitDir ? explicitDir === "desc" : defaultDesc;
+        return desc ? -cmp : cmp;
+      }
     }
     return a.name.localeCompare(b.name);
   });
@@ -412,6 +700,7 @@ function sortDirEntries(
 async function listTarget(
   targetArg: string | undefined,
   flags: Record<string, unknown>,
+  predicates: Array<(entry: VFSDirEntry) => boolean>,
   ctx: ShellCommandContext,
   showHeader: boolean
 ): Promise<string> {
@@ -451,6 +740,9 @@ async function listTarget(
       entityId: linkStat.entityId,
       target: linkStat.target
     };
+    if (predicates.length > 0 && !predicates.every((fn) => fn(entry))) {
+      return "";
+    }
     if (long) {
       return formatLongEntries([entry], {
         showInode,
@@ -468,18 +760,21 @@ async function listTarget(
   }
 
   const rawEntries = await session.vfs.readdir(resolved, signal);
-  const visible = sortDirEntries(
-    rawEntries.filter((e) => showAll || !e.name.startsWith(".")),
-    flags
-  );
+  const filtered = rawEntries.filter((e) => {
+    if (!showAll && e.name.startsWith(".")) return false;
+    return predicates.every((fn) => fn(e));
+  });
+  const visible = sortDirEntries(filtered, flags);
 
-  const entries: VFSDirEntry[] = showAll
-    ? [
-        { name: ".", type: "directory", size: 0, mtime: targetStat.mtime, modeTag: "d:dir" },
-        { name: "..", type: "directory", size: 0, mtime: targetStat.mtime, modeTag: "d:dir" },
-        ...visible
-      ]
-    : visible;
+  const dirOwner = targetStat.owner ?? session.env.USER ?? "-";
+  const entries: VFSDirEntry[] =
+    showAll && predicates.length === 0
+      ? [
+          { name: ".", type: "directory", size: 0, mtime: targetStat.mtime, modeTag: "d:dir", owner: dirOwner },
+          { name: "..", type: "directory", size: 0, mtime: targetStat.mtime, modeTag: "d:dir", owner: dirOwner },
+          ...visible
+        ]
+      : visible;
 
   const prefix = showHeader ? `${targetArg}:\n` : "";
   if (entries.length === 0) return prefix;
@@ -528,23 +823,55 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
   });
 
   map.set("cd", async (args, ctx) => {
-    if (args.length > 1) {
+    if (args.length === 1 && args[0] === "-") {
+      const backTarget = ctx.session.env.OLDPWD || ctx.session.cwd;
+      const st = await ctx.session.vfs.stat(backTarget, ctx.signal);
+      if (st.type !== "directory") {
+        throw VFSError.enotdir(backTarget);
+      }
+      ctx.session.setCwd(backTarget);
+      ctx.writeOut(`${backTarget}\n`);
+      return 0;
+    }
+
+    const parsed = parsePosixFlags(args, { "owner|o": false });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`cd: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+
+    if (parsed.operands.length > 1) {
       ctx.writeErr("cd: too many arguments\n");
       return 1;
     }
 
-    const arg = args[0];
-    let target: string;
-    let printTarget = false;
-
-    if (!arg) {
-      target = normalizePath(ctx.session.env.HOME || "/");
-    } else if (arg === "-") {
-      target = ctx.session.env.OLDPWD || ctx.session.cwd;
-      printTarget = true;
-    } else {
-      target = resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME);
+    if (parsed.flags.owner) {
+      const targetArg = parsed.operands[0] ?? ".";
+      const resolvedTarget = resolvePath(ctx.session.cwd, targetArg, ctx.session.env.HOME);
+      const nodeStat = await ctx.session.vfs
+        .stat(resolvedTarget, ctx.signal)
+        .catch(() => ctx.session.vfs.lstat(resolvedTarget, ctx.signal));
+      const owner = nodeStat.owner?.trim();
+      if (!owner || owner === "-" || owner === "unknown" || owner === "root") {
+        ctx.writeErr(
+          `cd: ${targetArg}: no creator home directory for owner '${owner || "none"}'\n`
+        );
+        return 1;
+      }
+      const ownerHome = `/home/${owner}`;
+      const homeStat = await ctx.session.vfs.stat(ownerHome, ctx.signal);
+      if (homeStat.type !== "directory") {
+        throw VFSError.enotdir(ownerHome);
+      }
+      ctx.session.setCwd(ownerHome);
+      ctx.writeOut(`${ownerHome}\n`);
+      return 0;
     }
+
+    const arg = parsed.operands[0];
+    const target = arg
+      ? resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME)
+      : normalizePath(ctx.session.env.HOME || "/");
 
     const st = await ctx.session.vfs.stat(target, ctx.signal);
     if (st.type !== "directory") {
@@ -552,9 +879,6 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     }
 
     ctx.session.setCwd(target);
-    if (printTarget) {
-      ctx.writeOut(`${target}\n`);
-    }
     return 0;
   });
 
@@ -570,11 +894,30 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
       "reverse|r": false,
       "full-time|T": false,
       "verbose|v": false,
-      "stats|O=s": ""
+      "stats|O=s": "",
+      "sort|s=s": "",
+      filter: {
+        type: "string",
+        short: "w",
+        aliases: ["where"],
+        accumulate: "array",
+        default: []
+      }
     });
 
     if (parsed.errors.length > 0) {
       ctx.writeErr(`ls: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+
+    const rawFilters = Array.isArray(parsed.flags.filter)
+      ? (parsed.flags.filter as string[])
+      : parsed.flags.filter
+        ? [String(parsed.flags.filter)]
+        : [];
+    const compiled = compileEntryPredicates(rawFilters);
+    if (compiled.error) {
+      ctx.writeErr(`ls: ${compiled.error}\n`);
       return 2;
     }
 
@@ -584,7 +927,7 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
 
     for (let i = 0; i < targets.length; i++) {
       try {
-        const out = await listTarget(targets[i], parsed.flags, ctx, multi);
+        const out = await listTarget(targets[i], parsed.flags, compiled.predicates, ctx, multi);
         ctx.writeOut(out);
         if (multi && i < targets.length - 1 && out) {
           ctx.writeOut("\n");
@@ -2283,8 +2626,8 @@ async function executeCopyCommand(
       "",
       "Navigation & Listing:",
       "  pwd                      Print current working directory",
-      "  cd [dir | - | ~]         Change working directory",
-      "  ls [-la1hitSrTv] [-O c]  List entries (-T full-time, -v all stats, -O cols)",
+      "  cd [-o] [dir|-|~|~u]   Change directory (-o jumps to owner's /home/<creator>)",
+      "  ls [-la1hitSrTv] [-O c]  List entries (-s field, -w expr, -v all stats)",
       "  tree [-L n] [-da] [p...] Render directory tree",
       "  find [p...] [-name|-type] Search files and directories",
       "  stat <path...>           Inspect full node metadata and metrics",

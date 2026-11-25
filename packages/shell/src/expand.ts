@@ -14,6 +14,16 @@ function expandVarString(raw: string, session: ShellSession): string {
   });
 }
 
+function expandTildePrefix(text: string, home: string): string {
+  if (text === "~") return home;
+  if (text.startsWith("~/")) return joinPath(home, text.slice(2));
+  const userMatch = text.match(/^~([A-Za-z0-9_.-]+)(\/.*)?$/);
+  if (userMatch) {
+    return joinPath("/home", userMatch[1], userMatch[2] ?? "");
+  }
+  return text;
+}
+
 function expandSegment(seg: ShellWordSegment, isFirstSegment: boolean, session: ShellSession): string {
   if (seg.quoted === "single") {
     return seg.value;
@@ -23,12 +33,7 @@ function expandSegment(seg: ShellWordSegment, isFirstSegment: boolean, session: 
   }
   let text = seg.value;
   if (isFirstSegment) {
-    const home = session.env.HOME || "/";
-    if (text === "~") {
-      text = home;
-    } else if (text.startsWith("~/")) {
-      text = joinPath(home, text.slice(2));
-    }
+    text = expandTildePrefix(text, session.env.HOME || "/");
   }
   return expandVarString(text, session);
 }
@@ -91,10 +96,7 @@ export async function expandCommandWords(
   if (!cmd.words || cmd.words.length === 0) {
     const out: string[] = [];
     for (const arg of cmd.args) {
-      const home = session.env.HOME || "/";
-      let val = arg;
-      if (val === "~") val = home;
-      else if (val.startsWith("~/")) val = joinPath(home, val.slice(2));
+      let val = expandTildePrefix(arg, session.env.HOME || "/");
       val = expandVarString(val, session);
       if (/[*?[\]]/.test(val)) {
         out.push(...(await expandGlobPattern(val, session, signal)));
@@ -118,13 +120,7 @@ export async function expandCommandWords(
 }
 
 export function expandStringValue(raw: string, session: ShellSession): string {
-  const home = session.env.HOME || "/";
-  let text = raw;
-  if (text === "~") {
-    text = home;
-  } else if (text.startsWith("~/")) {
-    text = joinPath(home, text.slice(2));
-  }
+  const text = expandTildePrefix(raw, session.env.HOME || "/");
   return expandVarString(text, session);
 }
 
