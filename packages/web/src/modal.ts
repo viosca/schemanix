@@ -157,21 +157,29 @@ export class SchemanixModalHost {
   }
 
   install(): void {
-    if (this.installed || typeof window === "undefined") return;
+    if (this.installed) return;
+    const target: EventTarget | undefined =
+      typeof document !== "undefined" ? document : typeof window !== "undefined" ? window : undefined;
+    if (!target) return;
+
     this.installed = true;
     this.boundGlobalKeydown = (e: KeyboardEvent) => {
       if (matchesHotkey(e, this.hotkey)) {
         e.preventDefault();
         e.stopPropagation();
-        void this.toggle();
+        void this.toggle().catch((err) => {
+          console.error("[Schemanix] Toggle error:", err);
+        });
       }
     };
-    window.addEventListener("keydown", this.boundGlobalKeydown, true);
+    target.addEventListener("keydown", this.boundGlobalKeydown as EventListener, true);
   }
 
   uninstall(): void {
-    if (this.boundGlobalKeydown && typeof window !== "undefined") {
-      window.removeEventListener("keydown", this.boundGlobalKeydown, true);
+    if (this.boundGlobalKeydown) {
+      const target: EventTarget | undefined =
+        typeof document !== "undefined" ? document : typeof window !== "undefined" ? window : undefined;
+      target?.removeEventListener("keydown", this.boundGlobalKeydown as EventListener, true);
       this.boundGlobalKeydown = null;
     }
     this.installed = false;
@@ -248,9 +256,16 @@ export class SchemanixModalHost {
     if (this.mountingPromise) return this.mountingPromise;
 
     this.mountingPromise = (async () => {
-      if (typeof document === "undefined") {
-        throw new Error("SchemanixModalHost requires a browser DOM.");
-      }
+      try {
+        if (typeof document === "undefined") {
+          throw new Error("SchemanixModalHost requires a browser DOM.");
+        }
+
+        if (!document.body) {
+          await new Promise<void>((resolveReady) => {
+            document.addEventListener("DOMContentLoaded", () => resolveReady(), { once: true });
+          });
+        }
 
       if (!document.getElementById(STYLE_ELEMENT_ID)) {
         const styleEl = document.createElement("style");
@@ -455,6 +470,11 @@ export class SchemanixModalHost {
       }
 
       this.readline.attachTerminal(terminal, true);
+      } catch (err) {
+        this.mountingPromise = null;
+        console.error("[Schemanix] Failed to mount terminal modal:", err);
+        throw err;
+      }
     })();
 
     return this.mountingPromise;

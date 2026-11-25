@@ -216,7 +216,7 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
       if (!inner) {
         inner = new FetchGraphQLTransport({
           endpoint: activeEndpoint,
-          fetchImpl: options.fetchImpl,
+          fetchImpl: options.fetchImpl ?? (win?.fetch ? win.fetch.bind(win) : undefined),
           getAuthHeader
         });
         endpointTransports.set(activeEndpoint, inner);
