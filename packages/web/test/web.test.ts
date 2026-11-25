@@ -1,13 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { SchemanixVFS } from "@schemanix/core";
+import { ShellSession } from "@schemanix/shell";
 import {
   BrowserLocalFsDriver,
   DEFAULT_TOGGLE_HOTKEY,
+  XtermReadlineController,
+  buildScopedSchemanixCss,
   createBrowserAidAuth,
+  createWebSchemanixApp,
+  matchesHotkey,
+  parseAidUrlContext,
   resolveWebConfig,
   type FileSystemDirectoryHandleLike,
   type FileSystemFileHandleLike,
-  type FileSystemHandleLike
+  type FileSystemHandleLike,
+  type TerminalLike
 } from "@schemanix/web";
 
 function createMockDirectoryHandle(
@@ -158,5 +165,194 @@ describe("@schemanix/web", () => {
 
     await browserFs.unlink("/sub/card.yaml");
     await browserFs.rmdir("/sub");
+  });
+
+  it("scopes all Xterm CSS rules, matches Alt+Ctrl+` hotkey, and parses AID URLs", () => {
+    const css = buildScopedSchemanixCss();
+    expect(css).toContain(".schemanix-modal-root .xterm {");
+    expect(css).not.toMatch(/^\s*\.xterm\s*\{/m);
+
+    expect(
+      matchesHotkey(
+        { key: "`", code: "Backquote", altKey: true, ctrlKey: true, shiftKey: false, metaKey: false },
+        DEFAULT_TOGGLE_HOTKEY
+      )
+    ).toBe(true);
+    expect(
+      matchesHotkey(
+        { key: "Dead", code: "Backquote", altKey: true, ctrlKey: true, shiftKey: false, metaKey: false },
+        DEFAULT_TOGGLE_HOTKEY
+      )
+    ).toBe(true);
+    expect(
+      matchesHotkey(
+        { key: "`", code: "Backquote", altKey: false, ctrlKey: true, shiftKey: false, metaKey: false },
+        DEFAULT_TOGGLE_HOTKEY
+      )
+    ).toBe(false);
+
+    expect(parseAidUrlContext("https://play.aidungeon.com/adventure/ADV123/play")).toMatchObject({
+      adventureShortId: "ADV123",
+      isPlayPage: true
+    });
+    expect(parseAidUrlContext("/scenario/SCN999")).toMatchObject({
+      scenarioShortId: "SCN999",
+      isPlayPage: false
+    });
+  });
+
+  it("supports cursor editing, history, Tab completion, Ctrl+C, and confirm in XtermReadlineController", async () => {
+    const local = new BrowserLocalFsDriver();
+    await local.writeFile("/cards/Molly.yaml", "title: Molly\n");
+    const vfs = new SchemanixVFS();
+    vfs.mount("/", local);
+    const session = new ShellSession({ vfs, color: false });
+
+    let dataListener: ((data: string) => unknown) | undefined;
+    let output = "";
+    const term: TerminalLike = {
+      write: (chunk) => {
+        output += chunk;
+      },
+      onData: (cb) => {
+        dataListener = cb;
+        return { dispose: () => {} };
+      }
+    };
+
+    const readline = new XtermReadlineController({ session, greeting: "Ready" });
+    readline.attachTerminal(term, true);
+    expect(output).toContain("Ready");
+
+    // History, cursor move + insertion + backspace
+    await readline.handleInput("ech ");
+    await readline.handleInput("\x1b[D"); // Left before space
+    await readline.handleInput("o"); // 'echo '
+    await readline.handleInput("\x05"); // End
+    await readline.handleInput("hi\r");
+    expect(output).toContain("hi\r\n");
+
+    // Tab completion on /cards/M -> /cards/Molly.yaml
+    await readline.handleInput("cat /cards/M\t");
+    expect(readline.buffer).toBe("cat /cards/Molly.yaml ");
+    await readline.handleInput("\x03"); // Ctrl+C resets idle buffer
+    expect(readline.buffer).toBe("");
+
+    // Up arrow recalls previous command
+    await readline.handleInput("\x1b[A");
+    expect(readline.buffer).toBe("echo hi");
+    await readline.handleInput("\x15"); // Ctrl+U clears buffer
+
+    // Confirm prompt
+    const confirmPromise = readline.confirmPrompt("Delete card? [y/N] ");
+    dataListener?.("y\r");
+    expect(await confirmPromise).toBe(true);
+  });
+
+  it("binds /adventures/active from URL/bridge, syncs Apollo cache, and warns when AID drawers are open", async () => {
+    const refetched: unknown[] = [];
+    const bridgeNotified: unknown[] = [];
+    let currentPath = "/adventure/ADV_A/play";
+    let termOutput = "";
+
+    const advRecords: Record<string, any> = {
+      ADV_A: {
+        id: "1",
+        shortId: "ADV_A",
+        title: "Alpha",
+        memory: "Alpha memory",
+        storyCards: [{ id: "c1", title: "Hero", type: "Person", keys: "hero", value: "Brave" }]
+      },
+      ADV_B: {
+        id: "2",
+        shortId: "ADV_B",
+        title: "Beta",
+        memory: "Beta memory",
+        storyCards: []
+      }
+    };
+
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body || "{}"));
+      const op = payload.operationName;
+      if (op === "UserContextGetUser") {
+        return new Response(JSON.stringify({ data: { user: { id: "u1", username: "viosca" } } }), { status: 200 });
+      }
+      if (op === "SearchMyContent") {
+        return new Response(
+          JSON.stringify({
+            data: { search: { items: Object.values(advRecords) } }
+          }),
+          { status: 200 }
+        );
+      }
+      if (op === "GetGameplayAdventure") {
+        return new Response(
+          JSON.stringify({ data: { adventure: advRecords[payload.variables.shortId] ?? null } }),
+          { status: 200 }
+        );
+      }
+      if (op === "CreateStoryCard") {
+        const card = { ...payload.variables.input };
+        advRecords[payload.variables.input.shortId].storyCards.push(card);
+        return new Response(
+          JSON.stringify({ data: { createStoryCard: { code: "SUCCESS", success: true, storyCard: card } } }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ data: {} }), { status: 200 });
+    };
+
+    const fakeWindow = {
+      location: { get pathname() { return currentPath; } },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      history: {
+        pushState: (_s: unknown, _t: string, url?: string) => {
+          if (url) currentPath = url;
+        },
+        replaceState: () => {}
+      },
+      __APOLLO_CLIENT__: {
+        refetchQueries: (opts: unknown) => refetched.push(opts)
+      }
+    } as unknown as Parameters<typeof createWebSchemanixApp>[0]["windowObj"];
+
+    const app = createWebSchemanixApp({
+      endpoint: "https://mock.aid/graphql",
+      fetchImpl: mockFetch,
+      windowObj: fakeWindow,
+      bridge: {
+        getToken: async () => "test-jwt-token",
+        getOpenEditorState: () => ({ open: true, surfaces: ["Story Card Editor"] }),
+        notifyMutation: (info) => {
+          bridgeNotified.push(info);
+          return { open: true, surfaces: ["Story Card Editor"] };
+        }
+      }
+    });
+
+    app.readline.attachTerminal(
+      {
+        write: (d) => {
+          termOutput += d;
+        },
+        onData: () => ({ dispose: () => {} })
+      },
+      false
+    );
+
+    expect(await app.vfs.readlink("/adventures/active")).toBe("/adventures/Alpha--ADV_A");
+
+    // Mutate active adventure -> triggers Apollo refetch, bridge notice, and terminal warning
+    await app.vfs.writeFile("/adventures/active/cards/NewCard.yaml", "Title: NewCard\nEntry: Hi");
+    expect(refetched).toHaveLength(1);
+    expect(bridgeNotified).toHaveLength(1);
+    expect(termOutput).toContain("Story Card Editor");
+
+    // SPA navigation rebinds /adventures/active dynamically
+    fakeWindow!.history.pushState({}, "", "/adventure/ADV_B/play");
+    expect(await app.vfs.readlink("/adventures/active")).toBe("/adventures/Beta--ADV_B");
+    app.dispose();
   });
 });

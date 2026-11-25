@@ -21,10 +21,20 @@ import {
   type AidStoryCardLike
 } from "./slug.js";
 
+export interface AidMutationEvent {
+  contentType: "adventure" | "scenario";
+  shortId: string;
+  kind: "card" | "context" | "state" | "prompt" | "script" | "container";
+  operation: "write" | "rename" | "unlink";
+  path: string;
+}
+
 export interface AidDriverOptions {
   transport: GraphQLTransport;
   endpoint?: string;
   activeAdventureShortId?: string;
+  getActiveAdventureShortId?: () => string | null | undefined;
+  onMutation?: (event: AidMutationEvent) => void;
   allowPublish?: boolean;
   cacheTtlMs?: number;
   searchLimit?: number;
@@ -258,7 +268,9 @@ export class AidDriver implements SchemanixDriver {
   };
 
   private readonly sdk: AIDGraphQLClient;
-  private readonly activeAdventureShortId?: string;
+  private activeAdventureShortId?: string;
+  private readonly getActiveAdventureShortIdFn?: () => string | null | undefined;
+  private readonly onMutation?: (event: AidMutationEvent) => void;
   private readonly cacheTtlMs: number;
   private readonly searchLimit: number;
   private readonly now: () => number;
@@ -280,9 +292,29 @@ export class AidDriver implements SchemanixDriver {
       allowPublish: options.allowPublish
     });
     this.activeAdventureShortId = options.activeAdventureShortId;
+    this.getActiveAdventureShortIdFn = options.getActiveAdventureShortId;
+    this.onMutation = options.onMutation;
     this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? 30_000);
     this.searchLimit = Math.max(1, options.searchLimit ?? 100);
     this.now = options.now ?? (() => Date.now());
+  }
+
+  setActiveAdventureShortId(shortId: string | undefined): void {
+    this.activeAdventureShortId = shortId;
+  }
+
+  getActiveAdventureShortId(): string | undefined {
+    return this.getActiveAdventureShortIdFn?.() || this.activeAdventureShortId || undefined;
+  }
+
+  private emitMutation(
+    contentType: "adventure" | "scenario",
+    shortId: string,
+    kind: AidMutationEvent["kind"],
+    operation: AidMutationEvent["operation"],
+    path: string
+  ): void {
+    this.onMutation?.({ contentType, shortId, kind, operation, path });
   }
 
   private getCached<T>(entry: TimedEntry<T> | undefined): T | undefined {
@@ -475,7 +507,8 @@ export class AidDriver implements SchemanixDriver {
   }
 
   private async resolveActiveShortId(signal?: AbortSignal): Promise<string | null> {
-    if (this.activeAdventureShortId) return this.activeAdventureShortId;
+    const active = this.getActiveAdventureShortId();
+    if (active) return active;
     const items = await this.listCatalog("adventure", signal);
     const liveItems = items.filter((item) => !item.deletedAt);
     try {
@@ -1367,11 +1400,13 @@ export class AidDriver implements SchemanixDriver {
               : [...list, createdCard]
           )
         ) {
+          this.emitMutation(target.contentType, target.shortId, "card", "write", path);
           return;
         }
         this.invalidateContainer(target.contentType, target.shortId);
       }
 
+      this.emitMutation(target.contentType, target.shortId, "card", "write", path);
       return;
     }
 
@@ -1380,11 +1415,13 @@ export class AidDriver implements SchemanixDriver {
         if (target.fileName === "memory.txt") {
           await this.sdk.updateAdventurePlot({ shortId: target.shortId, memory: text }, signal);
           this.invalidateAdventure(target.shortId);
+          this.emitMutation("adventure", target.shortId, "context", "write", path);
           return;
         }
         if (target.fileName === "authors_note.txt") {
           await this.sdk.updateAdventurePlot({ shortId: target.shortId, authorsNote: text }, signal);
           this.invalidateAdventure(target.shortId);
+          this.emitMutation("adventure", target.shortId, "context", "write", path);
           return;
         }
         if (target.fileName === "instructions.txt") {
@@ -1407,6 +1444,7 @@ export class AidDriver implements SchemanixDriver {
             signal
           );
           this.invalidateAdventure(target.shortId);
+          this.emitMutation("adventure", target.shortId, "context", "write", path);
           return;
         }
         if (target.fileName === "story_summary.txt") {
@@ -1415,6 +1453,7 @@ export class AidDriver implements SchemanixDriver {
             signal
           );
           this.invalidateAdventure(target.shortId);
+          this.emitMutation("adventure", target.shortId, "context", "write", path);
           return;
         }
         throw VFSError.enotsup("writeFile", path);
@@ -1436,6 +1475,7 @@ export class AidDriver implements SchemanixDriver {
         }
         await this.sdk.updateAdventureState({ shortId: target.shortId, state: parsedJson }, signal);
         this.invalidateAdventure(target.shortId);
+        this.emitMutation("adventure", target.shortId, "state", "write", path);
         return;
       }
 
@@ -1446,6 +1486,7 @@ export class AidDriver implements SchemanixDriver {
     if (target.kind === "prompt") {
       await this.sdk.updateScenario({ shortId: target.shortId, prompt: text }, signal);
       this.invalidateScenario(target.shortId);
+      this.emitMutation("scenario", target.shortId, "prompt", "write", path);
       return;
     }
 
@@ -1453,11 +1494,13 @@ export class AidDriver implements SchemanixDriver {
       if (target.fileName === "plot_essentials.txt") {
         await this.sdk.updateScenario({ shortId: target.shortId, memory: text }, signal);
         this.invalidateScenario(target.shortId);
+        this.emitMutation("scenario", target.shortId, "context", "write", path);
         return;
       }
       if (target.fileName === "authors_note.txt") {
         await this.sdk.updateScenario({ shortId: target.shortId, authorsNote: text }, signal);
         this.invalidateScenario(target.shortId);
+        this.emitMutation("scenario", target.shortId, "context", "write", path);
         return;
       }
       if (target.fileName === "instructions.txt") {
@@ -1470,6 +1513,7 @@ export class AidDriver implements SchemanixDriver {
           signal
         );
         this.invalidateScenario(target.shortId);
+        this.emitMutation("scenario", target.shortId, "context", "write", path);
         return;
       }
       throw VFSError.enotsup("writeFile", path);
@@ -1497,6 +1541,7 @@ export class AidDriver implements SchemanixDriver {
         signal
       );
       this.invalidateScenario(target.shortId);
+      this.emitMutation("scenario", target.shortId, "script", "write", path);
       return;
     }
 
@@ -1559,6 +1604,7 @@ export class AidDriver implements SchemanixDriver {
       ) {
         this.invalidateContainer(oldTarget.contentType, oldTarget.shortId);
       }
+      this.emitMutation(oldTarget.contentType, oldTarget.shortId, "card", "rename", newPath);
       return;
     }
 
@@ -1576,6 +1622,7 @@ export class AidDriver implements SchemanixDriver {
           this.invalidateScenario(oldTarget.shortId);
         }
         this.invalidateCatalog(oldTarget.contentType);
+        this.emitMutation(oldTarget.contentType, oldTarget.shortId, "container", "rename", newPath);
         return;
       }
 
@@ -1598,6 +1645,7 @@ export class AidDriver implements SchemanixDriver {
           this.invalidateScenario(oldTarget.shortId);
         }
         this.invalidateCatalog(oldTarget.contentType);
+        this.emitMutation(oldTarget.contentType, oldTarget.shortId, "container", "rename", newPath);
         return;
       }
     }
@@ -1647,6 +1695,7 @@ export class AidDriver implements SchemanixDriver {
           this.invalidateContainer(target.contentType, target.shortId);
         }
       }
+      this.emitMutation(target.contentType, target.shortId, "card", "unlink", path);
       return;
     }
 
@@ -1659,6 +1708,7 @@ export class AidDriver implements SchemanixDriver {
         this.invalidateScenario(target.shortId);
       }
       this.invalidateCatalog(target.contentType);
+      this.emitMutation(target.contentType, target.shortId, "container", "unlink", path);
       return;
     }
 

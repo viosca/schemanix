@@ -1,0 +1,594 @@
+import { DEFAULT_TOGGLE_HOTKEY } from "./index.js";
+import type { XtermReadlineController } from "./readline.js";
+import {
+  SCHEMANIX_MODAL_ATTR,
+  SCHEMANIX_MODAL_ROOT_CLASS,
+  buildScopedSchemanixCss
+} from "./styles.js";
+
+export interface ParsedHotkey {
+  alt: boolean;
+  ctrl: boolean;
+  shift: boolean;
+  meta: boolean;
+  key: string;
+}
+
+export interface KeyboardEventLike {
+  key: string;
+  code?: string;
+  altKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  metaKey: boolean;
+  repeat?: boolean;
+}
+
+export interface DroppedLocalFile {
+  path: string;
+  content: Uint8Array;
+}
+
+export interface SchemanixModalOptions {
+  readline: XtermReadlineController;
+  hotkey?: string;
+  trapKeyboardEvents?: boolean;
+  title?: string;
+  initialBadge?: string;
+  onBeforeOpen?: () => void | Promise<void>;
+  onMountLocalClick?: () => void | Promise<void>;
+  onUploadClick?: () => void | Promise<void>;
+  onDropFiles?: (files: DroppedLocalFile[]) => void | Promise<void>;
+}
+
+const STYLE_ELEMENT_ID = "schemanix-scoped-styles";
+
+export function parseHotkey(spec: string): ParsedHotkey {
+  const parts = spec
+    .split("+")
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  let alt = false;
+  let ctrl = false;
+  let shift = false;
+  let meta = false;
+  let key = "`";
+
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    if (lower === "alt" || lower === "option") {
+      alt = true;
+    } else if (lower === "ctrl" || lower === "control") {
+      ctrl = true;
+    } else if (lower === "shift") {
+      shift = true;
+    } else if (lower === "meta" || lower === "cmd" || lower === "command") {
+      meta = true;
+    } else {
+      key = lower === "backquote" ? "`" : part.toLowerCase();
+    }
+  }
+
+  return { alt, ctrl, shift, meta, key };
+}
+
+export function matchesHotkey(event: KeyboardEventLike, spec: string): boolean {
+  if (event.repeat) return false;
+  const parsed = parseHotkey(spec);
+  if (event.altKey !== parsed.alt) return false;
+  if (event.shiftKey !== parsed.shift) return false;
+
+  const hasCtrlOrMeta = parsed.meta ? event.metaKey : event.ctrlKey || event.metaKey;
+  if (parsed.ctrl && !hasCtrlOrMeta) return false;
+  if (!parsed.ctrl && !parsed.meta && (event.ctrlKey || event.metaKey)) return false;
+  if (parsed.meta && !event.metaKey) return false;
+
+  const evKey = (event.key || "").toLowerCase();
+  if (parsed.key === "`") {
+    return evKey === "`" || evKey === "~" || event.code === "Backquote";
+  }
+  return evKey === parsed.key;
+}
+
+/**
+ * Lazy-mounted, draggable, resizable dark Xterm.js modal with keystroke isolation.
+ */
+export class SchemanixModalHost {
+  readonly hotkey: string;
+  readonly trapKeyboardEvents: boolean;
+  private readonly readline: XtermReadlineController;
+  private readonly title: string;
+  private readonly onBeforeOpen?: () => void | Promise<void>;
+  private readonly onMountLocalClick?: () => void | Promise<void>;
+  private readonly onUploadClick?: () => void | Promise<void>;
+  private readonly onDropFiles?: (files: DroppedLocalFile[]) => void | Promise<void>;
+
+  private rootEl: HTMLElement | null = null;
+  private badgeEl: HTMLElement | null = null;
+  private terminalHostEl: HTMLElement | null = null;
+  private editorOverlayEl: HTMLElement | null = null;
+  private editorPathEl: HTMLElement | null = null;
+  private editorTextareaEl: HTMLTextAreaElement | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private fitAddon: { fit(): void } | null = null;
+  private xtermInstance: {
+    write(data: string): void;
+    clear(): void;
+    focus(): void;
+    dispose(): void;
+    onData(cb: (data: string) => unknown): { dispose(): void };
+    loadAddon(addon: unknown): void;
+    open(container: HTMLElement): void;
+    cols: number;
+    rows: number;
+  } | null = null;
+
+  private mountingPromise: Promise<void> | null = null;
+  private visible = false;
+  private minimized = false;
+  private installed = false;
+  private badgeText: string;
+  private pendingEditorResolve: ((value: string | null) => void) | null = null;
+  private boundGlobalKeydown: ((e: KeyboardEvent) => void) | null = null;
+
+  constructor(options: SchemanixModalOptions) {
+    this.readline = options.readline;
+    this.hotkey = options.hotkey ?? DEFAULT_TOGGLE_HOTKEY;
+    this.trapKeyboardEvents = options.trapKeyboardEvents ?? true;
+    this.title = options.title ?? "Schemanix VFS Shell";
+    this.badgeText = options.initialBadge ?? "global";
+    this.onBeforeOpen = options.onBeforeOpen;
+    this.onMountLocalClick = options.onMountLocalClick;
+    this.onUploadClick = options.onUploadClick;
+    this.onDropFiles = options.onDropFiles;
+  }
+
+  get isOpen(): boolean {
+    return this.visible;
+  }
+
+  get isMounted(): boolean {
+    return this.rootEl !== null;
+  }
+
+  get element(): HTMLElement | null {
+    return this.rootEl;
+  }
+
+  install(): void {
+    if (this.installed || typeof window === "undefined") return;
+    this.installed = true;
+    this.boundGlobalKeydown = (e: KeyboardEvent) => {
+      if (matchesHotkey(e, this.hotkey)) {
+        e.preventDefault();
+        e.stopPropagation();
+        void this.toggle();
+      }
+    };
+    window.addEventListener("keydown", this.boundGlobalKeydown, true);
+  }
+
+  uninstall(): void {
+    if (this.boundGlobalKeydown && typeof window !== "undefined") {
+      window.removeEventListener("keydown", this.boundGlobalKeydown, true);
+      this.boundGlobalKeydown = null;
+    }
+    this.installed = false;
+    this.destroy();
+  }
+
+  setBadge(text: string): void {
+    this.badgeText = text;
+    if (this.badgeEl) {
+      this.badgeEl.textContent = text;
+    }
+  }
+
+  focusTerminal(): void {
+    this.xtermInstance?.focus();
+  }
+
+  fit(): void {
+    try {
+      this.fitAddon?.fit();
+    } catch {
+      // Ignore layout fit errors while hidden
+    }
+  }
+
+  async open(): Promise<void> {
+    await this.onBeforeOpen?.();
+    await this.ensureMounted();
+    if (!this.rootEl) return;
+    this.visible = true;
+    this.minimized = false;
+    this.rootEl.classList.remove("schemanix-hidden", "schemanix-minimized");
+    this.fit();
+    this.focusTerminal();
+  }
+
+  close(): void {
+    if (!this.rootEl) return;
+    this.visible = false;
+    this.rootEl.classList.add("schemanix-hidden");
+    if (this.pendingEditorResolve) {
+      this.closeEditorOverlay(null);
+    }
+  }
+
+  async toggle(): Promise<void> {
+    if (this.visible) {
+      this.close();
+    } else {
+      await this.open();
+    }
+  }
+
+  destroy(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.readline.dispose();
+    this.xtermInstance?.dispose();
+    this.xtermInstance = null;
+    this.fitAddon = null;
+    this.rootEl?.remove();
+    this.rootEl = null;
+    this.badgeEl = null;
+    this.terminalHostEl = null;
+    this.editorOverlayEl = null;
+    this.editorPathEl = null;
+    this.editorTextareaEl = null;
+    this.mountingPromise = null;
+    this.visible = false;
+  }
+
+  private async ensureMounted(): Promise<void> {
+    if (this.rootEl) return;
+    if (this.mountingPromise) return this.mountingPromise;
+
+    this.mountingPromise = (async () => {
+      if (typeof document === "undefined") {
+        throw new Error("SchemanixModalHost requires a browser DOM.");
+      }
+
+      if (!document.getElementById(STYLE_ELEMENT_ID)) {
+        const styleEl = document.createElement("style");
+        styleEl.id = STYLE_ELEMENT_ID;
+        styleEl.textContent = buildScopedSchemanixCss();
+        document.head.appendChild(styleEl);
+      }
+
+      const [xtermMod, fitMod, linksMod] = await Promise.all([
+        import("@xterm/xterm"),
+        import("@xterm/addon-fit"),
+        import("@xterm/addon-web-links")
+      ]);
+
+      const TerminalCtor =
+        (xtermMod as unknown as { Terminal?: new (opts?: unknown) => unknown }).Terminal ??
+        (xtermMod as unknown as { default?: { Terminal?: new (opts?: unknown) => unknown } }).default
+          ?.Terminal;
+      const FitAddonCtor =
+        (fitMod as unknown as { FitAddon?: new () => unknown }).FitAddon ??
+        (fitMod as unknown as { default?: { FitAddon?: new () => unknown } }).default?.FitAddon;
+      const WebLinksAddonCtor =
+        (linksMod as unknown as { WebLinksAddon?: new () => unknown }).WebLinksAddon ??
+        (linksMod as unknown as { default?: { WebLinksAddon?: new () => unknown } }).default
+          ?.WebLinksAddon;
+
+      if (!TerminalCtor || !FitAddonCtor) {
+        throw new Error("Failed to load @xterm/xterm or @xterm/addon-fit.");
+      }
+
+      const root = document.createElement("div");
+      root.className = `${SCHEMANIX_MODAL_ROOT_CLASS} schemanix-hidden`;
+      root.setAttribute(SCHEMANIX_MODAL_ATTR, "true");
+
+      const initW = Math.min(window.innerWidth - 32, 820);
+      const initH = Math.min(window.innerHeight - 32, 500);
+      root.style.width = `${Math.max(420, initW)}px`;
+      root.style.height = `${Math.max(260, initH)}px`;
+      root.style.left = `${Math.max(8, Math.round((window.innerWidth - Math.max(420, initW)) / 2))}px`;
+      root.style.top = `${Math.max(8, Math.round((window.innerHeight - Math.max(260, initH)) / 2))}px`;
+
+      const header = document.createElement("div");
+      header.className = "schemanix-header";
+
+      const titleGroup = document.createElement("div");
+      titleGroup.className = "schemanix-title-group";
+
+      const logo = document.createElement("span");
+      logo.className = "schemanix-logo";
+      logo.textContent = this.title;
+
+      const badge = document.createElement("span");
+      badge.className = "schemanix-badge";
+      badge.id = "schemanix-active-badge";
+      badge.textContent = this.badgeText;
+
+      titleGroup.append(logo, badge);
+
+      const controls = document.createElement("div");
+      controls.className = "schemanix-controls";
+
+      const mountBtn = document.createElement("button");
+      mountBtn.type = "button";
+      mountBtn.className = "schemanix-btn";
+      mountBtn.textContent = "Mount /local";
+      mountBtn.addEventListener("click", () => {
+        void this.onMountLocalClick?.();
+      });
+
+      const uploadBtn = document.createElement("button");
+      uploadBtn.type = "button";
+      uploadBtn.className = "schemanix-btn";
+      uploadBtn.textContent = "Upload";
+      uploadBtn.addEventListener("click", () => {
+        void this.onUploadClick?.();
+      });
+
+      const minBtn = document.createElement("button");
+      minBtn.type = "button";
+      minBtn.className = "schemanix-btn";
+      minBtn.title = "Minimize / Restore";
+      minBtn.textContent = "_";
+      minBtn.addEventListener("click", () => {
+        this.minimized = !this.minimized;
+        root.classList.toggle("schemanix-minimized", this.minimized);
+        if (!this.minimized) {
+          this.fit();
+          this.focusTerminal();
+        }
+      });
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "schemanix-btn schemanix-btn-close";
+      closeBtn.title = `Hide (${this.hotkey})`;
+      closeBtn.textContent = "×";
+      closeBtn.addEventListener("click", () => this.close());
+
+      controls.append(mountBtn, uploadBtn, minBtn, closeBtn);
+      header.append(titleGroup, controls);
+
+      const body = document.createElement("div");
+      body.className = "schemanix-body";
+
+      const termHost = document.createElement("div");
+      termHost.className = "schemanix-terminal-host";
+      termHost.addEventListener("mousedown", () => {
+        this.focusTerminal();
+      });
+
+      const resizeGrip = document.createElement("div");
+      resizeGrip.className = "schemanix-resize-grip";
+      resizeGrip.title = "Drag to resize";
+
+      const editorOverlay = document.createElement("div");
+      editorOverlay.className = "schemanix-editor-overlay schemanix-hidden";
+
+      const editorBar = document.createElement("div");
+      editorBar.className = "schemanix-editor-bar";
+
+      const editorPath = document.createElement("span");
+      const editorBtns = document.createElement("div");
+      editorBtns.className = "schemanix-controls";
+
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "schemanix-btn";
+      saveBtn.textContent = "Save (Ctrl+S)";
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "schemanix-btn schemanix-btn-close";
+      cancelBtn.textContent = "Cancel (Esc)";
+
+      editorBtns.append(saveBtn, cancelBtn);
+      editorBar.append(editorPath, editorBtns);
+
+      const editorTextarea = document.createElement("textarea");
+      editorTextarea.className = "schemanix-editor-textarea";
+      editorTextarea.spellcheck = false;
+
+      saveBtn.addEventListener("click", () => {
+        this.closeEditorOverlay(editorTextarea.value);
+      });
+      cancelBtn.addEventListener("click", () => {
+        this.closeEditorOverlay(null);
+      });
+      editorTextarea.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          this.closeEditorOverlay(editorTextarea.value);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          this.closeEditorOverlay(null);
+        }
+      });
+
+      editorOverlay.append(editorBar, editorTextarea);
+      body.append(termHost, editorOverlay, resizeGrip);
+      root.append(header, body);
+      document.body.appendChild(root);
+
+      this.setupDragAndResize(root, header, resizeGrip);
+      this.setupEventIsolation(root);
+
+      const terminal = new TerminalCtor({
+        cursorBlink: true,
+        convertEol: true,
+        scrollback: 2000,
+        fontFamily:
+          'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+        fontSize: 13,
+        lineHeight: 1.35,
+        theme: {
+          background: "#0d1117",
+          foreground: "#e6edf3",
+          cursor: "#58a6ff",
+          selectionBackground: "rgba(56, 139, 253, 0.35)"
+        }
+      }) as NonNullable<SchemanixModalHost["xtermInstance"]>;
+
+      const fitAddon = new FitAddonCtor() as { fit(): void };
+      terminal.loadAddon(fitAddon);
+      if (WebLinksAddonCtor) {
+        terminal.loadAddon(new WebLinksAddonCtor());
+      }
+      terminal.open(termHost);
+      fitAddon.fit();
+
+      this.rootEl = root;
+      this.badgeEl = badge;
+      this.terminalHostEl = termHost;
+      this.editorOverlayEl = editorOverlay;
+      this.editorPathEl = editorPath;
+      this.editorTextareaEl = editorTextarea;
+      this.xtermInstance = terminal;
+      this.fitAddon = fitAddon;
+
+      if (typeof ResizeObserver !== "undefined") {
+        this.resizeObserver = new ResizeObserver(() => this.fit());
+        this.resizeObserver.observe(termHost);
+      }
+
+      this.readline.attachTerminal(terminal, true);
+    })();
+
+    return this.mountingPromise;
+  }
+
+  private setupEventIsolation(root: HTMLElement): void {
+    const trapBubbleKey = (e: Event): void => {
+      if (!this.trapKeyboardEvents) return;
+      if (e.type === "keydown" && matchesHotkey(e as KeyboardEvent, this.hotkey)) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.close();
+        return;
+      }
+      e.stopPropagation();
+    };
+
+    root.addEventListener("keydown", trapBubbleKey, false);
+    root.addEventListener("keyup", trapBubbleKey, false);
+    root.addEventListener("keypress", trapBubbleKey, false);
+    root.addEventListener("wheel", (e) => e.stopPropagation(), false);
+    root.addEventListener("paste", (e) => e.stopPropagation(), false);
+
+    root.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+
+    root.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!this.onDropFiles || !e.dataTransfer?.files?.length) return;
+      const dropped: DroppedLocalFile[] = [];
+      for (const file of Array.from(e.dataTransfer.files)) {
+        const buf = await file.arrayBuffer();
+        dropped.push({ path: file.name, content: new Uint8Array(buf) });
+      }
+      await this.onDropFiles(dropped);
+    });
+  }
+
+  private setupDragAndResize(
+    root: HTMLElement,
+    header: HTMLElement,
+    resizeGrip: HTMLElement
+  ): void {
+    header.addEventListener("pointerdown", (e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("button")) return;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const rect = root.getBoundingClientRect();
+      const origLeft = rect.left;
+      const origTop = rect.top;
+
+      header.setPointerCapture?.(e.pointerId);
+      const onMove = (mv: PointerEvent): void => {
+        const maxLeft = Math.max(8, window.innerWidth - root.offsetWidth - 8);
+        const maxTop = Math.max(8, window.innerHeight - 48);
+        root.style.left = `${Math.max(8, Math.min(maxLeft, origLeft + (mv.clientX - startX)))}px`;
+        root.style.top = `${Math.max(8, Math.min(maxTop, origTop + (mv.clientY - startY)))}px`;
+      };
+      const onUp = (): void => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    });
+
+    resizeGrip.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const rect = root.getBoundingClientRect();
+      const origW = rect.width;
+      const origH = rect.height;
+
+      resizeGrip.setPointerCapture?.(e.pointerId);
+      const onMove = (mv: PointerEvent): void => {
+        const maxW = Math.max(420, window.innerWidth - rect.left - 8);
+        const maxH = Math.max(240, window.innerHeight - rect.top - 8);
+        root.style.width = `${Math.max(420, Math.min(maxW, origW + (mv.clientX - startX)))}px`;
+        root.style.height = `${Math.max(240, Math.min(maxH, origH + (mv.clientY - startY)))}px`;
+        this.fit();
+      };
+      const onUp = (): void => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        this.fit();
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    });
+  }
+
+  private closeEditorOverlay(result: string | null): void {
+    const resolve = this.pendingEditorResolve;
+    this.pendingEditorResolve = null;
+    if (this.editorOverlayEl) {
+      this.editorOverlayEl.classList.add("schemanix-hidden");
+    }
+    this.focusTerminal();
+    resolve?.(result);
+  }
+
+  openEditor(filePath: string, initialContent: string, signal?: AbortSignal): Promise<string | null> {
+    if (!this.editorOverlayEl || !this.editorTextareaEl || !this.editorPathEl) {
+      return Promise.resolve(null);
+    }
+    if (signal?.aborted) {
+      return Promise.resolve(null);
+    }
+
+    return new Promise<string | null>((resolve) => {
+      let onAbort: (() => void) | undefined;
+      this.pendingEditorResolve = (val) => {
+        if (signal && onAbort) {
+          signal.removeEventListener("abort", onAbort);
+          onAbort = undefined;
+        }
+        resolve(val);
+      };
+
+      if (signal) {
+        onAbort = () => this.closeEditorOverlay(null);
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      this.editorPathEl!.textContent = `Editing: ${filePath}`;
+      this.editorTextareaEl!.value = initialContent;
+      this.editorOverlayEl!.classList.remove("schemanix-hidden");
+      this.editorTextareaEl!.focus();
+    });
+  }
+}

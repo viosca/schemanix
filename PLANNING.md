@@ -108,12 +108,12 @@ Session 4: Xterm.js Scoped Browser Modal & AID-QoL-Tool Integration
 ### Session 4: Scoped Xterm.js Modal & `AID-QoL-Tool` Integration
 *Goal: Seamless, zero-conflict terminal modal inside the AI Dungeon web client.*
 
-- [ ] **Milestone 4.1: Scoped Xterm.js & Readline Controller (`@schemanix/web`)**
+- [x] **Milestone 4.1: Scoped Xterm.js & Readline Controller (`@schemanix/web`)**
   - Bundle `@xterm/xterm`, `@xterm/addon-fit`, inline scoped `xterm.css`, and an async Readline controller supporting history (`↑`/`↓`), cursor editing, `Ctrl+C`, and VFS `Tab` completion.
-- [ ] **Milestone 4.2: Draggable Modal Host & Key-Trap Isolation**
+- [x] **Milestone 4.2: Draggable Modal Host & Key-Trap Isolation**
   - Mount inside a floating, resizable dark-themed modal with `keydown`/`keyup` event propagation trapping so typing never leaks into AI Dungeon's React UI.
   - Lazy-load terminal UI on global hotkey toggle (default: ``Alt+Ctrl+` ``).
-- [ ] **Milestone 4.3: `AID-QoL-Tool` Submodule & Live Session Hook**
+- [x] **Milestone 4.3: `AID-QoL-Tool` Submodule & Live Session Hook**
   - Wire Firebase token retrieval via `DevBridgeModule` / IndexedDB and dynamically bind `/adventures/active` to the current URL shortId.
   - Add Apollo cache sync / open-drawer overwrite warning when mutating the currently open adventure.
   - **Verification**: Full end-to-end browser test inside AI Dungeon.

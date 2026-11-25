@@ -2,6 +2,10 @@ import type { SchemanixDriver } from "@schemanix/core";
 import { BrowserAidAuth, type BrowserAidAuthOptions } from "aid-connector/browser-auth";
 
 export * from "./local-fs-driver.js";
+export * from "./styles.js";
+export * from "./readline.js";
+export * from "./modal.js";
+export * from "./aid-bridge.js";
 
 export const DEFAULT_TOGGLE_HOTKEY = "Alt+Ctrl+`";
 

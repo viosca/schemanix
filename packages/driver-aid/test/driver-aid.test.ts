@@ -451,4 +451,43 @@ describe("@schemanix/driver-aid", () => {
     expect(names).not.toContain("CardOne.yaml");
     expect(calls.filter((c) => c.operationName === "GetGameplayAdventure")).toHaveLength(1);
   });
+
+  it("supports dynamic activeAdventureShortId binding and emits onMutation events", async () => {
+    const { transport } = createStatefulMockTransport();
+    const mutations: Array<{ shortId: string; kind: string; operation: string }> = [];
+    let dynamicId = "PPAY-feOMK7X";
+
+    const driver = new AidDriver({
+      transport,
+      getActiveAdventureShortId: () => dynamicId,
+      onMutation: (ev) => {
+        mutations.push({ shortId: ev.shortId, kind: ev.kind, operation: ev.operation });
+      }
+    });
+
+    expect(driver.getActiveAdventureShortId()).toBe("PPAY-feOMK7X");
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    expect(await vfs.readlink("/adventures/active")).toBe("/adventures/She_Chose_You--PPAY-feOMK7X");
+
+    await vfs.writeFile("/adventures/active/context/memory.txt", "Live memory update");
+    await vfs.writeFile(
+      "/adventures/active/cards/BridgeCard.yaml",
+      "Title: BridgeCard\nType: Custom\nKeys: bridge\nEntry: Hello"
+    );
+    await vfs.unlink("/adventures/active/cards/BridgeCard.yaml");
+
+    expect(mutations).toEqual([
+      { shortId: "PPAY-feOMK7X", kind: "context", operation: "write" },
+      { shortId: "PPAY-feOMK7X", kind: "card", operation: "write" },
+      { shortId: "PPAY-feOMK7X", kind: "card", operation: "unlink" }
+    ]);
+
+    dynamicId = "OTHER-ADV";
+    expect(driver.getActiveAdventureShortId()).toBe("OTHER-ADV");
+    driver.setActiveAdventureShortId("EXPLICIT-ID");
+    dynamicId = "";
+    expect(driver.getActiveAdventureShortId()).toBe("EXPLICIT-ID");
+  });
 });
