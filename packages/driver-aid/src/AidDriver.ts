@@ -11,14 +11,8 @@ import {
   type VFSEncoding,
   type VFSStat
 } from "@schemanix/core";
-import { serializeStoryCardYaml } from "./index.js";
-import {
-  GET_ADVENTURE_QUERY,
-  GET_ADVENTURE_SCRIPTS_QUERY,
-  GET_SCENARIO_QUERY,
-  SEARCH_CONTENT_QUERY,
-  USER_QUERY
-} from "./queries.js";
+import { AIDGraphQLClient } from "aid-connector/sdk";
+import { parseStoryCardYaml, serializeStoryCardYaml } from "./index.js";
 import {
   buildCardFileMap,
   extractShortIdFromSegment,
@@ -91,6 +85,10 @@ export interface AidAdventureDetail {
   instructions?: string | null;
   thirdPerson?: boolean | null;
   storyCardCount?: number | null;
+  state?: {
+    instructions?: unknown;
+    storySummary?: string | null;
+  } | null;
   storyCards?: AidStoryCardLike[] | null;
   actionWindow?: AidAdventureAction[] | null;
 }
@@ -107,7 +105,7 @@ export interface AidScenarioState {
   prompt?: string | null;
   plotEssentials?: string | null;
   authorsNote?: string | null;
-  instructions?: string | null;
+  instructions?: unknown;
   storySummary?: string | null;
   storyCards?: AidStoryCardLike[] | null;
   scripts?: {
@@ -142,7 +140,48 @@ type VirtualNode =
   | { kind: "file"; content: string; mtime?: Date; entityId?: string }
   | { kind: "symlink"; target: string; mtime?: Date; entityId?: string };
 
+type ParsedTarget =
+  | {
+      kind: "container";
+      contentType: "adventure" | "scenario";
+      shortId: string;
+      rawSegment: string;
+      inTrash: boolean;
+    }
+  | {
+      kind: "card";
+      contentType: "adventure" | "scenario";
+      shortId: string;
+      section: "cards-root" | "pinned" | "by-type";
+      cardType?: string;
+      fileName: string;
+    }
+  | {
+      kind: "context";
+      contentType: "adventure" | "scenario";
+      shortId: string;
+      fileName: string;
+    }
+  | {
+      kind: "prompt";
+      contentType: "scenario";
+      shortId: string;
+    }
+  | {
+      kind: "script";
+      contentType: "scenario";
+      shortId: string;
+      fileName: "sharedLibrary.js" | "onInput.js" | "onModelContext.js" | "onOutput.js";
+    }
+  | {
+      kind: "state";
+      contentType: "adventure";
+      shortId: string;
+      fileName: "gameState.json";
+    };
+
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 function byteLength(text: string): number {
   return textEncoder.encode(text).length;
@@ -158,32 +197,45 @@ function toJsonText(value: unknown): string {
   return JSON.stringify(value ?? {}, null, 2) + "\n";
 }
 
-function assertSafeQuery(query: string, allowPublish: boolean): void {
-  if (query.includes("publishScenario") && !allowPublish) {
-    throw new Error(
-      "[AidDriver] SAFETY GUARD: Execution of 'publishScenario' was blocked. " +
-        "Scenario edits default to unpublished draft state (viewPublished: false)."
-    );
+function extractInstructionsText(raw: unknown, fallback?: string | null): string {
+  if (typeof raw === "string") return raw;
+  if (raw && typeof raw === "object") {
+    const obj = raw as { type?: unknown; custom?: unknown; scenario?: unknown };
+    if (obj.type === "custom") {
+      if (typeof obj.custom === "string") return obj.custom;
+      if (typeof obj.scenario === "string") return obj.scenario;
+    } else {
+      if (typeof obj.scenario === "string") return obj.scenario;
+      if (typeof obj.custom === "string") return obj.custom;
+    }
   }
+  return fallback ?? "";
+}
+
+function stripYamlExt(fileName: string): string {
+  return fileName.replace(/\.(ya?ml)$/i, "");
+}
+
+function isYamlFileName(fileName: string): boolean {
+  return /\.(ya?ml)$/i.test(fileName);
 }
 
 /**
- * Read-only (Session 1) AI Dungeon GraphQL Schema Driver for Schemanix.
+ * AI Dungeon GraphQL Schema Driver for Schemanix (Read + Full StoryCard/Context/Script CRUD).
  */
 export class AidDriver implements SchemanixDriver {
   readonly id = "aid";
   readonly name = "AI Dungeon GraphQL Driver";
   readonly capabilities: DriverCapabilities = {
-    readOnly: true,
-    supportsRename: false,
+    readOnly: false,
+    supportsRename: true,
     supportsSymlinks: true,
     supportsMkdir: false,
     maxRequestsPerSecond: 5
   };
 
-  private readonly transport: GraphQLTransport;
+  private readonly sdk: AIDGraphQLClient;
   private readonly activeAdventureShortId?: string;
-  private readonly allowPublish: boolean;
   private readonly cacheTtlMs: number;
   private readonly searchLimit: number;
   private readonly now: () => number;
@@ -196,9 +248,12 @@ export class AidDriver implements SchemanixDriver {
   private readonly scenarioDetailCache = new Map<string, TimedEntry<AidScenarioDetail | null>>();
 
   constructor(options: AidDriverOptions) {
-    this.transport = options.transport;
+    this.sdk = new AIDGraphQLClient({
+      transport: options.transport,
+      endpoint: options.endpoint,
+      allowPublish: options.allowPublish
+    });
     this.activeAdventureShortId = options.activeAdventureShortId;
-    this.allowPublish = options.allowPublish ?? false;
     this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? 30_000);
     this.searchLimit = Math.max(1, options.searchLimit ?? 100);
     this.now = options.now ?? (() => Date.now());
@@ -217,28 +272,29 @@ export class AidDriver implements SchemanixDriver {
     };
   }
 
-  private async gql<T>(
-    operationName: string,
-    query: string,
-    variables: Record<string, unknown> = {},
-    signal?: AbortSignal
-  ): Promise<T> {
-    assertSafeQuery(query, this.allowPublish);
-    return this.transport.request<T>(operationName, query, variables, signal);
+  private invalidateAdventure(shortId: string): void {
+    this.adventureDetailCache.delete(shortId);
+    this.adventureScriptsCache.delete(shortId);
+  }
+
+  private invalidateScenario(shortId: string): void {
+    this.scenarioDetailCache.delete(shortId);
+  }
+
+  private invalidateCatalog(contentType: "adventure" | "scenario"): void {
+    if (contentType === "adventure") {
+      this.adventuresCache = undefined;
+    } else {
+      this.scenariosCache = undefined;
+    }
   }
 
   private async getUser(signal?: AbortSignal): Promise<AidUserRecord | null> {
     const hit = this.getCached(this.userCache);
     if (hit !== undefined) return hit;
-    const data = await this.gql<{ user?: AidUserRecord | null }>(
-      "UserContextGetUser",
-      USER_QUERY,
-      {},
-      signal
-    );
-    const user = data.user ?? null;
-    this.userCache = this.makeTimed(user);
-    return user;
+    const user = (await this.sdk.getCurrentUser(signal)) as AidUserRecord | null;
+    this.userCache = this.makeTimed(user ?? null);
+    return user ?? null;
   }
 
   private async listCatalog(
@@ -249,21 +305,17 @@ export class AidDriver implements SchemanixDriver {
     const hit = this.getCached(cache);
     if (hit !== undefined) return hit;
 
-    const data = await this.gql<{ search?: { items?: AidSearchItem[] | null } | null }>(
-      "SearchMyContent",
-      SEARCH_CONTENT_QUERY,
+    const searchRes = (await this.sdk.searchContent(
       {
-        input: {
-          isCurrentUser: true,
-          contentType,
-          limit: this.searchLimit,
-          offset: 0
-        }
+        isCurrentUser: true,
+        contentType,
+        limit: this.searchLimit,
+        offset: 0
       },
       signal
-    );
+    )) as { items?: AidSearchItem[] | null } | null;
 
-    const items = (data.search?.items ?? []).filter((item): item is AidSearchItem => Boolean(item?.shortId));
+    const items = (searchRes?.items ?? []).filter((item): item is AidSearchItem => Boolean(item?.shortId));
     const timed = this.makeTimed(items);
     if (contentType === "adventure") {
       this.adventuresCache = timed;
@@ -277,15 +329,9 @@ export class AidDriver implements SchemanixDriver {
     const hit = this.getCached(this.adventureDetailCache.get(shortId));
     if (hit !== undefined) return hit;
 
-    const data = await this.gql<{ adventure?: AidAdventureDetail | null }>(
-      "GetGameplayAdventure",
-      GET_ADVENTURE_QUERY,
-      { shortId },
-      signal
-    );
-    const adv = data.adventure ?? null;
-    this.adventureDetailCache.set(shortId, this.makeTimed(adv));
-    return adv;
+    const adv = (await this.sdk.getAdventure(shortId, signal)) as AidAdventureDetail | null;
+    this.adventureDetailCache.set(shortId, this.makeTimed(adv ?? null));
+    return adv ?? null;
   }
 
   private async getAdventureScripts(
@@ -295,13 +341,7 @@ export class AidDriver implements SchemanixDriver {
     const hit = this.getCached(this.adventureScriptsCache.get(adventureShortId));
     if (hit !== undefined) return hit;
 
-    const data = await this.gql<{ adventureScripts?: AidAdventureScript[] | null }>(
-      "GetAdventureScripts",
-      GET_ADVENTURE_SCRIPTS_QUERY,
-      { adventureShortId },
-      signal
-    );
-    const scripts = data.adventureScripts ?? [];
+    const scripts = (await this.sdk.getAdventureScripts(adventureShortId, signal)) as AidAdventureScript[];
     this.adventureScriptsCache.set(adventureShortId, this.makeTimed(scripts));
     return scripts;
   }
@@ -311,35 +351,29 @@ export class AidDriver implements SchemanixDriver {
     if (hit !== undefined) return hit;
 
     // Default to draft state (viewPublished: false) per Golden Rule 7
-    const data = await this.gql<{ scenario?: AidScenarioDetail | null }>(
-      "GetScenarioDetails",
-      GET_SCENARIO_QUERY,
-      { shortId, viewPublished: false },
-      signal
-    );
-    const scn = data.scenario ?? null;
-    this.scenarioDetailCache.set(shortId, this.makeTimed(scn));
-    return scn;
+    const scn = (await this.sdk.getScenario(shortId, false, signal)) as AidScenarioDetail | null;
+    this.scenarioDetailCache.set(shortId, this.makeTimed(scn ?? null));
+    return scn ?? null;
+  }
+
+  private async resolveActiveShortId(signal?: AbortSignal): Promise<string | null> {
+    if (this.activeAdventureShortId) return this.activeAdventureShortId;
+    const items = await this.listCatalog("adventure", signal);
+    const liveItems = items.filter((item) => !item.deletedAt);
+    try {
+      const user = await this.getUser(signal);
+      if (user?.continueAdventure?.shortId) return user.continueAdventure.shortId;
+    } catch {
+      // Fallback cleanly to catalog if user query is unavailable
+    }
+    return liveItems[0]?.shortId ?? null;
   }
 
   private async resolveActiveAdventureDir(signal?: AbortSignal): Promise<string | null> {
-    const items = await this.listCatalog("adventure", signal);
-    const liveItems = items.filter((item) => !item.deletedAt);
-
-    let targetShortId = this.activeAdventureShortId;
-    if (!targetShortId) {
-      try {
-        const user = await this.getUser(signal);
-        targetShortId = user?.continueAdventure?.shortId ?? undefined;
-      } catch {
-        // Fallback cleanly to catalog if user query is unavailable
-      }
-    }
-    if (!targetShortId && liveItems.length > 0) {
-      targetShortId = liveItems[0].shortId;
-    }
+    const targetShortId = await this.resolveActiveShortId(signal);
     if (!targetShortId) return null;
 
+    const items = await this.listCatalog("adventure", signal);
     const match = items.find((item) => item.shortId === targetShortId);
     if (match) {
       return `/adventures/${formatEntityDirName(match.title, match.shortId)}`;
@@ -348,6 +382,16 @@ export class AidDriver implements SchemanixDriver {
     const detail = await this.getAdventure(targetShortId, signal);
     if (!detail) return null;
     return `/adventures/${formatEntityDirName(detail.title, detail.shortId)}`;
+  }
+
+  private async resolveShortIdFromSegment(
+    contentType: "adventure" | "scenario",
+    segment: string,
+    signal?: AbortSignal
+  ): Promise<string> {
+    const items = await this.listCatalog(contentType, signal);
+    const bySlug = items.find((it) => formatEntityDirName(it.title, it.shortId) === segment);
+    return bySlug?.shortId ?? extractShortIdFromSegment(segment);
   }
 
   private buildTagIndex(items: ReadonlyArray<AidSearchItem>): Map<string, AidSearchItem[]> {
@@ -508,9 +552,7 @@ export class AidDriver implements SchemanixDriver {
     fullPath: string,
     signal?: AbortSignal
   ): Promise<VirtualNode> {
-    const items = await this.listCatalog("adventure", signal);
-    const bySlug = items.find((it) => formatEntityDirName(it.title, it.shortId) === advKey);
-    const shortId = bySlug?.shortId ?? extractShortIdFromSegment(advKey);
+    const shortId = await this.resolveShortIdFromSegment("adventure", advKey, signal);
     const adv = await this.getAdventure(shortId, signal);
     if (!adv) {
       throw VFSError.enoent(fullPath);
@@ -543,7 +585,8 @@ export class AidDriver implements SchemanixDriver {
       const files: Record<string, string> = {
         "memory.txt": adv.memory ?? "",
         "authors_note.txt": adv.authorsNote ?? "",
-        "instructions.txt": adv.instructions ?? ""
+        "instructions.txt": extractInstructionsText(adv.state?.instructions, adv.instructions),
+        "story_summary.txt": adv.state?.storySummary ?? ""
       };
       if (subSegments.length === 1) {
         return {
@@ -611,9 +654,7 @@ export class AidDriver implements SchemanixDriver {
     fullPath: string,
     signal?: AbortSignal
   ): Promise<VirtualNode> {
-    const items = await this.listCatalog("scenario", signal);
-    const bySlug = items.find((it) => formatEntityDirName(it.title, it.shortId) === scnKey);
-    const shortId = bySlug?.shortId ?? extractShortIdFromSegment(scnKey);
+    const shortId = await this.resolveShortIdFromSegment("scenario", scnKey, signal);
     const scn = await this.getScenario(shortId, signal);
     if (!scn) {
       throw VFSError.enoent(fullPath);
@@ -650,7 +691,8 @@ export class AidDriver implements SchemanixDriver {
       const files: Record<string, string> = {
         "plot_essentials.txt": state.plotEssentials ?? "",
         "authors_note.txt": state.authorsNote ?? "",
-        "instructions.txt": state.instructions ?? ""
+        "instructions.txt": extractInstructionsText(state.instructions),
+        "story_summary.txt": state.storySummary ?? ""
       };
       if (subSegments.length === 1) {
         return {
@@ -896,6 +938,145 @@ export class AidDriver implements SchemanixDriver {
     throw VFSError.enoent(norm);
   }
 
+  /**
+   * Parses a virtual AID path into a structured mutable target descriptor.
+   */
+  private async parseMutableTarget(rawPath: string, signal?: AbortSignal): Promise<ParsedTarget> {
+    const norm = normalizePath(rawPath);
+    const segments = splitPath(norm);
+
+    if (segments.length < 2 || (segments[0] !== "adventures" && segments[0] !== "scenarios")) {
+      throw VFSError.enotsup("mutate", rawPath);
+    }
+
+    const contentType = segments[0] === "adventures" ? "adventure" : "scenario";
+    let inTrash = false;
+    let rawSegment = segments[1];
+    let rest = segments.slice(2);
+    let shortId: string;
+
+    if (contentType === "adventure" && rawSegment === "active") {
+      const resolved = await this.resolveActiveShortId(signal);
+      if (!resolved) throw VFSError.enoent(rawPath);
+      shortId = resolved;
+    } else if (rawSegment === "trash") {
+      if (segments.length < 3) {
+        throw VFSError.enotsup("mutate trash root", rawPath);
+      }
+      inTrash = true;
+      rawSegment = segments[2];
+      rest = segments.slice(3);
+      shortId = await this.resolveShortIdFromSegment(contentType, rawSegment, signal);
+    } else if (rawSegment === "by-tag") {
+      if (segments.length < 4) {
+        throw VFSError.enotsup("mutate by-tag directory", rawPath);
+      }
+      rawSegment = segments[3];
+      rest = segments.slice(4);
+      shortId = await this.resolveShortIdFromSegment(contentType, rawSegment, signal);
+    } else {
+      shortId = await this.resolveShortIdFromSegment(contentType, rawSegment, signal);
+    }
+
+    if (rest.length === 0) {
+      return { kind: "container", contentType, shortId, rawSegment, inTrash };
+    }
+
+    const section = rest[0];
+
+    if (section === "cards") {
+      if (rest.length === 2 && rest[1] !== "pinned" && rest[1] !== "by-type") {
+        return {
+          kind: "card",
+          contentType,
+          shortId,
+          section: "cards-root",
+          fileName: rest[1]
+        };
+      }
+      if (rest.length === 3 && rest[1] === "pinned") {
+        return {
+          kind: "card",
+          contentType,
+          shortId,
+          section: "pinned",
+          fileName: rest[2]
+        };
+      }
+      if (rest.length === 4 && rest[1] === "by-type") {
+        return {
+          kind: "card",
+          contentType,
+          shortId,
+          section: "by-type",
+          cardType: rest[2],
+          fileName: rest[3]
+        };
+      }
+      throw VFSError.enotsup("mutate cards path", rawPath);
+    }
+
+    if (section === "context" && rest.length === 2) {
+      return { kind: "context", contentType, shortId, fileName: rest[1] };
+    }
+
+    if (contentType === "scenario" && section === "prompt.txt" && rest.length === 1) {
+      return { kind: "prompt", contentType: "scenario", shortId };
+    }
+
+    if (
+      contentType === "scenario" &&
+      section === "scripts" &&
+      rest.length === 2 &&
+      (rest[1] === "sharedLibrary.js" ||
+        rest[1] === "onInput.js" ||
+        rest[1] === "onModelContext.js" ||
+        rest[1] === "onOutput.js")
+    ) {
+      return {
+        kind: "script",
+        contentType: "scenario",
+        shortId,
+        fileName: rest[1]
+      };
+    }
+
+    if (contentType === "adventure" && section === "state" && rest.length === 2 && rest[1] === "gameState.json") {
+      return {
+        kind: "state",
+        contentType: "adventure",
+        shortId,
+        fileName: "gameState.json"
+      };
+    }
+
+    throw VFSError.enotsup("write", rawPath);
+  }
+
+  private async getContainerCards(
+    contentType: "adventure" | "scenario",
+    shortId: string,
+    pathForError: string,
+    signal?: AbortSignal
+  ): Promise<AidStoryCardLike[]> {
+    if (contentType === "adventure") {
+      const adv = await this.getAdventure(shortId, signal);
+      if (!adv) throw VFSError.enoent(pathForError);
+      return adv.storyCards ?? [];
+    }
+    const scn = await this.getScenario(shortId, signal);
+    if (!scn) throw VFSError.enoent(pathForError);
+    return scn.state?.storyCards ?? [];
+  }
+
+  private invalidateContainer(contentType: "adventure" | "scenario", shortId: string): void {
+    if (contentType === "adventure") {
+      this.invalidateAdventure(shortId);
+    } else {
+      this.invalidateScenario(shortId);
+    }
+  }
+
   private nodeToStat(node: VirtualNode): VFSStat {
     const mtime = node.mtime ?? new Date(0);
     if (node.kind === "dir") {
@@ -962,24 +1143,350 @@ export class AidDriver implements SchemanixDriver {
     return node.target;
   }
 
-  async writeFile(path: string): Promise<void> {
+  async writeFile(
+    path: string,
+    content: string | Uint8Array,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const text = typeof content === "string" ? content : textDecoder.decode(content);
+    const target = await this.parseMutableTarget(path, signal);
+
+    if (target.kind === "card") {
+      if (!isYamlFileName(target.fileName)) {
+        throw VFSError.einval(path, `EINVAL: Story Card filename must end with .yaml or .yml ('${path}')`);
+      }
+
+      const cards = await this.getContainerCards(target.contentType, target.shortId, path, signal);
+      const cardEntries = buildCardFileMap(cards);
+      const existing = cardEntries.find((e) => e.fileName === target.fileName);
+      const stem = stripYamlExt(target.fileName);
+      const inferredType = target.section === "by-type" ? target.cardType : undefined;
+      const inferredPinned = target.section === "pinned" ? true : undefined;
+
+      const parsed =
+        text.trim() === ""
+          ? {
+              title: existing?.card.title ?? stem,
+              type: inferredType ?? existing?.card.type ?? "Custom",
+              keys: existing?.card.keys ?? stem.toLowerCase(),
+              value: "",
+              description: existing?.card.description ?? "",
+              isPinned: inferredPinned ?? Boolean(existing?.card.isPinned),
+              useForCharacterCreation: Boolean(existing?.card.useForCharacterCreation)
+            }
+          : parseStoryCardYaml(text);
+
+      if (existing) {
+        await this.sdk.updateStoryCard(
+          target.shortId,
+          existing.card,
+          {
+            contentType: target.contentType,
+            title: parsed.title || existing.card.title || stem,
+            type: inferredType ?? (parsed.type || existing.card.type || "Custom"),
+            keys: parsed.keys,
+            value: parsed.value,
+            description: parsed.description ?? existing.card.description ?? "",
+            isPinned: inferredPinned ?? (parsed.isPinned ?? Boolean(existing.card.isPinned)),
+            useForCharacterCreation:
+              parsed.useForCharacterCreation ?? Boolean(existing.card.useForCharacterCreation)
+          },
+          signal
+        );
+      } else {
+        const resolvedNewTitle =
+          parsed.id && sanitizeSegment(parsed.title) !== sanitizeSegment(stem)
+            ? stem
+            : parsed.title || stem;
+        await this.sdk.createStoryCard(
+          {
+            shortId: target.shortId,
+            contentType: target.contentType,
+            title: resolvedNewTitle,
+            type: inferredType ?? (parsed.type || "Custom"),
+            keys: parsed.keys || resolvedNewTitle.toLowerCase(),
+            value: parsed.value,
+            description: parsed.description ?? "",
+            isPinned: inferredPinned ?? Boolean(parsed.isPinned),
+            useForCharacterCreation: Boolean(parsed.useForCharacterCreation)
+          },
+          signal
+        );
+      }
+
+      this.invalidateContainer(target.contentType, target.shortId);
+      return;
+    }
+
+    if (target.contentType === "adventure") {
+      if (target.kind === "context") {
+        if (target.fileName === "memory.txt") {
+          await this.sdk.updateAdventurePlot({ shortId: target.shortId, memory: text }, signal);
+          this.invalidateAdventure(target.shortId);
+          return;
+        }
+        if (target.fileName === "authors_note.txt") {
+          await this.sdk.updateAdventurePlot({ shortId: target.shortId, authorsNote: text }, signal);
+          this.invalidateAdventure(target.shortId);
+          return;
+        }
+        if (target.fileName === "instructions.txt") {
+          const adv = await this.getAdventure(target.shortId, signal);
+          const existingInst =
+            adv?.state?.instructions && typeof adv.state.instructions === "object"
+              ? (adv.state.instructions as Record<string, unknown>)
+              : {};
+          await this.sdk.updateAdventureState(
+            {
+              shortId: target.shortId,
+              state: {
+                instructions: {
+                  ...existingInst,
+                  type: "custom",
+                  custom: text
+                }
+              }
+            },
+            signal
+          );
+          this.invalidateAdventure(target.shortId);
+          return;
+        }
+        if (target.fileName === "story_summary.txt") {
+          await this.sdk.updateAdventureState(
+            { shortId: target.shortId, state: { storySummary: text } },
+            signal
+          );
+          this.invalidateAdventure(target.shortId);
+          return;
+        }
+        throw VFSError.enotsup("writeFile", path);
+      }
+
+      if (target.kind === "state") {
+        let parsedJson: Record<string, unknown>;
+        try {
+          const val = JSON.parse(text);
+          if (!val || typeof val !== "object" || Array.isArray(val)) {
+            throw new Error("Expected JSON object");
+          }
+          parsedJson = val as Record<string, unknown>;
+        } catch (err) {
+          throw VFSError.einval(
+            path,
+            `EINVAL: Invalid JSON for gameState.json: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+        await this.sdk.updateAdventureState({ shortId: target.shortId, state: parsedJson }, signal);
+        this.invalidateAdventure(target.shortId);
+        return;
+      }
+
+      throw VFSError.enotsup("writeFile", path);
+    }
+
+    // Scenario draft mutations (always viewPublished: false)
+    if (target.kind === "prompt") {
+      await this.sdk.updateScenario({ shortId: target.shortId, prompt: text }, signal);
+      this.invalidateScenario(target.shortId);
+      return;
+    }
+
+    if (target.kind === "context") {
+      if (target.fileName === "plot_essentials.txt") {
+        await this.sdk.updateScenario({ shortId: target.shortId, memory: text }, signal);
+        this.invalidateScenario(target.shortId);
+        return;
+      }
+      if (target.fileName === "authors_note.txt") {
+        await this.sdk.updateScenario({ shortId: target.shortId, authorsNote: text }, signal);
+        this.invalidateScenario(target.shortId);
+        return;
+      }
+      if (target.fileName === "instructions.txt") {
+        await this.sdk.updateScenario(
+          {
+            shortId: target.shortId,
+            instructions: text,
+            details: { instructions: { type: "scenario", scenario: text } }
+          },
+          signal
+        );
+        this.invalidateScenario(target.shortId);
+        return;
+      }
+      throw VFSError.enotsup("writeFile", path);
+    }
+
+    if (target.kind === "script") {
+      const scn = await this.getScenario(target.shortId, signal);
+      if (!scn) throw VFSError.enoent(path);
+      const existing = scn.state?.scripts ?? {};
+      const hookKey = target.fileName.replace(/\.js$/, "") as
+        | "sharedLibrary"
+        | "onInput"
+        | "onModelContext"
+        | "onOutput";
+
+      await this.sdk.updateScenarioScripts(
+        target.shortId,
+        {
+          sharedLibrary: existing.sharedLibrary ?? "",
+          onInput: existing.onInput ?? "",
+          onModelContext: existing.onModelContext ?? "",
+          onOutput: existing.onOutput ?? "",
+          [hookKey]: text
+        },
+        signal
+      );
+      this.invalidateScenario(target.shortId);
+      return;
+    }
+
     throw VFSError.enotsup("writeFile", path);
   }
 
-  async rename(oldPath: string): Promise<void> {
+  async rename(oldPath: string, newPath: string, signal?: AbortSignal): Promise<void> {
+    const oldTarget = await this.parseMutableTarget(oldPath, signal);
+    const newTarget = await this.parseMutableTarget(newPath, signal);
+
+    if (oldTarget.kind === "card" && newTarget.kind === "card") {
+      if (
+        oldTarget.contentType !== newTarget.contentType ||
+        oldTarget.shortId !== newTarget.shortId
+      ) {
+        throw VFSError.enotsup("cross-container rename", oldPath);
+      }
+      if (!isYamlFileName(newTarget.fileName)) {
+        throw VFSError.einval(newPath, `EINVAL: Story Card filename must end with .yaml or .yml`);
+      }
+
+      const cards = await this.getContainerCards(
+        oldTarget.contentType,
+        oldTarget.shortId,
+        oldPath,
+        signal
+      );
+      const cardEntries = buildCardFileMap(cards);
+      const existing = cardEntries.find((e) => e.fileName === oldTarget.fileName);
+      if (!existing) throw VFSError.enoent(oldPath);
+
+      const updates: Record<string, unknown> = {
+        contentType: oldTarget.contentType
+      };
+      if (newTarget.fileName !== oldTarget.fileName) {
+        updates.title = stripYamlExt(newTarget.fileName);
+      }
+      if (newTarget.section === "by-type" && newTarget.cardType) {
+        updates.type = newTarget.cardType;
+      } else if (newTarget.section === "pinned") {
+        updates.isPinned = true;
+      } else if (newTarget.section === "cards-root" && oldTarget.section === "pinned") {
+        updates.isPinned = false;
+      }
+
+      await this.sdk.updateStoryCard(oldTarget.shortId, existing.card, updates, signal);
+      this.invalidateContainer(oldTarget.contentType, oldTarget.shortId);
+      return;
+    }
+
+    if (
+      oldTarget.kind === "container" &&
+      newTarget.kind === "container" &&
+      oldTarget.contentType === newTarget.contentType
+    ) {
+      if (oldTarget.inTrash && !newTarget.inTrash) {
+        if (oldTarget.contentType === "adventure") {
+          await this.sdk.restoreAdventure(oldTarget.shortId, signal);
+          this.invalidateAdventure(oldTarget.shortId);
+        } else {
+          await this.sdk.restoreScenario(oldTarget.shortId, signal);
+          this.invalidateScenario(oldTarget.shortId);
+        }
+        this.invalidateCatalog(oldTarget.contentType);
+        return;
+      }
+
+      if (!oldTarget.inTrash && !newTarget.inTrash) {
+        const dashIdx = newTarget.rawSegment.lastIndexOf("--");
+        const rawTitle =
+          dashIdx !== -1 ? newTarget.rawSegment.slice(0, dashIdx) : newTarget.rawSegment;
+        const newTitle = rawTitle || newTarget.rawSegment;
+        if (oldTarget.contentType === "adventure") {
+          await this.sdk.updateAdventureDetails(
+            { shortId: oldTarget.shortId, title: newTitle },
+            signal
+          );
+          this.invalidateAdventure(oldTarget.shortId);
+        } else {
+          await this.sdk.updateScenario(
+            { shortId: oldTarget.shortId, title: newTitle },
+            signal
+          );
+          this.invalidateScenario(oldTarget.shortId);
+        }
+        this.invalidateCatalog(oldTarget.contentType);
+        return;
+      }
+    }
+
     throw VFSError.enotsup("rename", oldPath);
   }
 
-  async unlink(path: string): Promise<void> {
+  async unlink(path: string, signal?: AbortSignal): Promise<void> {
+    const target = await this.parseMutableTarget(path, signal);
+
+    if (target.kind === "card") {
+      const cards = await this.getContainerCards(target.contentType, target.shortId, path, signal);
+      const cardEntries = buildCardFileMap(cards);
+      const existing = cardEntries.find((e) => e.fileName === target.fileName);
+      if (!existing) throw VFSError.enoent(path);
+
+      if (target.section === "pinned") {
+        await this.sdk.updateStoryCard(
+          target.shortId,
+          existing.card,
+          { isPinned: false, contentType: target.contentType },
+          signal
+        );
+      } else {
+        await this.sdk.deleteStoryCard(
+          target.shortId,
+          existing.card.id,
+          target.contentType,
+          signal
+        );
+      }
+      this.invalidateContainer(target.contentType, target.shortId);
+      return;
+    }
+
+    if (target.kind === "container" && !target.inTrash) {
+      if (target.contentType === "adventure") {
+        await this.sdk.deleteAdventure(target.shortId, signal);
+        this.invalidateAdventure(target.shortId);
+      } else {
+        await this.sdk.deleteScenario(target.shortId, signal);
+        this.invalidateScenario(target.shortId);
+      }
+      this.invalidateCatalog(target.contentType);
+      return;
+    }
+
     throw VFSError.enotsup("unlink", path);
+  }
+
+  async rmdir(path: string, signal?: AbortSignal): Promise<void> {
+    const target = await this.parseMutableTarget(path, signal);
+    if (target.kind === "container" && !target.inTrash) {
+      await this.unlink(path, signal);
+      return;
+    }
+    throw VFSError.enotsup("rmdir", path);
   }
 
   async mkdir(path: string): Promise<void> {
     throw VFSError.enotsup("mkdir", path);
-  }
-
-  async rmdir(path: string): Promise<void> {
-    throw VFSError.enotsup("rmdir", path);
   }
 
   async symlink(_target: string, linkPath: string): Promise<void> {

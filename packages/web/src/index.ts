@@ -1,4 +1,5 @@
 import type { SchemanixDriver } from "@schemanix/core";
+import { BrowserAidAuth, type BrowserAidAuthOptions } from "aid-connector/browser-auth";
 
 export const DEFAULT_TOGGLE_HOTKEY = "Alt+Ctrl+`";
 
@@ -22,3 +23,12 @@ export function resolveWebConfig(config: SchemanixWebConfig = {}): Required<Omit
     driver: config.driver
   };
 }
+
+/**
+ * Creates a browser-safe AI Dungeon token resolver backed by `aid-connector/browser-auth`.
+ */
+export function createBrowserAidAuth(options?: BrowserAidAuthOptions): BrowserAidAuth {
+  return new BrowserAidAuth(options);
+}
+
+export { BrowserAidAuth, type BrowserAidAuthOptions };

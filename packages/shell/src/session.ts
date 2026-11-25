@@ -1,6 +1,6 @@
-import { joinPath, normalizePath, resolvePath, type SchemanixFileSystem } from "@schemanix/core";
+import { normalizePath, resolvePath, type SchemanixFileSystem } from "@schemanix/core";
 import { createDefaultBuiltins } from "./builtins.js";
-import { expandCommandWords } from "./expand.js";
+import { expandCommandWords, expandStringValue } from "./expand.js";
 import { defaultShellParser, type ShellCommand, type ShellParser } from "./index.js";
 
 export interface ShellSessionOptions {
@@ -12,6 +12,12 @@ export interface ShellSessionOptions {
   parser?: ShellParser;
   color?: boolean;
   onClear?: () => void;
+  confirm?: (promptText: string, signal?: AbortSignal) => Promise<boolean>;
+  openEditor?: (
+    filePath: string,
+    initialContent: string,
+    signal?: AbortSignal
+  ) => Promise<string | null>;
 }
 
 export interface ShellExecOptions {
@@ -42,6 +48,8 @@ export interface TabCompletionResult {
   token: string;
 }
 
+const textDecoder = new TextDecoder();
+
 /**
  * Stateful POSIX-like shell session executing parsed Shell IR against a SchemanixFileSystem.
  */
@@ -52,6 +60,12 @@ export class ShellSession {
   private readonly parser: ShellParser;
   private readonly colorDefault: boolean;
   private readonly onClear?: () => void;
+  private readonly confirmHook?: (promptText: string, signal?: AbortSignal) => Promise<boolean>;
+  private readonly openEditorHook?: (
+    filePath: string,
+    initialContent: string,
+    signal?: AbortSignal
+  ) => Promise<string | null>;
   private readonly builtins = createDefaultBuiltins();
 
   cwd: string;
@@ -62,6 +76,8 @@ export class ShellSession {
     this.parser = options.parser ?? defaultShellParser;
     this.colorDefault = options.color ?? false;
     this.onClear = options.onClear;
+    this.confirmHook = options.confirm;
+    this.openEditorHook = options.openEditor;
 
     const home = normalizePath(options.home ?? "/");
     this.cwd = normalizePath(options.cwd ?? "/");
@@ -72,6 +88,10 @@ export class ShellSession {
       USER: options.user ?? "schemanix",
       ...(options.env ?? {})
     };
+  }
+
+  get hasEditor(): boolean {
+    return typeof this.openEditorHook === "function";
   }
 
   registerCommand(name: string, handler: ShellCommandHandler): void {
@@ -93,6 +113,20 @@ export class ShellSession {
     return false;
   }
 
+  async confirmAction(promptText: string, signal?: AbortSignal): Promise<boolean | null> {
+    if (!this.confirmHook) return null;
+    return this.confirmHook(promptText, signal);
+  }
+
+  async editFile(
+    filePath: string,
+    initialContent: string,
+    signal?: AbortSignal
+  ): Promise<string | null> {
+    if (!this.openEditorHook) return null;
+    return this.openEditorHook(filePath, initialContent, signal);
+  }
+
   private async runCommand(
     cmd: ShellCommand,
     stdin: string,
@@ -109,19 +143,22 @@ export class ShellSession {
     }
 
     let effectiveStdin = stdin;
-    for (const redir of cmd.redirects) {
-      if (redir.kind === "<") {
-        const targetPath = resolvePath(this.cwd, redir.target, this.env.HOME);
-        const content = await this.vfs.readFile(targetPath, "utf-8", signal);
-        effectiveStdin = typeof content === "string" ? content : new TextDecoder().decode(content);
-      } else if (redir.kind === ">" || redir.kind === ">>") {
-        // Output redirection writes in Session 2 once mutating syscalls land
-        return {
-          exitCode: 1,
-          stdout: "",
-          stderr: `${cmd.name}: output redirection '${redir.kind}' requires writable VFS (Session 2)\n`
-        };
+    const outputRedirects: Array<{ kind: ">" | ">>"; targetPath: string }> = [];
+
+    try {
+      for (const redir of cmd.redirects) {
+        const expandedTarget = expandStringValue(redir.target, this);
+        const targetPath = resolvePath(this.cwd, expandedTarget, this.env.HOME);
+        if (redir.kind === "<") {
+          const content = await this.vfs.readFile(targetPath, "utf-8", signal);
+          effectiveStdin = typeof content === "string" ? content : textDecoder.decode(content);
+        } else if (redir.kind === ">" || redir.kind === ">>") {
+          outputRedirects.push({ kind: redir.kind, targetPath });
+        }
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { exitCode: 1, stdout: "", stderr: `${cmd.name}: ${msg}\n` };
     }
 
     let stdout = "";
@@ -133,7 +170,7 @@ export class ShellSession {
         session: this,
         stdin: effectiveStdin,
         signal,
-        useColor,
+        useColor: useColor && outputRedirects.length === 0,
         writeOut: (t) => {
           stdout += t;
         },
@@ -141,6 +178,25 @@ export class ShellSession {
           stderr += t;
         }
       });
+
+      if (exitCode === 0 && outputRedirects.length > 0) {
+        for (const redir of outputRedirects) {
+          if (redir.kind === ">") {
+            await this.vfs.writeFile(redir.targetPath, stdout, signal);
+          } else {
+            let existing = "";
+            try {
+              const raw = await this.vfs.readFile(redir.targetPath, "utf-8", signal);
+              existing = typeof raw === "string" ? raw : textDecoder.decode(raw);
+            } catch {
+              existing = "";
+            }
+            await this.vfs.writeFile(redir.targetPath, existing + stdout, signal);
+          }
+        }
+        stdout = "";
+      }
+
       return { exitCode, stdout, stderr };
     } catch (err) {
       if (signal?.aborted) {
@@ -239,7 +295,7 @@ export class ShellSession {
         let isDir = entry.type === "directory";
         if (entry.type === "symlink") {
           try {
-            const st = await this.vfs.stat(joinPath(targetDir, entry.name), signal);
+            const st = await this.vfs.stat(`${targetDir === "/" ? "" : targetDir}/${entry.name}`, signal);
             isDir = st.type === "directory";
           } catch {
             isDir = false;

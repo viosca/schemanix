@@ -1,8 +1,12 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import readline from "node:readline";
-import { FetchGraphQLTransport, SchemanixVFS } from "@schemanix/core";
-import { AID_DEFAULT_ENDPOINT, AidDriver } from "@schemanix/driver-aid";
+import { SchemanixVFS } from "@schemanix/core";
+import { AidDriver } from "@schemanix/driver-aid";
 import { ShellSession, parsePosixFlags } from "@schemanix/shell";
-import { loadCliEnv, resolveAidAuthHeader } from "./auth.js";
+import { createAidClient, loadCliEnv } from "./auth.js";
 
 export * from "./auth.js";
 
@@ -19,29 +23,27 @@ export interface CreateCliSessionOptions {
   endpoint?: string;
   activeAdventureShortId?: string;
   color?: boolean;
+  confirm?: (promptText: string, signal?: AbortSignal) => Promise<boolean>;
+  openEditor?: (
+    filePath: string,
+    initialContent: string,
+    signal?: AbortSignal
+  ) => Promise<string | null>;
 }
 
 export function createCliSession(options: CreateCliSessionOptions = {}): ShellSession {
-  const env = loadCliEnv();
-  const endpoint = options.endpoint || env.AID_GRAPHQL_ENDPOINT || AID_DEFAULT_ENDPOINT;
-  const activeAdventureShortId =
-    options.activeAdventureShortId || env.AID_DEFAULT_ADVENTURE_ID || undefined;
-
-  const transport = new FetchGraphQLTransport({
-    endpoint,
-    headers: {
-      "User-Agent": `schemanix-cli/${CLI_VERSION}`
-    },
-    getAuthHeader: () =>
-      resolveAidAuthHeader({
-        explicitToken: options.token,
-        env
-      })
+  loadCliEnv();
+  const client = createAidClient({
+    endpoint: options.endpoint,
+    token: options.token
   });
 
+  const activeAdventureShortId =
+    options.activeAdventureShortId || process.env.AID_DEFAULT_ADVENTURE_ID || undefined;
+
   const driver = new AidDriver({
-    transport,
-    endpoint,
+    transport: client,
+    endpoint: client.endpoint,
     activeAdventureShortId
   });
 
@@ -50,8 +52,10 @@ export function createCliSession(options: CreateCliSessionOptions = {}): ShellSe
 
   return new ShellSession({
     vfs,
-    user: env.USER || env.USERNAME || "schemanix",
-    color: options.color ?? Boolean(process.stdout.isTTY)
+    user: process.env.USER || process.env.USERNAME || "schemanix",
+    color: options.color ?? Boolean(process.stdout.isTTY),
+    confirm: options.confirm,
+    openEditor: options.openEditor
   });
 }
 
@@ -141,24 +145,115 @@ export async function runCli(
   return { exitCode, stdout: "", stderr: "" };
 }
 
+async function openExternalOrInlineEditor(
+  rl: readline.Interface,
+  setModalBusy: (busy: boolean) => void,
+  filePath: string,
+  initialContent: string
+): Promise<string | null> {
+  const externalEditor = process.env.VISUAL || process.env.EDITOR;
+  if (externalEditor) {
+    const safeName = path.basename(filePath).replace(/[^A-Za-z0-9._-]/g, "_");
+    const tmpFile = path.join(os.tmpdir(), `schemanix-edit-${Date.now()}-${safeName}`);
+    fs.writeFileSync(tmpFile, initialContent, "utf8");
+    setModalBusy(true);
+    rl.pause();
+    try {
+      const result = spawnSync(externalEditor, [tmpFile], { stdio: "inherit", shell: true });
+      if (result.status !== 0) {
+        return null;
+      }
+      return fs.readFileSync(tmpFile, "utf8");
+    } finally {
+      try {
+        fs.unlinkSync(tmpFile);
+      } catch {
+        // Ignore temp cleanup failure
+      }
+      rl.resume();
+      setModalBusy(false);
+    }
+  }
+
+  // Built-in line-buffer editor fallback when no $EDITOR / $VISUAL is configured
+  process.stdout.write(`\n--- Editing ${filePath} ---\n`);
+  const existingLines = initialContent ? initialContent.split(/\r?\n/) : [];
+  for (let i = 0; i < existingLines.length; i++) {
+    process.stdout.write(`${String(i + 1).padStart(3, " ")} | ${existingLines[i]}\n`);
+  }
+  process.stdout.write("Enter replacement lines. Type '.' or ':wq' on its own line to save, ':q!' to cancel.\n");
+
+  const buffer: string[] = [];
+  setModalBusy(true);
+  try {
+    while (true) {
+      const line = await new Promise<string>((resolve) => {
+        rl.question("edit> ", resolve);
+      });
+      const trimmed = line.trim();
+      if (trimmed === "." || trimmed === ":wq") {
+        return buffer.join("\n") + (buffer.length > 0 ? "\n" : "");
+      }
+      if (trimmed === ":q!") {
+        return null;
+      }
+      buffer.push(line);
+    }
+  } finally {
+    setModalBusy(false);
+  }
+}
+
 /**
- * Starts the interactive Node.js readline REPL with async VFS Tab completion and Ctrl+C handling.
+ * Starts the interactive Node.js readline REPL with confirmation prompts,
+ * inline/external editor support, Tab completion, and Ctrl+C abort handling.
  */
 export async function startInteractiveRepl(session: ShellSession): Promise<number> {
   return new Promise<number>((resolve) => {
     let activeController: AbortController | null = null;
     let isRunningCommand = false;
+    let isModalBusy = false;
 
     const rl = readline.createInterface({
       input: process.stdin,
       output: process.stdout,
       prompt: `schemanix:${session.cwd}$ `,
       completer: (line: string, callback: (err: null, result: [string[], string]) => void) => {
+        if (isModalBusy) {
+          callback(null, [[], ""]);
+          return;
+        }
         session
           .complete(line)
           .then(({ completions, token }) => callback(null, [completions, token]))
           .catch(() => callback(null, [[], ""]));
       }
+    });
+
+    const interactiveSession = new ShellSession({
+      vfs: session.vfs,
+      cwd: session.cwd,
+      user: session.env.USER,
+      home: session.env.HOME,
+      env: session.env,
+      color: Boolean(process.stdout.isTTY),
+      confirm: (promptText: string) =>
+        new Promise<boolean>((resolveConfirm) => {
+          isModalBusy = true;
+          rl.question(promptText, (answer) => {
+            isModalBusy = false;
+            resolveConfirm(/^y(es)?$/i.test(answer.trim()));
+          });
+        }),
+      openEditor: (filePath: string, initialContent: string) =>
+        openExternalOrInlineEditor(
+          rl,
+          (busy) => {
+            isModalBusy = busy;
+          },
+          filePath,
+          initialContent
+        )
     });
 
     rl.on("SIGINT", () => {
@@ -168,11 +263,13 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
         return;
       }
       process.stdout.write("^C\n");
-      rl.setPrompt(`schemanix:${session.cwd}$ `);
+      rl.setPrompt(`schemanix:${interactiveSession.cwd}$ `);
       rl.prompt();
     });
 
     rl.on("line", async (line) => {
+      if (isModalBusy) return;
+
       const trimmed = line.trim();
       if (trimmed === "exit" || trimmed === "quit") {
         rl.close();
@@ -183,7 +280,7 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
         isRunningCommand = true;
         activeController = new AbortController();
         try {
-          const res = await session.execute(trimmed, { signal: activeController.signal });
+          const res = await interactiveSession.execute(trimmed, { signal: activeController.signal });
           if (res.stdout) process.stdout.write(res.stdout);
           if (res.stderr) process.stderr.write(res.stderr);
         } finally {
@@ -192,12 +289,12 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
         }
       }
 
-      rl.setPrompt(`schemanix:${session.cwd}$ `);
+      rl.setPrompt(`schemanix:${interactiveSession.cwd}$ `);
       rl.prompt();
     });
 
     rl.on("close", () => {
-      resolve(session.lastExitCode);
+      resolve(interactiveSession.lastExitCode);
     });
 
     rl.prompt();

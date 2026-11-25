@@ -117,4 +117,15 @@ export async function expandCommandWords(
   return expanded;
 }
 
+export function expandStringValue(raw: string, session: ShellSession): string {
+  const home = session.env.HOME || "/";
+  let text = raw;
+  if (text === "~") {
+    text = home;
+  } else if (text.startsWith("~/")) {
+    text = joinPath(home, text.slice(2));
+  }
+  return expandVarString(text, session);
+}
+
 export { dirname };

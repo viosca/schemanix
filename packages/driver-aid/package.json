@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@schemanix/core": "*",
+    "aid-connector": "file:../../../aid-connector",
     "js-yaml": "^4.1.0"
   },
   "devDependencies": {

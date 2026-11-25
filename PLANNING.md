@@ -75,19 +75,20 @@ Session 4: Xterm.js Scoped Browser Modal & AID-QoL-Tool Integration
 ### Session 2: Mutation Engine, Atomic Rename & Card CRUD
 *Goal: Support full create, update, rename, and delete operations across story cards, context files, and scenario draft scripts.*
 
-- [ ] **Milestone 2.1: Story Card YAML Engine & Mutation Syscalls (`@schemanix/driver-aid`)**
-  - Integrate **`js-yaml`** (`load` / `dump`) supporting both Node ESM and browser `window.jsyaml`.
-  - Implement `writeFile` on `.../cards/:name.yaml` ➔ resolves existing `card.id` via Inode Map / YAML `id` field for `updateStoryCard`, or dispatches `createStoryCard` for new files.
-  - Implement atomic `rename` on `.../cards/:old.yaml` ➔ updates `card.title` (or `card.type` when moved across `by-type/` folders) in a single GraphQL mutation without destroying `card.id`.
-  - Implement `unlink` on `.../cards/:name.yaml` ➔ commits `deleteStoryCard` and invalidates directory cache.
-- [ ] **Milestone 2.2: Context & Scenario Script Editing**
-  - Implement `writeFile` on adventure `memory.txt`, `authors_note.txt`, `instructions.txt` (`updateAdventure`).
+- [x] **Milestone 2.1: Story Card YAML Engine & Mutation Syscalls (`@schemanix/driver-aid` + `aid-connector/sdk`)**
+  - Integrate **`js-yaml`** (`load` / `dump`) supporting both Node ESM and browser `window.jsyaml` (plus case-insensitive YAML field aliases).
+  - Share GraphQL queries/mutations and `BrowserAidAuth` via `aid-connector/sdk` and `aid-connector/browser-auth`.
+  - Implement `writeFile` on `.../cards/:name.yaml` ➔ resolves existing `card.id` for `updateStoryCard`, or dispatches `createStoryCard` for new files.
+  - Implement atomic `rename` on `.../cards/:old.yaml` ➔ updates `card.title` (or `card.type` when moved across `by-type/` folders, or `isPinned` for `pinned/`) in a single GraphQL mutation without destroying `card.id`.
+  - Implement `unlink` on `.../cards/:name.yaml` ➔ commits `deleteStoryCard` (or unpins when unlinking inside `pinned/`) and invalidates directory cache.
+- [x] **Milestone 2.2: Context & Scenario Script Editing**
+  - Implement `writeFile` on adventure `memory.txt`, `authors_note.txt`, `instructions.txt`, `story_summary.txt`, and `gameState.json` (`updateAdventurePlot` / `updateAdventureState`).
   - Implement `writeFile` on scenario draft `prompt.txt`, context files, and `scripts/{sharedLibrary,onInput,onModelContext,onOutput}.js` (`updateScenario` / `updateScenarioScripts` with `viewPublished: false`).
-- [ ] **Milestone 2.3: Mutating Shell Builtins & Redirection (`@schemanix/shell`)**
+- [x] **Milestone 2.3: Mutating Shell Builtins, Redirection & Editor (`@schemanix/shell` & `@schemanix/cli`)**
   - Implement output redirection (`>` overwrite and `>>` append).
   - Implement `rm` (defaulting to `-i` interactive confirmation unless `-f` is passed), `mv` (calling atomic `rename()` when on same mount), `cp`, and `touch`.
-  - Implement in-terminal / modal editor command (`edit <file>` / `nano <file>`).
-  - **Verification**: Create a test card via redirection, rename it with `mv` (verifying `card.id` is preserved), edit it, and delete it with `rm`.
+  - Implement in-terminal / external `$EDITOR` command (`edit <file>` / `nano <file>`).
+  - **Verification**: Created a test card via redirection, renamed it with `mv` (verified `card.id` was preserved), and deleted it with `rm -f` on live testbed `SZ1zBOCRiLjj`.
 
 ---
 

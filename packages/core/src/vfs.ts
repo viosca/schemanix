@@ -146,7 +146,8 @@ export class SchemanixVFS implements SchemanixFileSystem {
     virtualPath: string,
     followFinalSymlink: boolean,
     signal?: AbortSignal,
-    depth = 0
+    depth = 0,
+    allowMissingLeaf = false
   ): Promise<ResolvedTarget> {
     if (depth > this.maxSymlinkDepth) {
       throw VFSError.eloop(virtualPath);
@@ -184,6 +185,9 @@ export class SchemanixVFS implements SchemanixFileSystem {
         if (this.isMountAncestor(current) && err instanceof VFSError && err.code === "ENOENT") {
           continue;
         }
+        if (isLast && allowMissingLeaf && err instanceof VFSError && err.code === "ENOENT") {
+          return { virtualPath: current, mount };
+        }
         throw err;
       }
 
@@ -194,7 +198,7 @@ export class SchemanixVFS implements SchemanixFileSystem {
           : joinPath(dirname(current), linkTarget);
         const remaining = segments.slice(i + 1);
         const nextPath = remaining.length > 0 ? joinPath(resolvedBase, ...remaining) : resolvedBase;
-        return this.resolveDriverTarget(nextPath, followFinalSymlink, signal, depth + 1);
+        return this.resolveDriverTarget(nextPath, followFinalSymlink, signal, depth + 1, allowMissingLeaf);
       }
     }
 
@@ -335,7 +339,7 @@ export class SchemanixVFS implements SchemanixFileSystem {
     content: string | Uint8Array,
     signal?: AbortSignal
   ): Promise<void> {
-    const resolved = await this.resolveDriverTarget(path, true, signal);
+    const resolved = await this.resolveDriverTarget(path, true, signal, 0, true);
     if (!resolved.mount) {
       throw VFSError.erofs(path);
     }

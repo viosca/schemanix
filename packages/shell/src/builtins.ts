@@ -1,5 +1,6 @@
 import {
   VFSError,
+  basename,
   joinPath,
   normalizePath,
   resolvePath,
@@ -467,15 +468,313 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     return 0;
   });
 
+  map.set("touch", async (args, ctx) => {
+    if (args.length === 0) {
+      ctx.writeErr("touch: missing file operand\n");
+      return 1;
+    }
+    let exitCode = 0;
+    for (const arg of args) {
+      const resolved = resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME);
+      try {
+        await ctx.session.vfs.stat(resolved, ctx.signal);
+      } catch (err) {
+        if (err instanceof VFSError && err.code === "ENOENT") {
+          await ctx.session.vfs.writeFile(resolved, "", ctx.signal);
+        } else {
+          ctx.writeErr(`touch: ${arg}: ${err instanceof Error ? err.message : String(err)}\n`);
+          exitCode = 1;
+        }
+      }
+    }
+    return exitCode;
+  });
+
+  map.set("rm", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {
+      "force|f": false,
+      "interactive|i": false,
+      "recursive|r": false,
+      "dereference-recursive|R": false
+    });
+
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`rm: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+
+    if (parsed.operands.length === 0) {
+      if (parsed.flags.force) return 0;
+      ctx.writeErr("rm: missing operand\n");
+      return 1;
+    }
+
+    const force = Boolean(parsed.flags.force);
+    const interactive = Boolean(parsed.flags.interactive);
+    const recursive = Boolean(parsed.flags.recursive || parsed.flags["dereference-recursive"]);
+    const requireConfirm = interactive || !force;
+    let exitCode = 0;
+
+    for (const arg of parsed.operands) {
+      const resolved = resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME);
+      try {
+        const st = await ctx.session.vfs.lstat(resolved, ctx.signal);
+        if (st.type === "directory" && !recursive) {
+          ctx.writeErr(`rm: cannot remove '${arg}': Is a directory\n`);
+          exitCode = 1;
+          continue;
+        }
+
+        if (requireConfirm) {
+          const confirmed = await ctx.session.confirmAction(`rm: remove '${arg}'? [y/N] `, ctx.signal);
+          if (confirmed === null) {
+            ctx.writeErr(
+              `rm: refusing to remove '${arg}' without confirmation in non-interactive mode (pass -f to force)\n`
+            );
+            exitCode = 1;
+            continue;
+          }
+          if (!confirmed) {
+            continue;
+          }
+        }
+
+        if (st.type === "directory") {
+          await ctx.session.vfs.rmdir(resolved, ctx.signal);
+        } else {
+          await ctx.session.vfs.unlink(resolved, ctx.signal);
+        }
+      } catch (err) {
+        if (force && err instanceof VFSError && err.code === "ENOENT") {
+          continue;
+        }
+        ctx.writeErr(`rm: cannot remove '${arg}': ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
+      }
+    }
+
+    return exitCode;
+  });
+
+  map.set("mv", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {
+      "force|f": false,
+      "interactive|i": false
+    });
+
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`mv: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+
+    if (parsed.operands.length < 2) {
+      ctx.writeErr("mv: missing destination file operand\n");
+      return 1;
+    }
+
+    const srcs = parsed.operands.slice(0, -1);
+    const destArg = parsed.operands[parsed.operands.length - 1];
+    const resolvedDest = resolvePath(ctx.session.cwd, destArg, ctx.session.env.HOME);
+
+    let destIsDir = false;
+    try {
+      const destStat = await ctx.session.vfs.stat(resolvedDest, ctx.signal);
+      destIsDir = destStat.type === "directory";
+    } catch {
+      destIsDir = false;
+    }
+
+    if (srcs.length > 1 && !destIsDir) {
+      ctx.writeErr(`mv: target '${destArg}' is not a directory\n`);
+      return 1;
+    }
+
+    let exitCode = 0;
+    for (const srcArg of srcs) {
+      const resolvedSrc = resolvePath(ctx.session.cwd, srcArg, ctx.session.env.HOME);
+      const targetPath = destIsDir ? joinPath(resolvedDest, basename(resolvedSrc)) : resolvedSrc === resolvedDest ? resolvedDest : resolvedDest;
+      try {
+        await ctx.session.vfs.rename(resolvedSrc, targetPath, ctx.signal);
+      } catch (err) {
+        if (
+          err instanceof VFSError &&
+          err.code === "ENOTSUP" &&
+          /cross-(mount|container)/i.test(err.message)
+        ) {
+          const data = await ctx.session.vfs.readFile(resolvedSrc, "binary", ctx.signal);
+          await ctx.session.vfs.writeFile(targetPath, data, ctx.signal);
+          await ctx.session.vfs.unlink(resolvedSrc, ctx.signal);
+        } else {
+          ctx.writeErr(`mv: ${srcArg}: ${err instanceof Error ? err.message : String(err)}\n`);
+          exitCode = 1;
+        }
+      }
+    }
+
+    return exitCode;
+  });
+
+  map.set("cp", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {
+      "recursive|r": false,
+      "dereference-recursive|R": false
+    });
+
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`cp: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+
+    if (parsed.operands.length < 2) {
+      ctx.writeErr("cp: missing destination file operand\n");
+      return 1;
+    }
+
+    const recursive = Boolean(parsed.flags.recursive);
+    const derefRecursive = Boolean(parsed.flags["dereference-recursive"]);
+    const allowDir = recursive || derefRecursive;
+    const srcs = parsed.operands.slice(0, -1);
+    const destArg = parsed.operands[parsed.operands.length - 1];
+    const resolvedDest = resolvePath(ctx.session.cwd, destArg, ctx.session.env.HOME);
+
+    let destIsDir = false;
+    try {
+      const destStat = await ctx.session.vfs.stat(resolvedDest, ctx.signal);
+      destIsDir = destStat.type === "directory";
+    } catch {
+      destIsDir = false;
+    }
+
+    if (srcs.length > 1 && !destIsDir) {
+      ctx.writeErr(`cp: target '${destArg}' is not a directory\n`);
+      return 1;
+    }
+
+    let copiedFiles = 0;
+
+    const copyEntry = async (srcPath: string, dstPath: string, isRootArg: boolean): Promise<void> => {
+      const st = derefRecursive
+        ? await ctx.session.vfs.stat(srcPath, ctx.signal)
+        : await ctx.session.vfs.lstat(srcPath, ctx.signal);
+
+      if (st.type === "symlink") {
+        if (!derefRecursive && !isRootArg) return;
+        const targetStat = await ctx.session.vfs.stat(srcPath, ctx.signal);
+        if (targetStat.type === "directory") {
+          if (!allowDir) {
+            throw VFSError.eisdir(srcPath);
+          }
+          try {
+            await ctx.session.vfs.mkdir(dstPath, ctx.signal);
+          } catch (err) {
+            if (!(err instanceof VFSError && (err.code === "EEXIST" || err.code === "ENOTSUP"))) {
+              throw err;
+            }
+          }
+          const entries = await ctx.session.vfs.readdir(srcPath, ctx.signal);
+          for (const e of entries) {
+            await copyEntry(joinPath(srcPath, e.name), joinPath(dstPath, e.name), false);
+          }
+          return;
+        }
+        const data = await ctx.session.vfs.readFile(srcPath, "binary", ctx.signal);
+        await ctx.session.vfs.writeFile(dstPath, data, ctx.signal);
+        copiedFiles++;
+        return;
+      }
+
+      if (st.type === "directory") {
+        if (!allowDir) {
+          throw VFSError.eisdir(srcPath);
+        }
+        try {
+          await ctx.session.vfs.mkdir(dstPath, ctx.signal);
+        } catch (err) {
+          if (!(err instanceof VFSError && (err.code === "EEXIST" || err.code === "ENOTSUP"))) {
+            throw err;
+          }
+        }
+        const entries = await ctx.session.vfs.readdir(srcPath, ctx.signal);
+        for (const e of entries) {
+          await copyEntry(joinPath(srcPath, e.name), joinPath(dstPath, e.name), false);
+        }
+        return;
+      }
+
+      const data = await ctx.session.vfs.readFile(srcPath, "binary", ctx.signal);
+      await ctx.session.vfs.writeFile(dstPath, data, ctx.signal);
+      copiedFiles++;
+    };
+
+    let exitCode = 0;
+    for (const srcArg of srcs) {
+      const resolvedSrc = resolvePath(ctx.session.cwd, srcArg, ctx.session.env.HOME);
+      const targetPath = destIsDir ? joinPath(resolvedDest, basename(resolvedSrc)) : resolvedDest;
+      try {
+        await copyEntry(resolvedSrc, targetPath, true);
+      } catch (err) {
+        ctx.writeErr(`cp: ${srcArg}: ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
+      }
+    }
+
+    if (copiedFiles > 0 && exitCode === 0) {
+      ctx.writeOut(`[+] Copied ${copiedFiles} file${copiedFiles === 1 ? "" : "s"}.\n`);
+    }
+    return exitCode;
+  });
+
+  const editHandler: ShellCommandHandler = async (args, ctx) => {
+    if (args.length !== 1) {
+      ctx.writeErr("edit: expected a single file operand\n");
+      return 1;
+    }
+    if (!ctx.session.hasEditor) {
+      ctx.writeErr("edit: interactive editor requires a terminal UI session\n");
+      return 1;
+    }
+
+    const arg = args[0];
+    const resolved = resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME);
+    let initial = "";
+    try {
+      const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
+      initial = typeof raw === "string" ? raw : new TextDecoder().decode(raw);
+    } catch (err) {
+      if (!(err instanceof VFSError && err.code === "ENOENT")) {
+        ctx.writeErr(`edit: ${arg}: ${err instanceof Error ? err.message : String(err)}\n`);
+        return 1;
+      }
+    }
+
+    const updated = await ctx.session.editFile(resolved, initial, ctx.signal);
+    if (updated === null) {
+      ctx.writeOut("Edit cancelled.\n");
+      return 0;
+    }
+
+    await ctx.session.vfs.writeFile(resolved, updated, ctx.signal);
+    ctx.writeOut(`[+] Saved ${arg}\n`);
+    return 0;
+  };
+
+  map.set("edit", editHandler);
+  map.set("nano", editHandler);
+
   map.set("help", async (_args, ctx) => {
     const lines = [
-      "Schemanix Builtin Commands (Session 1 — Read-Only Shell):",
+      "Schemanix Builtin Commands:",
       "  pwd                      Print current working directory",
       "  cd [dir | - | ~]         Change working directory",
       "  ls [-la1h] [path...]     List directory entries",
       "  cat [-n] [file...]       Print file contents or stdin",
       "  grep [-inrRvlc] pat [p]  Search patterns across files or stdin",
-      "  echo [-n] [text...]      Print arguments",
+      "  touch <file...>          Create empty file(s) if missing",
+      "  cp [-rR] <src...> <dst>  Copy files or directories",
+      "  mv <src...> <dst>        Rename or move files (atomic when on same mount)",
+      "  rm [-fi] [-rR] <target>  Delete files/cards (prompts unless -f is passed)",
+      "  edit / nano <file>       Edit a file interactively",
+      "  echo [-n] [text...]      Print arguments (supports > and >> redirection)",
       "  env / export [K=V]       Inspect or set environment variables",
       "  history                  Show command history",
       "  clear                    Clear terminal screen",

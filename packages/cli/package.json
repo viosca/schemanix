@@ -18,7 +18,8 @@
   "dependencies": {
     "@schemanix/core": "*",
     "@schemanix/driver-aid": "*",
-    "@schemanix/shell": "*"
+    "@schemanix/shell": "*",
+    "aid-connector": "file:../../../aid-connector"
   },
   "scripts": {
     "build": "tsup"

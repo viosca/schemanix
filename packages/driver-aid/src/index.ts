@@ -3,6 +3,7 @@ import yaml from "js-yaml";
 export * from "./slug.js";
 export * from "./queries.js";
 export * from "./AidDriver.js";
+export { assertPublishAllowed } from "aid-connector/sdk";
 
 export const AID_DEFAULT_ENDPOINT = "https://api.aidungeon.com/graphql";
 
@@ -20,6 +21,21 @@ export interface StoryCardYamlRecord {
 function getYamlEngine(): typeof yaml {
   const globalYaml = (globalThis as { jsyaml?: typeof yaml }).jsyaml;
   return globalYaml ?? yaml;
+}
+
+function pickField(obj: Record<string, unknown>, ...names: string[]): unknown {
+  for (const name of names) {
+    if (obj[name] !== undefined) return obj[name];
+  }
+  const lowerMap = new Map<string, unknown>();
+  for (const [k, v] of Object.entries(obj)) {
+    lowerMap.set(k.toLowerCase(), v);
+  }
+  for (const name of names) {
+    const hit = lowerMap.get(name.toLowerCase());
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
 }
 
 /**
@@ -42,7 +58,8 @@ export function serializeStoryCardYaml(card: StoryCardYamlRecord): string {
 }
 
 /**
- * Parses YAML virtual file text back into a StoryCard record.
+ * Parses YAML virtual file text back into a StoryCard record, accepting
+ * standard camelCase keys as well as capitalized/legacy aliases (Title, Entry, Pinned).
  */
 export function parseStoryCardYaml(yamlText: string): StoryCardYamlRecord {
   const parsed = getYamlEngine().load(yamlText);
@@ -50,28 +67,24 @@ export function parseStoryCardYaml(yamlText: string): StoryCardYamlRecord {
     throw new Error("Invalid StoryCard YAML: expected an object mapping");
   }
   const obj = parsed as Record<string, unknown>;
-  return {
-    id: obj.id !== undefined ? String(obj.id) : undefined,
-    title: typeof obj.title === "string" ? obj.title : "",
-    type: typeof obj.type === "string" ? obj.type : "Custom",
-    keys: typeof obj.keys === "string" ? obj.keys : "",
-    value: typeof obj.value === "string" ? obj.value : "",
-    description: typeof obj.description === "string" ? obj.description : undefined,
-    isPinned: obj.isPinned !== undefined ? Boolean(obj.isPinned) : false,
-    useForCharacterCreation:
-      obj.useForCharacterCreation !== undefined ? Boolean(obj.useForCharacterCreation) : undefined
-  };
-}
 
-/**
- * Safety guard blocking accidental public scenario publishing unless explicitly forced.
- */
-export function assertPublishAllowed(query: string, force = false): void {
-  if (query.includes("publishScenario") && !force) {
-    throw new Error(
-      "[AidDriver] SAFETY GUARD: Execution of 'publishScenario' was blocked. " +
-        "Scenario edits default to unpublished draft state (viewPublished: false). " +
-        "Pass force=true explicitly to publish."
-    );
-  }
+  const rawId = pickField(obj, "id");
+  const rawTitle = pickField(obj, "title");
+  const rawType = pickField(obj, "type");
+  const rawKeys = pickField(obj, "keys", "triggers");
+  const rawValue = pickField(obj, "value", "entry");
+  const rawDesc = pickField(obj, "description");
+  const rawPinned = pickField(obj, "isPinned", "pinned");
+  const rawCharCreate = pickField(obj, "useForCharacterCreation");
+
+  return {
+    id: rawId !== undefined && rawId !== null ? String(rawId) : undefined,
+    title: typeof rawTitle === "string" ? rawTitle : rawTitle !== undefined ? String(rawTitle) : "",
+    type: typeof rawType === "string" ? rawType : "Custom",
+    keys: typeof rawKeys === "string" ? rawKeys : Array.isArray(rawKeys) ? rawKeys.join(", ") : "",
+    value: typeof rawValue === "string" ? rawValue : "",
+    description: typeof rawDesc === "string" ? rawDesc : undefined,
+    isPinned: rawPinned !== undefined ? Boolean(rawPinned) : false,
+    useForCharacterCreation: rawCharCreate !== undefined ? Boolean(rawCharCreate) : undefined
+  };
 }
