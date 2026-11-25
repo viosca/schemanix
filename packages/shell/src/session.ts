@@ -1,4 +1,5 @@
 import {
+  VFSError,
   normalizePath,
   resolvePath,
   type SchemanixDriver,
@@ -8,8 +9,14 @@ import { ShellBinDriver } from "./bin-driver.js";
 import { createDefaultBuiltins } from "./builtins.js";
 import { expandCommandWords, expandStringValue } from "./expand.js";
 import { defaultShellParser, type ShellCommand, type ShellParser } from "./index.js";
+import {
+  DEFAULT_USER_BASHRC,
+  ShellEtcDriver,
+  SingleFilePersistenceDriver,
+  type KeyValuePersistence
+} from "./rc-driver.js";
 
-export type PagerAction = "page" | "line" | "quit";
+export type PagerAction = "page" | "line" | "back" | "quit";
 
 export interface BatchProgressEvent {
   operation: "cp" | "scp" | "export" | "import";
@@ -33,6 +40,9 @@ export interface ShellSessionOptions {
   parser?: ShellParser;
   color?: boolean;
   mountBin?: boolean;
+  mountEtc?: boolean;
+  mountHomeRc?: boolean;
+  persistence?: KeyValuePersistence;
   onClear?: () => void;
   onProgress?: (event: BatchProgressEvent) => void;
   onDownloadArchive?: (payload: ArchiveDownloadPayload) => void | Promise<void>;
@@ -50,6 +60,9 @@ export interface ShellExecOptions {
   signal?: AbortSignal;
   stdin?: string;
   color?: boolean;
+  onStdout?: (chunk: string) => void;
+  onStderr?: (chunk: string) => void;
+  recordHistory?: boolean;
 }
 
 export interface ShellExecResult {
@@ -86,8 +99,13 @@ export class ShellSession {
   readonly vfs: SchemanixFileSystem;
   readonly env: Record<string, string>;
   readonly history: string[] = [];
+  readonly aliases = new Map<string, string>();
   private readonly parser: ShellParser;
   private readonly colorDefault: boolean;
+  private readonly mountHomeRc: boolean;
+  private readonly persistence?: KeyValuePersistence;
+  private mountedBashrcPath: string | null = null;
+  private startupLoaded = false;
   private readonly onClear?: () => void;
   private readonly onProgressHook?: (event: BatchProgressEvent) => void;
   private readonly onDownloadArchiveHook?: (
@@ -113,6 +131,8 @@ export class ShellSession {
     this.vfs = options.vfs;
     this.parser = options.parser ?? defaultShellParser;
     this.colorDefault = options.color ?? false;
+    this.persistence = options.persistence;
+    this.mountHomeRc = options.mountHomeRc !== false;
     this.onClear = options.onClear;
     this.onProgressHook = options.onProgress;
     this.onDownloadArchiveHook = options.onDownloadArchive;
@@ -132,17 +152,61 @@ export class ShellSession {
       ...(options.env ?? {})
     };
 
-    if (options.mountBin !== false) {
-      const mountable = options.vfs as SchemanixFileSystem & {
-        mount?: (mountPoint: string, driver: SchemanixDriver) => void;
-        getMounts?: () => ReadonlyArray<{ mountPoint: string }>;
-      };
-      if (typeof mountable.mount === "function") {
-        const alreadyMounted = mountable.getMounts?.().some((m) => m.mountPoint === "/bin");
-        if (!alreadyMounted) {
-          mountable.mount("/bin", new ShellBinDriver(() => this.getCommandNames()));
-        }
+    const mountable = options.vfs as SchemanixFileSystem & {
+      mount?: (mountPoint: string, driver: SchemanixDriver) => void;
+      unmount?: (mountPoint: string) => void;
+      getMounts?: () => ReadonlyArray<{ mountPoint: string }>;
+    };
+
+    if (options.mountBin !== false && typeof mountable.mount === "function") {
+      const alreadyMounted = mountable.getMounts?.().some((m) => m.mountPoint === "/bin");
+      if (!alreadyMounted) {
+        mountable.mount("/bin", new ShellBinDriver(() => this.getCommandNames()));
       }
+    }
+
+    if (options.mountEtc !== false && typeof mountable.mount === "function") {
+      const alreadyMounted = mountable.getMounts?.().some((m) => m.mountPoint === "/etc");
+      if (!alreadyMounted) {
+        mountable.mount("/etc", new ShellEtcDriver(this.persistence));
+      }
+    }
+
+    this.syncHomeRcMount();
+  }
+
+  private syncHomeRcMount(): void {
+    if (!this.mountHomeRc) return;
+    const mountable = this.vfs as SchemanixFileSystem & {
+      mount?: (mountPoint: string, driver: SchemanixDriver) => void;
+      unmount?: (mountPoint: string) => void;
+      getMounts?: () => ReadonlyArray<{ mountPoint: string }>;
+    };
+    if (typeof mountable.mount !== "function") return;
+
+    const home = this.env.HOME;
+    const targetPath = home && home !== "/" ? `${home}/.bashrc` : null;
+
+    if (this.mountedBashrcPath && this.mountedBashrcPath !== targetPath) {
+      mountable.unmount?.(this.mountedBashrcPath);
+      this.mountedBashrcPath = null;
+    }
+
+    if (!targetPath) return;
+    if (this.mountedBashrcPath === targetPath) return;
+
+    const alreadyMounted = mountable.getMounts?.().some((m) => m.mountPoint === targetPath);
+    if (!alreadyMounted) {
+      const userKey = (this.env.USER || "me").trim() || "me";
+      mountable.mount(
+        targetPath,
+        new SingleFilePersistenceDriver({
+          storageKey: `schemanix:bashrc:${userKey}`,
+          defaultContent: DEFAULT_USER_BASHRC,
+          persistence: this.persistence
+        })
+      );
+      this.mountedBashrcPath = targetPath;
     }
   }
 
@@ -181,6 +245,7 @@ export class ShellSession {
       this.env.PWD = nextHome;
       this.env.OLDPWD = nextHome;
     }
+    this.syncHomeRcMount();
   }
 
   formatPromptPath(): string {
@@ -236,20 +301,112 @@ export class ShellSession {
     return this.openEditorHook(filePath, initialContent, signal);
   }
 
+  private expandCommandAlias(cmd: ShellCommand): ShellCommand {
+    let current = cmd;
+    const seen = new Set<string>();
+
+    while (this.aliases.has(current.name) && !seen.has(current.name)) {
+      seen.add(current.name);
+      const rawAlias = this.aliases.get(current.name);
+      if (!rawAlias) break;
+
+      let parsedStatements;
+      try {
+        parsedStatements = this.parser.parse(rawAlias);
+      } catch {
+        break;
+      }
+      if (parsedStatements.length !== 1 || parsedStatements[0].pipelines.length !== 1) {
+        break;
+      }
+      const cmds = parsedStatements[0].pipelines[0].commands;
+      if (cmds.length !== 1) break;
+
+      const ac = cmds[0];
+      const acWords =
+        ac.words && ac.words.length > 0
+          ? ac.words
+          : ac.args.map((a) => ({
+              text: a,
+              value: a,
+              singleQuoted: false,
+              doubleQuoted: false,
+              hasUnquotedGlob: /[*?[\]]/.test(a),
+              segments: [{ value: a, quoted: "none" as const, hasGlob: /[*?[\]]/.test(a) }]
+            }));
+      const curWords =
+        current.words && current.words.length > 0
+          ? current.words
+          : current.args.map((a) => ({
+              text: a,
+              value: a,
+              singleQuoted: false,
+              doubleQuoted: false,
+              hasUnquotedGlob: /[*?[\]]/.test(a),
+              segments: [{ value: a, quoted: "none" as const, hasGlob: /[*?[\]]/.test(a) }]
+            }));
+
+      current = {
+        name: ac.name,
+        args: [...ac.args, ...current.args],
+        words: [...acWords, ...curWords],
+        redirects: [...ac.redirects, ...current.redirects]
+      };
+    }
+
+    return current;
+  }
+
   private async runCommand(
-    cmd: ShellCommand,
+    rawCmd: ShellCommand,
     stdin: string,
     useColor: boolean,
     isPiped: boolean,
+    isFinalStage: boolean,
+    onStdout?: (chunk: string) => void,
+    onStderr?: (chunk: string) => void,
     signal?: AbortSignal
   ): Promise<ShellExecResult> {
+    const cmd = this.expandCommandAlias(rawCmd);
     if (signal?.aborted) {
-      return { exitCode: 130, stdout: "", stderr: `${cmd.name}: aborted\n` };
+      const msg = `${cmd.name || "shell"}: aborted\n`;
+      onStderr?.(msg);
+      return { exitCode: 130, stdout: "", stderr: msg };
     }
+
+    // Bare variable assignments (e.g. FOO=bar) without a command name set session env
+    if (!cmd.name && cmd.env) {
+      for (const [k, v] of Object.entries(cmd.env)) {
+        this.env[k] = expandStringValue(v, this);
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+
+    const savedEnvEntries: Array<[string, string | undefined]> = [];
+    if (cmd.env) {
+      for (const [k, v] of Object.entries(cmd.env)) {
+        savedEnvEntries.push([k, k in this.env ? this.env[k] : undefined]);
+        this.env[k] = expandStringValue(v, this);
+      }
+    }
+
+    const restoreCommandEnv = () => {
+      for (let idx = savedEnvEntries.length - 1; idx >= 0; idx--) {
+        const [k, prev] = savedEnvEntries[idx];
+        if (prev === undefined) {
+          delete this.env[k];
+        } else {
+          this.env[k] = prev;
+        }
+      }
+    };
 
     const handler = this.builtins.get(cmd.name);
     if (!handler) {
-      return { exitCode: 127, stdout: "", stderr: `${cmd.name}: command not found\n` };
+      restoreCommandEnv();
+      const msg = `${cmd.name}: command not found\n`;
+      onStderr?.(msg);
+      return { exitCode: 127, stdout: "", stderr: msg };
     }
 
     let effectiveStdin = stdin;
@@ -267,8 +424,11 @@ export class ShellSession {
         }
       }
     } catch (err) {
+      restoreCommandEnv();
       const msg = err instanceof Error ? err.message : String(err);
-      return { exitCode: 1, stdout: "", stderr: `${cmd.name}: ${msg}\n` };
+      const errOut = `${cmd.name}: ${msg}\n`;
+      onStderr?.(errOut);
+      return { exitCode: 1, stdout: "", stderr: errOut };
     }
 
     let stdout = "";
@@ -276,6 +436,7 @@ export class ShellSession {
     const expandedArgs = await expandCommandWords(cmd, this, signal);
 
     const size = this.getTerminalSizeHook?.() ?? { cols: 80, rows: 24 };
+    const streamStdout = isFinalStage && outputRedirects.length === 0 ? onStdout : undefined;
 
     try {
       const exitCode = await handler(expandedArgs, {
@@ -288,9 +449,11 @@ export class ShellSession {
         rows: Math.max(5, size.rows || 24),
         writeOut: (t) => {
           stdout += t;
+          streamStdout?.(t);
         },
         writeErr: (t) => {
           stderr += t;
+          onStderr?.(t);
         }
       });
 
@@ -315,10 +478,56 @@ export class ShellSession {
       return { exitCode, stdout, stderr };
     } catch (err) {
       if (signal?.aborted) {
-        return { exitCode: 130, stdout, stderr: `${stderr}${cmd.name}: aborted\n` };
+        const msg = `${cmd.name}: aborted\n`;
+        onStderr?.(msg);
+        return { exitCode: 130, stdout, stderr: `${stderr}${msg}` };
       }
       const msg = err instanceof Error ? err.message : String(err);
-      return { exitCode: 1, stdout, stderr: `${stderr}${cmd.name}: ${msg}\n` };
+      const errOut = `${cmd.name}: ${msg}\n`;
+      onStderr?.(errOut);
+      return { exitCode: 1, stdout, stderr: `${stderr}${errOut}` };
+    } finally {
+      restoreCommandEnv();
+    }
+  }
+
+  async sourceFile(
+    virtualPath: string,
+    signal?: AbortSignal,
+    silentIfMissing = false
+  ): Promise<ShellExecResult> {
+    const resolved = resolvePath(this.cwd, virtualPath, this.env.HOME);
+    let raw: string | Uint8Array;
+    try {
+      raw = await this.vfs.readFile(resolved, "utf-8", signal);
+    } catch (err) {
+      if (silentIfMissing && err instanceof VFSError && err.code === "ENOENT") {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      throw err;
+    }
+
+    const content = typeof raw === "string" ? raw : textDecoder.decode(raw);
+    const activeLines = content
+      .split(/\r?\n/)
+      .filter((line) => {
+        const t = line.trim();
+        return t.length > 0 && !t.startsWith("#");
+      })
+      .join("\n");
+
+    if (!activeLines.trim()) {
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+    return this.execute(activeLines, { signal, recordHistory: false });
+  }
+
+  async loadStartupFiles(signal?: AbortSignal, force = false): Promise<void> {
+    if (this.startupLoaded && !force) return;
+    this.startupLoaded = true;
+    await this.sourceFile("/etc/bashrc", signal, true).catch(() => undefined);
+    if (this.env.HOME && this.env.HOME !== "/") {
+      await this.sourceFile(`${this.env.HOME}/.bashrc`, signal, true).catch(() => undefined);
     }
   }
 
@@ -328,15 +537,23 @@ export class ShellSession {
       return { exitCode: this.lastExitCode, stdout: "", stderr: "" };
     }
 
-    this.history.push(trimmed);
+    if (options.recordHistory !== false) {
+      this.history.push(trimmed);
+    }
 
     let statements;
     try {
       statements = this.parser.parse(commandLine);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const errOut = `${msg}\n`;
+      options.onStderr?.(errOut);
       this.lastExitCode = 2;
-      return { exitCode: 2, stdout: "", stderr: `${msg}\n` };
+      return { exitCode: 2, stdout: "", stderr: errOut };
+    }
+
+    if (statements.length === 0) {
+      return { exitCode: 0, stdout: "", stderr: "" };
     }
 
     const colorWanted = options.color ?? this.colorDefault;
@@ -344,17 +561,21 @@ export class ShellSession {
     let totalStderr = "";
     let exitCode = 0;
 
-    for (const stmt of statements) {
-      for (const pipeline of stmt.pipelines) {
+    for (let sIdx = 0; sIdx < statements.length; sIdx++) {
+      const stmt = statements[sIdx];
+      for (let pIdx = 0; pIdx < stmt.pipelines.length; pIdx++) {
+        const pipeline = stmt.pipelines[pIdx];
         if (options.signal?.aborted) {
+          const msg = "Interrupted\n";
+          options.onStderr?.(msg);
           this.lastExitCode = 130;
-          return { exitCode: 130, stdout: totalStdout, stderr: totalStderr + "Interrupted\n" };
+          return { exitCode: 130, stdout: totalStdout, stderr: totalStderr + msg };
         }
 
         if (pipeline.logicalOp === "&&" && exitCode !== 0) continue;
         if (pipeline.logicalOp === "||" && exitCode === 0) continue;
 
-        let pipeInput = options.stdin ?? "";
+        let pipeInput = sIdx === 0 && pIdx === 0 ? options.stdin ?? "" : "";
         for (let i = 0; i < pipeline.commands.length; i++) {
           const cmd = pipeline.commands[i];
           const isFinalStage = i === pipeline.commands.length - 1;
@@ -363,6 +584,9 @@ export class ShellSession {
             pipeInput,
             colorWanted && isFinalStage,
             !isFinalStage,
+            isFinalStage,
+            options.onStdout,
+            options.onStderr,
             options.signal
           );
           totalStderr += res.stderr;

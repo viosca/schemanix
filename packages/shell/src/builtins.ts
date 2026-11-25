@@ -42,13 +42,50 @@ function formatMetricOrSize(entry: VFSDirEntry, human: boolean): string {
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-function formatDate(date?: Date): string {
+function getShortTimeZone(date: Date, tzEnv?: string): string {
+  if (tzEnv === "UTC") return "UTC";
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", { timeZoneName: "short" }).formatToParts(date);
+    const tzPart = parts.find((p) => p.type === "timeZoneName")?.value?.trim();
+    if (tzPart) {
+      return tzPart.replace(/[^A-Za-z0-9_+-]/g, "");
+    }
+  } catch {
+    // Fall back to numeric offset if Intl timeZoneName is unavailable
+  }
+  const offsetMin = -date.getTimezoneOffset();
+  if (offsetMin === 0) return "UTC";
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const abs = Math.abs(offsetMin);
+  const oh = String(Math.floor(abs / 60)).padStart(2, "0");
+  const om = String(abs % 60).padStart(2, "0");
+  return `UTC${sign}${oh}:${om}`;
+}
+
+function formatDate(date?: Date, fullTime = false, tzEnv?: string): string {
   const d = date && !Number.isNaN(date.getTime()) ? date : new Date(0);
-  const mon = MONTHS[d.getUTCMonth()];
-  const day = String(d.getUTCDate()).padStart(2, " ");
-  const hh = String(d.getUTCHours()).padStart(2, "0");
-  const mm = String(d.getUTCMinutes()).padStart(2, "0");
-  return `${mon} ${day} ${hh}:${mm}`;
+  const useUtc = tzEnv === "UTC";
+  const year = useUtc ? d.getUTCFullYear() : d.getFullYear();
+  const monthIdx = useUtc ? d.getUTCMonth() : d.getMonth();
+  const dom = useUtc ? d.getUTCDate() : d.getDate();
+  const hours = useUtc ? d.getUTCHours() : d.getHours();
+  const mins = useUtc ? d.getUTCMinutes() : d.getMinutes();
+  const secs = useUtc ? d.getUTCSeconds() : d.getSeconds();
+
+  const hh = String(hours).padStart(2, "0");
+  const mm = String(mins).padStart(2, "0");
+
+  if (fullTime) {
+    const monNum = String(monthIdx + 1).padStart(2, "0");
+    const day2 = String(dom).padStart(2, "0");
+    const ss = String(secs).padStart(2, "0");
+    const tz = getShortTimeZone(d, tzEnv);
+    return `${year}-${monNum}-${day2}-${hh}:${mm}:${ss}.${tz}`;
+  }
+
+  const mon = MONTHS[monthIdx];
+  const day = String(dom).padStart(2, " ");
+  return `${mon} ${day} ${year} ${hh}:${mm}`;
 }
 
 function colorizeName(entry: VFSDirEntry, useColor: boolean): string {
@@ -65,27 +102,211 @@ function formatModeTag(entry: VFSDirEntry): string {
   return "f:rw ";
 }
 
+interface StatColumnDef {
+  key: string;
+  header: string;
+  align: "left" | "right";
+}
+
+function normalizeStatCol(raw: string): StatColumnDef {
+  const clean = raw.trim().toLowerCase();
+  switch (clean) {
+    case "owner":
+      return { key: "owner", header: "OWNER", align: "left" };
+    case "plays":
+      return { key: "plays", header: "PLAYS", align: "right" };
+    case "actions":
+    case "acts":
+      return { key: "actions", header: "ACTS", align: "right" };
+    case "votes":
+      return { key: "votes", header: "VOTES", align: "right" };
+    case "saves":
+      return { key: "saves", header: "SAVES", align: "right" };
+    case "comments":
+    case "cmts":
+      return { key: "comments", header: "CMTS", align: "right" };
+    case "rating":
+    case "rate":
+      return { key: "rating", header: "RATE", align: "left" };
+    case "type":
+      return { key: "type", header: "TYPE", align: "left" };
+    case "flags":
+    case "scripts":
+      return { key: "flags", header: "FLAGS", align: "left" };
+    case "tags":
+      return { key: "tags", header: "TAGS", align: "left" };
+    default:
+      return { key: raw.trim(), header: raw.trim().toUpperCase(), align: "left" };
+  }
+}
+
+function formatScaledCount(val: number, unit: string, human: boolean): string {
+  if (!human) return `${val}${unit}`;
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(1)}M${unit}`;
+  if (val >= 1_000) return `${(val / 1_000).toFixed(1)}K${unit}`;
+  return `${val}${unit}`;
+}
+
+function formatStatCell(entry: VFSDirEntry, key: string, human: boolean): string {
+  if (key === "owner") return entry.owner ?? "-";
+  const md = entry.metadata;
+  if (!md) return "-";
+
+  switch (key) {
+    case "plays":
+      return typeof md.plays === "number" ? formatScaledCount(md.plays, "p", human) : "-";
+    case "actions":
+      return typeof md.actions === "number" ? formatScaledCount(md.actions, "a", human) : "-";
+    case "votes":
+      return typeof md.votes === "number" ? formatScaledCount(md.votes, "v", human) : "-";
+    case "saves":
+      return typeof md.saves === "number" ? formatScaledCount(md.saves, "s", human) : "-";
+    case "comments":
+      return typeof md.comments === "number" ? formatScaledCount(md.comments, "c", human) : "-";
+    case "rating":
+      return md.rating !== undefined && md.rating !== null && md.rating !== "" ? String(md.rating) : "-";
+    case "type":
+      return md.type !== undefined && md.type !== null && md.type !== "" ? String(md.type) : "-";
+    case "flags": {
+      const badges: string[] = [];
+      if (md.usesScripts === true) badges.push("+scr");
+      if (md.thirdPerson === true) badges.push("3p");
+      if (md.pinned === true) badges.push("pin");
+      if (md.characterCreation === true) badges.push("cc");
+      return badges.length > 0 ? badges.join(",") : "-";
+    }
+    case "tags": {
+      if (Array.isArray(md.tags) && md.tags.length > 0) {
+        const joined = md.tags.join(",");
+        return joined.length > 24 ? `${joined.slice(0, 22)}..` : joined;
+      }
+      if (typeof md.tags === "string" && md.tags) {
+        return md.tags.length > 24 ? `${md.tags.slice(0, 22)}..` : md.tags;
+      }
+      return "-";
+    }
+    default: {
+      const raw = md[key];
+      if (raw === undefined || raw === null || raw === "") return "-";
+      if (Array.isArray(raw)) return raw.join(",");
+      return String(raw);
+    }
+  }
+}
+
+const ALL_VERBOSE_CANDIDATES = [
+  "plays",
+  "actions",
+  "votes",
+  "saves",
+  "comments",
+  "rating",
+  "type",
+  "flags",
+  "tags"
+];
+
+function resolveStatColumns(
+  entries: VFSDirEntry[],
+  verbose: boolean,
+  rawStats: string,
+  includeOwnerAlready: boolean
+): StatColumnDef[] {
+  const cols: StatColumnDef[] = [];
+  const seen = new Set<string>();
+  const addCol = (col: StatColumnDef) => {
+    if (col.key === "owner" && includeOwnerAlready) return;
+    if (seen.has(col.key)) return;
+    seen.add(col.key);
+    cols.push(col);
+  };
+
+  const tokens = rawStats
+    ? rawStats
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+
+  const expandAll = verbose || tokens.some((t) => t.toLowerCase() === "all");
+
+  for (const tok of tokens) {
+    if (tok.toLowerCase() === "all") continue;
+    addCol(normalizeStatCol(tok));
+  }
+
+  if (expandAll) {
+    for (const candidate of ALL_VERBOSE_CANDIDATES) {
+      const hasData = entries.some((e) => formatStatCell(e, candidate, false) !== "-");
+      if (hasData) {
+        addCol(normalizeStatCol(candidate));
+      }
+    }
+  }
+
+  return cols;
+}
+
 function formatLongEntries(
   entries: VFSDirEntry[],
-  showInode: boolean,
-  human: boolean,
-  useColor: boolean
+  options: {
+    showInode: boolean;
+    human: boolean;
+    useColor: boolean;
+    fullTime: boolean;
+    verbose: boolean;
+    rawStats: string;
+    isPiped: boolean;
+    tzEnv?: string;
+  }
 ): string {
   if (entries.length === 0) return "";
+  const { showInode, human, useColor, fullTime, verbose, rawStats, isPiped, tzEnv } = options;
   const includeId = showInode || entries.some((e) => Boolean(e.entityId));
   const includeOwner = entries.some((e) => Boolean(e.owner));
+  const extraCols = resolveStatColumns(entries, verbose, rawStats, includeOwner);
+  const showHeader = (verbose || extraCols.length > 0) && !isPiped;
 
   const tags = entries.map((e) => formatModeTag(e));
   const ids = entries.map((e) => e.entityId ?? "-");
   const owners = entries.map((e) => e.owner ?? "-");
   const sizes = entries.map((e) => formatMetricOrSize(e, human));
+  const dates = entries.map((e) => formatDate(e.mtime, fullTime, tzEnv));
+  const extraMatrix = extraCols.map((col) => entries.map((e) => formatStatCell(e, col.key, human)));
 
-  const maxIdWidth = includeId ? Math.max(1, ...ids.map((id) => id.length)) : 0;
-  const maxOwnerWidth = includeOwner ? Math.max(1, ...owners.map((o) => o.length)) : 0;
-  const maxSizeWidth = Math.max(1, ...sizes.map((s) => s.length));
+  const maxTagWidth = Math.max(showHeader ? 4 : 0, ...tags.map((t) => t.length));
+  const maxIdWidth = includeId ? Math.max(showHeader ? 2 : 1, ...ids.map((id) => id.length)) : 0;
+  const maxOwnerWidth = includeOwner
+    ? Math.max(showHeader ? 5 : 1, ...owners.map((o) => o.length))
+    : 0;
+  const maxSizeWidth = Math.max(showHeader ? 4 : 1, ...sizes.map((s) => s.length));
+  const maxDateWidth = Math.max(showHeader ? 8 : 1, ...dates.map((d) => d.length));
+  const extraWidths = extraCols.map((col, ci) =>
+    Math.max(showHeader ? col.header.length : 1, ...extraMatrix[ci].map((v) => v.length))
+  );
 
-  const lines = entries.map((entry, idx) => {
-    const parts: string[] = [tags[idx]];
+  const lines: string[] = [];
+  if (showHeader) {
+    const hdrParts: string[] = ["MODE".padEnd(maxTagWidth, " ")];
+    if (includeId) hdrParts.push("ID".padEnd(maxIdWidth, " "));
+    if (includeOwner) hdrParts.push("OWNER".padEnd(maxOwnerWidth, " "));
+    hdrParts.push("SIZE".padStart(maxSizeWidth, " "));
+    for (let ci = 0; ci < extraCols.length; ci++) {
+      const col = extraCols[ci];
+      hdrParts.push(
+        col.align === "right"
+          ? col.header.padStart(extraWidths[ci], " ")
+          : col.header.padEnd(extraWidths[ci], " ")
+      );
+    }
+    hdrParts.push("MODIFIED".padEnd(maxDateWidth, " "));
+    hdrParts.push("NAME");
+    lines.push(hdrParts.join("  "));
+  }
+
+  for (let idx = 0; idx < entries.length; idx++) {
+    const entry = entries[idx];
+    const parts: string[] = [tags[idx].padEnd(maxTagWidth, " ")];
     if (includeId) {
       parts.push(ids[idx].padEnd(maxIdWidth, " "));
     }
@@ -93,12 +314,20 @@ function formatLongEntries(
       parts.push(owners[idx].padEnd(maxOwnerWidth, " "));
     }
     parts.push(sizes[idx].padStart(maxSizeWidth, " "));
-    parts.push(formatDate(entry.mtime));
+    for (let ci = 0; ci < extraCols.length; ci++) {
+      const val = extraMatrix[ci][idx];
+      parts.push(
+        extraCols[ci].align === "right"
+          ? val.padStart(extraWidths[ci], " ")
+          : val.padEnd(extraWidths[ci], " ")
+      );
+    }
+    parts.push(dates[idx].padEnd(maxDateWidth, " "));
     const display = colorizeName(entry, useColor);
     const linkSuffix = entry.type === "symlink" && entry.target ? ` -> ${entry.target}` : "";
     parts.push(`${display}${linkSuffix}`);
-    return parts.join("  ");
-  });
+    lines.push(parts.join("  "));
+  }
 
   return lines.join("\n") + "\n";
 }
@@ -199,11 +428,15 @@ async function listTarget(
   }
 
   const useColor = ctx.useColor;
-  const long = Boolean(flags.long);
+  const verbose = Boolean(flags.verbose);
+  const fullTime = Boolean(flags["full-time"]);
+  const rawStats = String(flags.stats || "").trim();
+  const long = Boolean(flags.long) || verbose || fullTime || rawStats.length > 0;
   const showAll = Boolean(flags.all);
   const human = Boolean(flags["human-readable"]);
   const onePerLine = Boolean(flags.one);
   const showInode = Boolean(flags.inode);
+  const tzEnv = ctx.session.env.TZ;
 
   if (targetStat.type !== "directory") {
     const entry: VFSDirEntry = {
@@ -219,7 +452,16 @@ async function listTarget(
       target: linkStat.target
     };
     if (long) {
-      return formatLongEntries([entry], showInode, human, useColor);
+      return formatLongEntries([entry], {
+        showInode,
+        human,
+        useColor,
+        fullTime,
+        verbose,
+        rawStats,
+        isPiped: ctx.isPiped,
+        tzEnv
+      });
     }
     const label = colorizeName(entry, useColor);
     return showInode && entry.entityId ? `${entry.entityId} ${label}\n` : `${label}\n`;
@@ -243,7 +485,19 @@ async function listTarget(
   if (entries.length === 0) return prefix;
 
   if (long) {
-    return prefix + formatLongEntries(entries, showInode, human, useColor);
+    return (
+      prefix +
+      formatLongEntries(entries, {
+        showInode,
+        human,
+        useColor,
+        fullTime,
+        verbose,
+        rawStats,
+        isPiped: ctx.isPiped,
+        tzEnv
+      })
+    );
   }
 
   const formattedItems = entries.map((e) => {
@@ -313,7 +567,10 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
       "inode|i": false,
       "time|t": false,
       "size|S": false,
-      "reverse|r": false
+      "reverse|r": false,
+      "full-time|T": false,
+      "verbose|v": false,
+      "stats|O=s": ""
     });
 
     if (parsed.errors.length > 0) {
@@ -1870,68 +2127,164 @@ async function executeCopyCommand(
   map.set("hexdump", hexdumpHandler);
   map.set("hd", hexdumpHandler);
 
-  map.set("more", async (args, ctx) => {
-    const targets = args.length > 0 ? args : ["-"];
-    let fullText = "";
+  const createPagerHandler =
+    (cmdName: "more" | "less"): ShellCommandHandler =>
+    async (args, ctx) => {
+      const targets = args.length > 0 ? args : ["-"];
+      let fullText = "";
 
-    for (const target of targets) {
-      if (target === "-") {
-        fullText += ctx.stdin;
-        continue;
+      for (const target of targets) {
+        if (target === "-") {
+          fullText += ctx.stdin;
+          continue;
+        }
+        try {
+          const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
+          const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
+          fullText += typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
+        } catch (err) {
+          ctx.writeErr(`${cmdName}: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
+          return 1;
+        }
       }
-      try {
-        const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
-        const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
-        fullText += typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
-      } catch (err) {
-        ctx.writeErr(`more: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
-        return 1;
-      }
-    }
 
-    if (ctx.isPiped || !ctx.session.canPage) {
-      ctx.writeOut(fullText);
+      if (ctx.isPiped || !ctx.session.canPage) {
+        ctx.writeOut(fullText);
+        return 0;
+      }
+
+      const lines = fullText.split(/\r?\n/);
+      const endedWithNewline = fullText.endsWith("\n");
+      if (endedWithNewline && lines[lines.length - 1] === "") {
+        lines.pop();
+      }
+
+      const pageSize = Math.max(5, ctx.rows - 2);
+      const labelTitle = cmdName === "less" ? "Less" : "More";
+      let idx = 0;
+      let remainingBudget = pageSize;
+      let lastShownCount = 0;
+
+      while (idx < lines.length) {
+        const end = Math.min(lines.length, idx + remainingBudget);
+        const slice = lines.slice(idx, end);
+        lastShownCount = slice.length;
+        ctx.writeOut(slice.join("\n") + (end < lines.length || endedWithNewline ? "\n" : ""));
+        idx = end;
+        if (idx >= lines.length) break;
+
+        const pct = Math.round((idx / lines.length) * 100);
+        const action = await ctx.session.pageStep(
+          `-- ${labelTitle} (${pct}%) -- [Space/Enter/b/q]`,
+          ctx.signal
+        );
+        if (action === "quit" || action === null) break;
+        if (action === "line") {
+          remainingBudget = 1;
+        } else if (action === "back") {
+          idx = Math.max(0, idx - lastShownCount - pageSize);
+          remainingBudget = pageSize;
+        } else {
+          remainingBudget = pageSize;
+        }
+      }
+
+      return 0;
+    };
+
+  map.set("more", createPagerHandler("more"));
+  map.set("less", createPagerHandler("less"));
+
+  map.set("alias", async (args, ctx) => {
+    if (args.length === 0) {
+      const entries = Array.from(ctx.session.aliases.entries()).sort(([a], [b]) => a.localeCompare(b));
+      for (const [k, v] of entries) {
+        ctx.writeOut(`alias ${k}='${v}'\n`);
+      }
       return 0;
     }
 
-    const lines = fullText.split(/\r?\n/);
-    const endedWithNewline = fullText.endsWith("\n");
-    if (endedWithNewline && lines[lines.length - 1] === "") {
-      lines.pop();
+    let exitCode = 0;
+    for (const arg of args) {
+      const eq = arg.indexOf("=");
+      if (eq > 0) {
+        const name = arg.slice(0, eq).trim();
+        const val = arg.slice(eq + 1);
+        if (!name || /[\s/]/.test(name)) {
+          ctx.writeErr(`alias: '${name}': invalid alias name\n`);
+          exitCode = 1;
+          continue;
+        }
+        ctx.session.aliases.set(name, val);
+      } else {
+        const existing = ctx.session.aliases.get(arg);
+        if (existing === undefined) {
+          ctx.writeErr(`alias: ${arg}: not found\n`);
+          exitCode = 1;
+        } else {
+          ctx.writeOut(`alias ${arg}='${existing}'\n`);
+        }
+      }
     }
-
-    const pageSize = Math.max(5, ctx.rows - 2);
-    let idx = 0;
-    let remainingBudget = pageSize;
-
-    while (idx < lines.length) {
-      const end = Math.min(lines.length, idx + remainingBudget);
-      const slice = lines.slice(idx, end);
-      ctx.writeOut(slice.join("\n") + (end < lines.length || endedWithNewline ? "\n" : ""));
-      idx = end;
-      if (idx >= lines.length) break;
-
-      const pct = Math.round((idx / lines.length) * 100);
-      const action = await ctx.session.pageStep(`-- More (${pct}%) -- [Space/Enter/q]`, ctx.signal);
-      if (action === "quit" || action === null) break;
-      remainingBudget = action === "line" ? 1 : pageSize;
-    }
-
-    return 0;
+    return exitCode;
   });
+
+  map.set("unalias", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, { "all|a": false });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`unalias: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    if (parsed.flags.all) {
+      ctx.session.aliases.clear();
+      return 0;
+    }
+    if (parsed.operands.length === 0) {
+      ctx.writeErr("unalias: usage: unalias [-a] name...\n");
+      return 2;
+    }
+    let exitCode = 0;
+    for (const name of parsed.operands) {
+      if (!ctx.session.aliases.delete(name)) {
+        ctx.writeErr(`unalias: ${name}: not found\n`);
+        exitCode = 1;
+      }
+    }
+    return exitCode;
+  });
+
+  const sourceHandler: ShellCommandHandler = async (args, ctx) => {
+    if (args.length < 1) {
+      ctx.writeErr("source: filename argument required\n");
+      return 2;
+    }
+    try {
+      const res = await ctx.session.sourceFile(args[0], ctx.signal);
+      if (res.stdout) ctx.writeOut(res.stdout);
+      if (res.stderr) ctx.writeErr(res.stderr);
+      return res.exitCode;
+    } catch (err) {
+      ctx.writeErr(`source: ${args[0]}: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
+  };
+
+  map.set("source", sourceHandler);
+  map.set(".", sourceHandler);
 
   map.set("help", async (_args, ctx) => {
     const lines = [
       "Schemanix VFS Scopes:",
       "  /bin                     Builtin command executables & manuals",
-      "  /home/<user> (~)         User-scoped adventures, scenarios, and public creators",
+      "  /etc                     Persistent defaults (/etc/bashrc, /etc/motd)",
+      "  /home/<user> (~)         User adventures, scenarios, creators, and ~/.bashrc",
       "  /local                   Host disk (CLI) or browser filesystem staging",
       "  /search                  Global public scenario catalog (popular, trending, query)",
       "",
       "Navigation & Listing:",
       "  pwd                      Print current working directory",
       "  cd [dir | - | ~]         Change working directory",
-      "  ls [-la1hitSr] [path...] List directory entries (multi-column or -l long stats)",
+      "  ls [-la1hitSrTv] [-O c]  List entries (-T full-time, -v all stats, -O cols)",
       "  tree [-L n] [-da] [p...] Render directory tree",
       "  find [p...] [-name|-type] Search files and directories",
       "  stat <path...>           Inspect full node metadata and metrics",
@@ -1945,11 +2298,11 @@ async function executeCopyCommand(
       "  wc [-lwc] [file...]      Count lines, words, and bytes",
       "  diff [-u] <a...> <b>     Show line-by-line unified diff",
       "  hexdump / hd [-Cns] [f]  Canonical hex + ASCII dump (binary-safe)",
-      "  more [file...]           Paginate long output interactively",
+      "  more / less [file...]    Paginate output interactively (Space/Enter/b/q)",
       "",
-      "Edit, Sync & Archives:",
+      "Edit, Aliases & Archives:",
       "  touch / mkdir [-p] / rmdir / cp [-rR] / scp [-rR] / mv / rm [-fi] / edit / nano",
-      "  export [-f json] <s> [d] / import <src> [dst] / echo / env / history / clear / help"
+      "  alias / unalias / source / export / import / echo / env / history / clear / help"
     ];
     ctx.writeOut(lines.join("\n") + "\n");
     return 0;

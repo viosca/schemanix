@@ -133,26 +133,65 @@ export class SchemanixVFS implements SchemanixFileSystem {
     return this.mounts.some((m) => m.mountPoint === norm || m.mountPoint.startsWith(prefix));
   }
 
-  private childMountEntries(dirPath: string): VFSDirEntry[] {
+  private async childMountEntries(dirPath: string, signal?: AbortSignal): Promise<Array<{ entry: VFSDirEntry; isDirect: boolean }>> {
     const norm = normalizePath(dirPath);
     const prefix = norm === "/" ? "/" : `${norm}/`;
-    const names = new Set<string>();
+    const grouped = new Map<string, { directMount?: SchemanixDriver; hasNested: boolean }>();
 
     for (const m of this.mounts) {
       if (m.mountPoint === norm) continue;
       if (!m.mountPoint.startsWith(prefix)) continue;
       const rest = m.mountPoint.slice(prefix.length);
-      const firstSeg = rest.split("/")[0];
-      if (firstSeg) {
-        names.add(firstSeg);
+      const slashIdx = rest.indexOf("/");
+      const firstSeg = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+      if (!firstSeg) continue;
+      const existing = grouped.get(firstSeg) ?? { hasNested: false };
+      if (slashIdx === -1) {
+        existing.directMount = m.driver;
+      } else {
+        existing.hasNested = true;
+      }
+      grouped.set(firstSeg, existing);
+    }
+
+    const entries: Array<{ entry: VFSDirEntry; isDirect: boolean }> = [];
+    for (const [name, info] of grouped.entries()) {
+      if (info.directMount) {
+        try {
+          const st = await info.directMount.lstat("/", signal);
+          entries.push({
+            isDirect: true,
+            entry: {
+              name,
+              type: st.type,
+              size: st.size,
+              mtime: st.mtime,
+              modeTag: st.modeTag,
+              owner: st.owner,
+              metric: st.metric,
+              metadata: st.metadata,
+              entityId: st.entityId,
+              target: st.target
+            }
+          });
+        } catch (err) {
+          if (err instanceof VFSError && err.code === "ENOENT") {
+            if (info.hasNested) {
+              entries.push({ isDirect: false, entry: { name, type: "directory", size: 0, modeTag: "d:dir" } });
+            }
+            continue;
+          }
+          entries.push({ isDirect: true, entry: { name, type: "directory", size: 0, modeTag: "d:dir" } });
+        }
+      } else if (info.hasNested) {
+        entries.push({
+          isDirect: false,
+          entry: { name, type: "directory", size: 0, modeTag: "d:dir" }
+        });
       }
     }
 
-    return Array.from(names).map((name) => ({
-      name,
-      type: "directory",
-      size: 0
-    }));
+    return entries;
   }
 
   private async driverLstat(
@@ -323,7 +362,7 @@ export class SchemanixVFS implements SchemanixFileSystem {
     if (cached) return cached;
 
     const resolved = await this.resolveDriverTarget(norm, true, signal);
-    const mountEntries = this.childMountEntries(resolved.virtualPath);
+    const mountEntries = await this.childMountEntries(resolved.virtualPath, signal);
 
     let driverEntries: VFSDirEntry[] = [];
     if (resolved.mount) {
@@ -348,8 +387,10 @@ export class SchemanixVFS implements SchemanixFileSystem {
     for (const entry of driverEntries) {
       merged.set(entry.name, entry);
     }
-    for (const mEntry of mountEntries) {
-      merged.set(mEntry.name, mEntry);
+    for (const { entry, isDirect } of mountEntries) {
+      if (isDirect || !merged.has(entry.name)) {
+        merged.set(entry.name, entry);
+      }
     }
 
     const entries = Array.from(merged.values());

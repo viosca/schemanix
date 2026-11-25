@@ -50,6 +50,15 @@ export class XtermReadlineController {
   private cursor = 0;
   private historyIndex: number | null = null;
   private savedDraft = "";
+  private killRing = "";
+  private lastSearchQuery = "";
+  private searchState: {
+    direction: "reverse" | "forward";
+    query: string;
+    matchIndex: number | null;
+    originalLine: string;
+    originalCursor: number;
+  } | null = null;
   private running = false;
   private activeAbortController: AbortController | null = null;
   private pendingConfirm: {
@@ -267,17 +276,113 @@ export class XtermReadlineController {
     }
   }
 
+  private findPrevWordStart(line: string, cursor: number): number {
+    let idx = Math.max(0, Math.min(line.length, cursor));
+    while (idx > 0 && !/[A-Za-z0-9_]/.test(line[idx - 1])) {
+      idx--;
+    }
+    while (idx > 0 && /[A-Za-z0-9_]/.test(line[idx - 1])) {
+      idx--;
+    }
+    return idx;
+  }
+
+  private findNextWordEnd(line: string, cursor: number): number {
+    let idx = Math.max(0, Math.min(line.length, cursor));
+    while (idx < line.length && !/[A-Za-z0-9_]/.test(line[idx])) {
+      idx++;
+    }
+    while (idx < line.length && /[A-Za-z0-9_]/.test(line[idx])) {
+      idx++;
+    }
+    return idx;
+  }
+
+  private pushKillRing(killed: string): void {
+    if (killed) {
+      this.killRing = killed;
+    }
+  }
+
+  private findHistoryMatch(
+    query: string,
+    direction: "reverse" | "forward",
+    startIndex: number
+  ): number | null {
+    const history = this.session.history;
+    if (history.length === 0 || !query) return null;
+
+    if (direction === "reverse") {
+      for (let idx = Math.min(history.length - 1, startIndex); idx >= 0; idx--) {
+        if (history[idx].includes(query)) return idx;
+      }
+      return null;
+    }
+
+    for (let idx = Math.max(0, startIndex); idx < history.length; idx++) {
+      if (history[idx].includes(query)) return idx;
+    }
+    return null;
+  }
+
+  private renderSearchPrompt(): void {
+    if (!this.terminal || !this.searchState) return;
+    const label = this.searchState.direction === "reverse" ? "reverse-i-search" : "i-search";
+    const failed = this.searchState.query && this.searchState.matchIndex === null ? "failed " : "";
+    const matchedLine =
+      this.searchState.matchIndex !== null
+        ? this.session.history[this.searchState.matchIndex]
+        : this.searchState.originalLine;
+    this.terminal.write(
+      `\r\x1b[2K(${failed}${label})\`${this.searchState.query}': ${matchedLine}`
+    );
+  }
+
+  private beginHistorySearch(direction: "reverse" | "forward"): void {
+    this.searchState = {
+      direction,
+      query: "",
+      matchIndex: null,
+      originalLine: this.lineBuffer,
+      originalCursor: this.cursor
+    };
+    this.renderSearchPrompt();
+  }
+
+  private acceptSearchBuffer(): void {
+    if (!this.searchState) return;
+    const accepted =
+      this.searchState.matchIndex !== null
+        ? this.session.history[this.searchState.matchIndex]
+        : this.searchState.originalLine;
+    if (this.searchState.matchIndex !== null) {
+      this.historyIndex = this.searchState.matchIndex;
+    }
+    this.searchState = null;
+    this.setLine(accepted, accepted.length);
+  }
+
   async handleInput(data: string): Promise<void> {
     if (!data) return;
 
     if (this.pendingPager) {
-      const ch = data[0];
-      if (ch === "q" || ch === "Q" || ch === "\x03") {
-        this.pendingPager("quit");
-      } else if (ch === "\r" || ch === "\n") {
+      if (data === "\r" || data === "\n" || data === "j" || data === "J" || data === "\x0e" || data.startsWith("\x1b[B")) {
         this.pendingPager("line");
-      } else {
+      } else if (data === " " || data === "f" || data === "F" || data === "\x16" || data.startsWith("\x1b[6~")) {
         this.pendingPager("page");
+      } else if (
+        data === "b" ||
+        data === "B" ||
+        data === "k" ||
+        data === "K" ||
+        data === "\x10" ||
+        data === "\x1bv" ||
+        data.startsWith("\x1b[5~") ||
+        data.startsWith("\x1b[A")
+      ) {
+        this.pendingPager("back");
+      } else if (data === "q" || data === "Q" || data.includes("\x03") || data.includes("\x07")) {
+        this.pendingPager("quit");
       }
       return;
     }
@@ -299,7 +404,126 @@ export class XtermReadlineController {
     while (i < data.length) {
       if (this.running || this.pendingConfirm) return;
 
-      // ANSI Escape sequences
+      if (this.searchState) {
+        const ch = data[i];
+        if (ch === "\x12") {
+          // Ctrl+R again -> older reverse match (or recall lastSearchQuery if empty)
+          this.searchState.direction = "reverse";
+          if (!this.searchState.query && this.lastSearchQuery) {
+            this.searchState.query = this.lastSearchQuery;
+            this.searchState.matchIndex = this.findHistoryMatch(
+              this.searchState.query,
+              "reverse",
+              this.session.history.length - 1
+            );
+          } else if (this.searchState.query) {
+            const nextStart =
+              this.searchState.matchIndex !== null
+                ? this.searchState.matchIndex - 1
+                : this.session.history.length - 1;
+            const found = this.findHistoryMatch(this.searchState.query, "reverse", nextStart);
+            if (found !== null || this.searchState.matchIndex === null) {
+              this.searchState.matchIndex = found;
+            }
+          }
+          this.renderSearchPrompt();
+          i++;
+          continue;
+        }
+        if (ch === "\x13") {
+          // Ctrl+S -> forward match
+          this.searchState.direction = "forward";
+          if (!this.searchState.query && this.lastSearchQuery) {
+            this.searchState.query = this.lastSearchQuery;
+            this.searchState.matchIndex = this.findHistoryMatch(this.searchState.query, "forward", 0);
+          } else if (this.searchState.query) {
+            const nextStart =
+              this.searchState.matchIndex !== null ? this.searchState.matchIndex + 1 : 0;
+            const found = this.findHistoryMatch(this.searchState.query, "forward", nextStart);
+            if (found !== null || this.searchState.matchIndex === null) {
+              this.searchState.matchIndex = found;
+            }
+          }
+          this.renderSearchPrompt();
+          i++;
+          continue;
+        }
+        if (ch === "\x07") {
+          // Ctrl+G cancels search and restores original line
+          const { originalLine, originalCursor } = this.searchState;
+          this.searchState = null;
+          this.setLine(originalLine, originalCursor);
+          i++;
+          continue;
+        }
+        if (ch === "\x03") {
+          // Ctrl+C aborts search and resets prompt
+          this.searchState = null;
+          this.terminal?.write("^C\r\n");
+          this.lineBuffer = "";
+          this.cursor = 0;
+          this.historyIndex = null;
+          this.writePrompt();
+          i++;
+          continue;
+        }
+        if (ch === "\x7f" || ch === "\b") {
+          if (this.searchState.query.length > 0) {
+            this.searchState.query = this.searchState.query.slice(0, -1);
+            this.searchState.matchIndex = this.searchState.query
+              ? this.findHistoryMatch(
+                  this.searchState.query,
+                  this.searchState.direction,
+                  this.searchState.direction === "reverse" ? this.session.history.length - 1 : 0
+                )
+              : null;
+          }
+          this.renderSearchPrompt();
+          i++;
+          continue;
+        }
+        if (ch === "\r" || ch === "\n") {
+          if (ch === "\r" && data[i + 1] === "\n") i++;
+          this.acceptSearchBuffer();
+          this.terminal?.write("\r\n");
+          this.promptShown = false;
+          const cmd = this.lineBuffer;
+          this.lineBuffer = "";
+          this.cursor = 0;
+          this.historyIndex = null;
+          this.savedDraft = "";
+          await this.executeLine(cmd);
+          i++;
+          continue;
+        }
+        if (ch >= " " && ch !== "\x7f") {
+          this.searchState.query += ch;
+          this.lastSearchQuery = this.searchState.query;
+          const startIdx =
+            this.searchState.matchIndex !== null
+              ? this.searchState.matchIndex
+              : this.searchState.direction === "reverse"
+                ? this.session.history.length - 1
+                : 0;
+          this.searchState.matchIndex = this.findHistoryMatch(
+            this.searchState.query,
+            this.searchState.direction,
+            startIdx
+          );
+          this.renderSearchPrompt();
+          i++;
+          continue;
+        }
+        // Any other control char / Escape exits search and accepts the matched command
+        const isBareEscape = ch === "\x1b" && i === data.length - 1;
+        this.acceptSearchBuffer();
+        if (isBareEscape) {
+          i++;
+        }
+        continue;
+      }
+
+      // ANSI / Meta (Alt) Escape sequences
       if (data[i] === "\x1b") {
         const rest = data.slice(i);
         if (rest.startsWith("\x1b[A")) {
@@ -326,6 +550,16 @@ export class XtermReadlineController {
             this.terminal?.write("\x1b[C");
           }
           i += 3;
+          continue;
+        }
+        if (rest.startsWith("\x1b[1;5D") || rest.startsWith("\x1b[1;3D")) {
+          this.setLine(this.lineBuffer, this.findPrevWordStart(this.lineBuffer, this.cursor));
+          i += 6;
+          continue;
+        }
+        if (rest.startsWith("\x1b[1;5C") || rest.startsWith("\x1b[1;3C")) {
+          this.setLine(this.lineBuffer, this.findNextWordEnd(this.lineBuffer, this.cursor));
+          i += 6;
           continue;
         }
         if (rest.startsWith("\x1b[H")) {
@@ -357,6 +591,59 @@ export class XtermReadlineController {
           i += 4;
           continue;
         }
+        if (rest.startsWith("\x1bb") || rest.startsWith("\x1bB")) {
+          // Alt+B -> backward-word
+          this.setLine(this.lineBuffer, this.findPrevWordStart(this.lineBuffer, this.cursor));
+          i += 2;
+          continue;
+        }
+        if (rest.startsWith("\x1bf") || rest.startsWith("\x1bF")) {
+          // Alt+F -> forward-word
+          this.setLine(this.lineBuffer, this.findNextWordEnd(this.lineBuffer, this.cursor));
+          i += 2;
+          continue;
+        }
+        if (rest.startsWith("\x1bd") || rest.startsWith("\x1bD")) {
+          // Alt+D -> kill-word
+          const wordEnd = this.findNextWordEnd(this.lineBuffer, this.cursor);
+          if (wordEnd > this.cursor) {
+            this.pushKillRing(this.lineBuffer.slice(this.cursor, wordEnd));
+            const next = this.lineBuffer.slice(0, this.cursor) + this.lineBuffer.slice(wordEnd);
+            this.setLine(next, this.cursor);
+          }
+          i += 2;
+          continue;
+        }
+        if (rest.startsWith("\x1b\x7f") || rest.startsWith("\x1b\b")) {
+          // Alt+Backspace -> backward-kill-word
+          const wordStart = this.findPrevWordStart(this.lineBuffer, this.cursor);
+          if (wordStart < this.cursor) {
+            this.pushKillRing(this.lineBuffer.slice(wordStart, this.cursor));
+            const next = this.lineBuffer.slice(0, wordStart) + this.lineBuffer.slice(this.cursor);
+            this.setLine(next, wordStart);
+          }
+          i += 2;
+          continue;
+        }
+        if (rest.startsWith("\x1b<")) {
+          // Alt+< -> beginning-of-history
+          if (this.session.history.length > 0) {
+            if (this.historyIndex === null) this.savedDraft = this.lineBuffer;
+            this.historyIndex = 0;
+            this.setLine(this.session.history[0]);
+          }
+          i += 2;
+          continue;
+        }
+        if (rest.startsWith("\x1b>")) {
+          // Alt+> -> end-of-history
+          if (this.historyIndex !== null) {
+            this.historyIndex = null;
+            this.setLine(this.savedDraft);
+          }
+          i += 2;
+          continue;
+        }
         // Skip unhandled CSI escape sequence cleanly
         const csiMatch = rest.match(/^\x1b\[[0-9;?]*[A-Za-z~]/);
         if (csiMatch) {
@@ -380,6 +667,92 @@ export class XtermReadlineController {
         continue;
       }
 
+      if (ch === "\x10") {
+        // Ctrl+P -> previous-history
+        this.navigateHistory(-1);
+        i++;
+        continue;
+      }
+
+      if (ch === "\x0e") {
+        // Ctrl+N -> next-history
+        this.navigateHistory(1);
+        i++;
+        continue;
+      }
+
+      if (ch === "\x12") {
+        // Ctrl+R -> reverse-search-history
+        this.beginHistorySearch("reverse");
+        i++;
+        continue;
+      }
+
+      if (ch === "\x13") {
+        // Ctrl+S -> forward-search-history
+        this.beginHistorySearch("forward");
+        i++;
+        continue;
+      }
+
+      if (ch === "\x02") {
+        // Ctrl+B -> backward-char
+        if (this.cursor > 0) {
+          this.cursor--;
+          this.terminal?.write("\x1b[D");
+        }
+        i++;
+        continue;
+      }
+
+      if (ch === "\x06") {
+        // Ctrl+F -> forward-char
+        if (this.cursor < this.lineBuffer.length) {
+          this.cursor++;
+          this.terminal?.write("\x1b[C");
+        }
+        i++;
+        continue;
+      }
+
+      if (ch === "\x04") {
+        // Ctrl+D -> delete-char or exit on empty line
+        if (this.lineBuffer.length === 0) {
+          this.onExitRequest?.();
+        } else if (this.cursor < this.lineBuffer.length) {
+          const next =
+            this.lineBuffer.slice(0, this.cursor) + this.lineBuffer.slice(this.cursor + 1);
+          this.setLine(next, this.cursor);
+        }
+        i++;
+        continue;
+      }
+
+      if (ch === "\x14") {
+        // Ctrl+T -> transpose-chars
+        if (this.lineBuffer.length >= 2 && this.cursor > 0) {
+          const swapPos = this.cursor === this.lineBuffer.length ? this.cursor - 1 : this.cursor;
+          const next =
+            this.lineBuffer.slice(0, swapPos - 1) +
+            this.lineBuffer[swapPos] +
+            this.lineBuffer[swapPos - 1] +
+            this.lineBuffer.slice(swapPos + 1);
+          const nextCursor = Math.min(this.lineBuffer.length, swapPos + 1);
+          this.setLine(next, nextCursor);
+        }
+        i++;
+        continue;
+      }
+
+      if (ch === "\x19") {
+        // Ctrl+Y -> yank kill-ring
+        if (this.killRing) {
+          this.insertText(this.killRing);
+        }
+        i++;
+        continue;
+      }
+
       if (ch === "\x01") {
         // Ctrl+A -> Home
         this.setLine(this.lineBuffer, 0);
@@ -395,22 +768,25 @@ export class XtermReadlineController {
       }
 
       if (ch === "\x15") {
-        // Ctrl+U -> kill before cursor
+        // Ctrl+U -> unix-line-discard
+        this.pushKillRing(this.lineBuffer.slice(0, this.cursor));
         this.setLine(this.lineBuffer.slice(this.cursor), 0);
         i++;
         continue;
       }
 
       if (ch === "\x0b") {
-        // Ctrl+K -> kill after cursor
+        // Ctrl+K -> kill-line
+        this.pushKillRing(this.lineBuffer.slice(this.cursor));
         this.setLine(this.lineBuffer.slice(0, this.cursor), this.cursor);
         i++;
         continue;
       }
 
       if (ch === "\x17") {
-        // Ctrl+W -> delete previous word
+        // Ctrl+W -> unix-word-rubout
         const before = this.lineBuffer.slice(0, this.cursor).replace(/\S+\s*$/, "");
+        this.pushKillRing(this.lineBuffer.slice(before.length, this.cursor));
         const after = this.lineBuffer.slice(this.cursor);
         this.setLine(before + after, before.length);
         i++;
@@ -554,9 +930,11 @@ export class XtermReadlineController {
     const controller = new AbortController();
     this.activeAbortController = controller;
     try {
-      const res = await this.session.execute(trimmed, { signal: controller.signal });
-      if (res.stdout) this.writeOutput(res.stdout);
-      if (res.stderr) this.writeOutput(`\x1b[31m${res.stderr}\x1b[0m`);
+      await this.session.execute(trimmed, {
+        signal: controller.signal,
+        onStdout: (chunk) => this.writeOutput(chunk),
+        onStderr: (chunk) => this.writeOutput(`\x1b[31m${chunk}\x1b[0m`)
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.writeOutput(`\x1b[31mschemanix: ${msg}\n\x1b[0m`);

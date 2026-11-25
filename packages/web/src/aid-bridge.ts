@@ -1,6 +1,6 @@
 import { FetchGraphQLTransport, SchemanixVFS, type GraphQLTransport } from "@schemanix/core";
 import { AidDriver, type AidMutationEvent } from "@schemanix/driver-aid";
-import { ShellSession } from "@schemanix/shell";
+import { ShellSession, type KeyValuePersistence } from "@schemanix/shell";
 import { BrowserAidAuth } from "aid-connector/browser-auth";
 import { BrowserLocalFsDriver } from "./local-fs-driver.js";
 import { SchemanixModalHost } from "./modal.js";
@@ -265,9 +265,42 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
   vfs.mount("/", aidDriver);
   vfs.mount("/local", localDriver);
 
+  const memoryFallback = new Map<string, string>();
+  const persistence: KeyValuePersistence = {
+    getItem(key: string): string | null {
+      try {
+        const storage = win?.localStorage;
+        if (storage) {
+          const val = storage.getItem(key);
+          if (val !== null) return val;
+        }
+      } catch {
+        // Fall back cleanly if localStorage is restricted
+      }
+      return memoryFallback.get(key) ?? null;
+    },
+    setItem(key: string, value: string): void {
+      memoryFallback.set(key, value);
+      try {
+        win?.localStorage?.setItem(key, value);
+      } catch {
+        // Ignore quota / security errors
+      }
+    },
+    removeItem(key: string): void {
+      memoryFallback.delete(key);
+      try {
+        win?.localStorage?.removeItem(key);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  };
+
   const session = new ShellSession({
     vfs,
     color: true,
+    persistence,
     onClear: () => readline.clearScreen(),
     onProgress: (ev) => {
       readline.writeNotice(`[${ev.operation}] ${ev.completed}/${ev.total} ${ev.currentPath}`);
@@ -377,6 +410,7 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
         } catch {
           // Keep default cwd if user query fails before first auth
         }
+        await session.loadStartupFiles();
       }
     },
     onMountLocalClick: async () => {

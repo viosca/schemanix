@@ -15,6 +15,7 @@ import {
 
 export * from "./expand.js";
 export * from "./bin-driver.js";
+export * from "./rc-driver.js";
 export * from "./builtins.js";
 export * from "./session.js";
 
@@ -48,6 +49,7 @@ export interface ShellCommand {
   args: string[];
   words?: ShellWord[];
   redirects: ShellRedirect[];
+  env?: Record<string, string>;
 }
 
 export interface ShellPipeline {
@@ -136,27 +138,49 @@ function mapCommandNode(node: CommandNode): ShellCommand | null {
   if (node.type !== "Command") return null;
   const cmd: Command = node;
   const name = cmd.name?.value ?? cmd.name?.text ?? "";
-  if (!name) return null;
+  const env: Record<string, string> = {};
+  for (const p of cmd.prefix ?? []) {
+    if (p.type === "Assignment" && p.name) {
+      env[p.name] = p.value && "value" in p.value ? p.value.value : "";
+    }
+  }
+  const hasEnv = Object.keys(env).length > 0;
+  if (!name && !hasEnv) return null;
 
-  const words: ShellWord[] = cmd.args.map((arg) =>
-    arg.type === "Word"
-      ? mapWord(arg)
-      : {
+  const words: ShellWord[] = cmd.args.map((arg) => {
+    if (arg.type === "Word") {
+      return mapWord(arg);
+    }
+    if (arg.type === "Assignment") {
+      const op = arg.append ? "+=" : "=";
+      if (arg.value && arg.value.type === "Word") {
+        const vw = mapWord(arg.value);
+        return {
           text: arg.text,
-          value: arg.text,
+          value: `${arg.name}${op}${vw.value}`,
           singleQuoted: false,
           doubleQuoted: false,
-          hasUnquotedGlob: false,
-          segments: [{ value: arg.text, quoted: "none", hasGlob: false }]
-        }
-  );
+          hasUnquotedGlob: vw.hasUnquotedGlob,
+          segments: [{ value: `${arg.name}${op}`, quoted: "none", hasGlob: false }, ...vw.segments]
+        };
+      }
+    }
+    return {
+      text: arg.text,
+      value: arg.text,
+      singleQuoted: false,
+      doubleQuoted: false,
+      hasUnquotedGlob: false,
+      segments: [{ value: arg.text, quoted: "none", hasGlob: false }]
+    };
+  });
   const args = words.map((w) => w.value);
   const redirects: ShellRedirect[] = [];
   for (const r of cmd.redirects) {
     const mapped = mapRedirect(r);
     if (mapped) redirects.push(mapped);
   }
-  return { name, args, words, redirects };
+  return hasEnv ? { name, args, words, redirects, env } : { name, args, words, redirects };
 }
 
 function mapPipelineNode(node: PipelineNode, logicalOp?: ShellLogicalOp): ShellPipeline {

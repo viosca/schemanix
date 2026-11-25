@@ -11,8 +11,11 @@ export const COMMAND_MANUALS: Record<string, string> = {
   pwd: "NAME\n  pwd - print current working directory\n\nSYNOPSIS\n  pwd\n",
   cd: "NAME\n  cd - change current working directory\n\nSYNOPSIS\n  cd [dir | - | ~]\n",
   ls:
-    "NAME\n  ls - list directory contents\n\nSYNOPSIS\n  ls [-la1hitSr] [path...]\n\nOPTIONS\n" +
-    "  -l  long listing (tag, shortId/id, [owner], size/metric, date, name)\n" +
+    "NAME\n  ls - list directory contents\n\nSYNOPSIS\n  ls [-la1hitSrTv] [-O cols] [path...]\n\nOPTIONS\n" +
+    "  -l  long listing (tag, id, [owner], size/metric, date with year, name)\n" +
+    "  -T, --full-time  long listing with YYYY-MM-DD-HH:MM:SS.TZ timestamps\n" +
+    "  -O, --stats <c>  include stat columns (plays,actions,votes,saves,comments,rating,flags,tags,owner,all)\n" +
+    "  -v, --verbose    long listing showing all available stat columns + header\n" +
     "  -a  include dotfiles and . / ..\n  -i  show shortId/id in grid mode\n" +
     "  -1  one entry per line\n  -h  human-readable byte sizes and counts\n" +
     "  -t  sort by modified time descending\n  -S  sort by size/metric descending\n" +
@@ -28,7 +31,18 @@ export const COMMAND_MANUALS: Record<string, string> = {
     "NAME\n  hexdump, hd - canonical hex + ASCII dump of file or stdin bytes\n\nSYNOPSIS\n" +
     "  hexdump [-C] [-n length] [-s offset] [file...]\n\nEXAMPLES\n  hexdump ~/adventures/active/cards/Molly.yaml | more\n  cat card.yaml | hexdump -n 128\n",
   hd: "NAME\n  hd - alias for hexdump\n\nSYNOPSIS\n  hd [-C] [-n length] [-s offset] [file...]\n",
-  more: "NAME\n  more - paginate terminal output (Space=page, Enter=line, q=quit)\n\nSYNOPSIS\n  more [file...]\n",
+  more:
+    "NAME\n  more - paginate terminal output (Space=page, Enter=line, b=back, q=quit)\n\nSYNOPSIS\n  more [file...]\n",
+  less:
+    "NAME\n  less - paginate terminal output (alias for more; Space/f=page, Enter/j=line, b=back, q=quit)\n\nSYNOPSIS\n  less [file...]\n",
+  alias:
+    "NAME\n  alias - define or display command aliases\n\nSYNOPSIS\n  alias [name[=value]...]\n",
+  unalias:
+    "NAME\n  unalias - remove alias definitions\n\nSYNOPSIS\n  unalias [-a] <name...>\n",
+  source:
+    "NAME\n  source, . - execute shell commands from a VFS file (e.g. ~/.bashrc)\n\nSYNOPSIS\n  source <file>\n",
+  ".":
+    "NAME\n  . - alias for source\n\nSYNOPSIS\n  . <file>\n",
   tree:
     "NAME\n  tree - display directory tree (does not follow symlinks)\n\nSYNOPSIS\n" +
     "  tree [-L level] [-d] [-a] [path...]\n",

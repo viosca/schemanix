@@ -481,6 +481,37 @@ export class SchemanixModalHost {
   }
 
   private setupEventIsolation(root: HTMLElement): void {
+    const emacsCtrlKeys = new Set([
+      "p",
+      "n",
+      "r",
+      "s",
+      "f",
+      "b",
+      "a",
+      "e",
+      "d",
+      "k",
+      "u",
+      "w",
+      "y",
+      "t",
+      "g",
+      "l"
+    ]);
+    const emacsAltKeys = new Set(["b", "f", "d", "backspace", "<", ">"]);
+
+    const preventBrowserEmacsConflicts = (e: KeyboardEvent): void => {
+      if (!this.trapKeyboardEvents || this.pendingEditorResolve) return;
+      if (matchesHotkey(e, this.hotkey)) return;
+      const key = (e.key || "").toLowerCase();
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && emacsCtrlKeys.has(key)) {
+        e.preventDefault();
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && emacsAltKeys.has(key)) {
+        e.preventDefault();
+      }
+    };
+
     const trapBubbleKey = (e: Event): void => {
       if (!this.trapKeyboardEvents) return;
       if (e.type === "keydown" && matchesHotkey(e as KeyboardEvent, this.hotkey)) {
@@ -492,6 +523,7 @@ export class SchemanixModalHost {
       e.stopPropagation();
     };
 
+    root.addEventListener("keydown", preventBrowserEmacsConflicts as EventListener, true);
     root.addEventListener("keydown", trapBubbleKey, false);
     root.addEventListener("keyup", trapBubbleKey, false);
     root.addEventListener("keypress", trapBubbleKey, false);

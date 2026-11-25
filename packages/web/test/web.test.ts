@@ -359,6 +359,105 @@ describe("@schemanix/web", () => {
     await app.readline.handleInput("q");
     expect(await pagerPromise).toBe("quit");
 
+    // Startup RC mounts (/etc/bashrc, ~/.bashrc) loaded cleanly for user home
+    app.session.setHomeUser("viosca");
+    expect((await app.session.execute("ls /etc")).stdout).toContain("bashrc");
+    expect((await app.session.execute("ls -la ~")).stdout).toContain(".bashrc");
+    await app.session.loadStartupFiles();
+    expect(app.session.aliases.get("ll")).toBe("ls -l");
+
     app.dispose();
+  });
+
+  it("streams more/less live during input and supports GNU Emacs Ctrl+P/Ctrl+N/Ctrl+R/kill/yank bindings", async () => {
+    const local = new BrowserLocalFsDriver();
+    const linesText = Array.from({ length: 14 }, (_, idx) => `item-${idx + 1}`).join("\n") + "\n";
+    await local.writeFile("/long.txt", linesText);
+    const vfs = new SchemanixVFS();
+    vfs.mount("/", local);
+    const termWrites: string[] = [];
+    let output = "";
+    const term: TerminalLike = {
+      cols: 80,
+      rows: 7, // pageSize = 5
+      write: (chunk) => {
+        termWrites.push(chunk);
+        output += chunk;
+      },
+      onData: () => ({ dispose: () => {} })
+    };
+
+    let readline!: XtermReadlineController;
+    const session = new ShellSession({
+      vfs,
+      color: false,
+      getTerminalSize: () => readline.getDimensions(),
+      readPagerAction: (prompt, signal) => readline.readPagerKey(prompt, signal)
+    });
+    readline = new XtermReadlineController({ session });
+    readline.attachTerminal(term, false);
+
+    // 1. Live streaming pager: page 1 appears BEFORE Enter/Space, without post-finish duplicate
+    const runMore = readline.handleInput("cat /long.txt | more\r");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(output).toContain("item-1\r\n");
+    expect(output).toContain("item-5\r\n");
+    expect(output).toContain("-- More (");
+    expect(output).not.toContain("item-6\r\n");
+
+    await readline.handleInput("\r"); // Enter -> 1 line
+    await new Promise((r) => setTimeout(r, 15));
+    expect(output).toContain("item-6\r\n");
+    expect(output).not.toContain("item-7\r\n");
+
+    await readline.handleInput(" "); // Space -> next page (7..11)
+    await new Promise((r) => setTimeout(r, 15));
+    expect(output).toContain("item-11\r\n");
+
+    await readline.handleInput("q"); // Quit cleanly
+    await runMore;
+    expect(output.match(/item-1\r\n/g)?.length).toBe(1);
+
+    // 2. Emacs keybindings: Ctrl+P, Ctrl+N, Alt+B, Alt+F, Ctrl+K, Ctrl+Y, Ctrl+T, Ctrl+D, Ctrl+R
+    await readline.handleInput("echo alpha beta\r");
+    await readline.handleInput("echo gamma delta\r");
+
+    // Ctrl+P twice -> "echo alpha beta", Ctrl+N once -> "echo gamma delta"
+    await readline.handleInput("\x10");
+    expect(readline.buffer).toBe("echo gamma delta");
+    await readline.handleInput("\x10");
+    expect(readline.buffer).toBe("echo alpha beta");
+    await readline.handleInput("\x0e");
+    expect(readline.buffer).toBe("echo gamma delta");
+
+    // Alt+B moves back a word, Ctrl+K kills to EOL, Ctrl+A moves to start, Ctrl+Y yanks
+    await readline.handleInput("\x1bb"); // before "delta"
+    expect(readline.cursorPosition).toBe(11);
+    await readline.handleInput("\x0b"); // kill "delta"
+    expect(readline.buffer).toBe("echo gamma ");
+    await readline.handleInput("\x19"); // Ctrl+Y yank "delta"
+    expect(readline.buffer).toBe("echo gamma delta");
+    await readline.handleInput("\x15"); // clear line
+
+    // Ctrl+T transpose & Ctrl+D forward delete
+    await readline.handleInput("ab");
+    await readline.handleInput("\x14"); // "ba"
+    expect(readline.buffer).toBe("ba");
+    await readline.handleInput("\x01\x04"); // Home + Ctrl+D deletes 'b' -> "a"
+    expect(readline.buffer).toBe("a");
+    await readline.handleInput("\x0b"); // Ctrl+K kills from cursor at start -> ""
+
+    // Ctrl+R reverse-i-search + Ctrl+G cancel + Ctrl+R + Enter execute
+    await readline.handleInput("draftcmd");
+    await readline.handleInput("\x12alp");
+    expect(output).toContain("(reverse-i-search)`alp': echo alpha beta");
+    await readline.handleInput("\x07"); // Ctrl+G restores "draftcmd"
+    expect(readline.buffer).toBe("draftcmd");
+    await readline.handleInput("\x15");
+
+    await readline.handleInput("\x12alpha\x05"); // Ctrl+R "alpha" then Ctrl+E accepts & puts cursor at end
+    expect(readline.buffer).toBe("echo alpha beta");
+    await readline.handleInput("!\r");
+    expect(output).toContain("alpha beta!\r\n");
   });
 });

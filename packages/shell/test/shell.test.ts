@@ -511,5 +511,171 @@ describe("@schemanix/shell", () => {
 
     const catHexMore = await session.execute("cat ~/adventures/active/cards/Molly.yaml | hd -n 16 | more");
     expect(catHexMore.stdout).toBe(hexFileMore.stdout);
+
+    expect((await session.execute("which less")).stdout).toBe("/bin/less\n");
+    expect((await session.execute("man less")).stdout).toContain("alias for more");
+  });
+
+  it("supports ls year, -T/--full-time, -O/--stats, -v verbose, streaming more/less, /etc, ~/.bashrc, alias, and source", async () => {
+    const store = new Map<string, string>();
+    const persistence = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      }
+    };
+
+    const transport: GraphQLTransport = {
+      async request<T>(operationName: string, _q: string, variables: Record<string, unknown> = {}): Promise<T> {
+        if (operationName === "UserContextGetUser") {
+          return {
+            user: {
+              id: "u1",
+              username: "viosca",
+              continueAdventure: { shortId: "ADV1", title: "Night City" }
+            }
+          } as T;
+        }
+        if (operationName === "SearchMyContent") {
+          const input = (variables.input ?? {}) as { contentType?: string };
+          if (input.contentType === "scenario") {
+            return {
+              search: {
+                items: [
+                  {
+                    id: "s1",
+                    shortId: "SCN1",
+                    title: "Cyber Sprawl",
+                    published: true,
+                    unlisted: false,
+                    usesScripts: true,
+                    thirdPerson: true,
+                    contentRating: "Mature",
+                    adventuresPlayed: 1250,
+                    actionCount: 400,
+                    voteCount: 42,
+                    saveCount: 19,
+                    commentCount: 7,
+                    tags: ["cyberpunk", "noir"],
+                    user: { id: "u1", username: "viosca" },
+                    editedAt: "2026-11-24T12:34:56Z"
+                  }
+                ]
+              }
+            } as T;
+          }
+          return {
+            search: {
+              items: [
+                {
+                  id: "a1",
+                  shortId: "ADV1",
+                  title: "Night City",
+                  actionCount: 88,
+                  editedAt: "2026-11-24T12:34:56Z"
+                }
+              ]
+            }
+          } as T;
+        }
+        throw new Error(`Unexpected GQL op: ${operationName}`);
+      }
+    };
+
+    // Streaming pager captures chunks before readPagerAction resolves
+    const streamedChunks: string[] = [];
+    const actions: Array<"line" | "page" | "back" | "quit"> = ["line", "page", "back", "quit"];
+    const vfs = new SchemanixVFS();
+    vfs.mount("/", new AidDriver({ transport }));
+    const session = new ShellSession({
+      vfs,
+      user: "viosca",
+      home: "/home/viosca",
+      cwd: "/home/viosca",
+      color: false,
+      persistence,
+      getTerminalSize: () => ({ cols: 100, rows: 7 }), // pageSize = 5 lines
+      readPagerAction: async () => {
+        // Page 1 MUST already have streamed to onStdout before user presses Enter/Space/b/q!
+        expect(streamedChunks.length).toBeGreaterThan(0);
+        return actions.shift() ?? "quit";
+      }
+    });
+
+    // 1. ls -l year & -T YYYY-MM-DD-HH:MM:SS.TZ
+    const lsYear = await session.execute("TZ=UTC ls -l ~/scenarios");
+    expect(lsYear.stdout).toMatch(/Nov\s+24\s+2026\s+12:34/);
+
+    const lsFull = await session.execute("TZ=UTC ls -T ~/scenarios");
+    expect(lsFull.stdout).toContain("2026-11-24-12:34:56.UTC");
+
+    // 2. ls -O & ls -v
+    const lsStats = await session.execute("ls -lh -O plays,votes,flags ~/scenarios");
+    expect(lsStats.stdout).toContain("PLAYS");
+    expect(lsStats.stdout).toContain("VOTES");
+    expect(lsStats.stdout).toContain("FLAGS");
+    expect(lsStats.stdout).toContain("1.3Kp");
+    expect(lsStats.stdout).toContain("42v");
+    expect(lsStats.stdout).toContain("+scr,3p");
+
+    const lsVerbose = await session.execute("ls -v ~/scenarios");
+    expect(lsVerbose.stdout).toContain("SAVES");
+    expect(lsVerbose.stdout).toContain("CMTS");
+    expect(lsVerbose.stdout).toContain("RATE");
+    expect(lsVerbose.stdout).toContain("Mature");
+    expect(lsVerbose.stdout).toContain("cyberpunk,noir");
+
+    // 3. Streaming more / less with live onStdout
+    const longInput = Array.from({ length: 15 }, (_, idx) => `line-${idx + 1}`).join("\n") + "\n";
+    const moreRes = await session.execute("less", {
+      stdin: longInput,
+      onStdout: (chunk) => streamedChunks.push(chunk)
+    });
+    expect(moreRes.exitCode).toBe(0);
+    // Page 1 (lines 1-5), Enter (+line-6), Space (lines 7-11), Back (re-emits lines 2-6), Quit
+    expect(streamedChunks[0]).toContain("line-1");
+    expect(streamedChunks[0]).toContain("line-5");
+    expect(streamedChunks[1]).toBe("line-6\n");
+    expect(streamedChunks[2]).toContain("line-7");
+    expect(streamedChunks[3]).toContain("line-2");
+
+    // 4. /etc & ~/.bashrc, alias, unalias, source, and persistence across sessions
+    expect((await session.execute("ls /etc")).stdout).toContain("bashrc");
+    expect((await session.execute("ls ~")).stdout).not.toContain(".bashrc");
+    expect((await session.execute("ls -la ~")).stdout).toContain(".bashrc");
+
+    await session.loadStartupFiles();
+    expect(session.aliases.get("ll")).toBe("ls -l");
+    expect((await session.execute("ll ~/scenarios")).stdout).toContain("Cyber_Sprawl");
+
+    // Self-referential alias safety
+    await session.execute("alias ls='ls -h'");
+    const selfAliasLs = await session.execute("ls -l ~/scenarios");
+    expect(selfAliasLs.exitCode).toBe(0);
+    expect(selfAliasLs.stdout).toContain("1.3Kp");
+
+    // Custom ~/.bashrc persists to a brand new session sharing persistence
+    await session.execute('echo "alias lv=\'ls -v\'" >> ~/.bashrc');
+    await session.execute("source ~/.bashrc");
+    expect(session.aliases.get("lv")).toBe("ls -v");
+
+    const vfs2 = new SchemanixVFS();
+    vfs2.mount("/", new AidDriver({ transport }));
+    const session2 = new ShellSession({
+      vfs: vfs2,
+      user: "viosca",
+      home: "/home/viosca",
+      cwd: "/home/viosca",
+      color: false,
+      persistence
+    });
+    await session2.loadStartupFiles();
+    expect(session2.aliases.get("lv")).toBe("ls -v");
+
+    expect((await session2.execute("unalias lv")).exitCode).toBe(0);
+    expect(session2.aliases.has("lv")).toBe(false);
   });
 });

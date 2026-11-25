@@ -5,7 +5,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { SchemanixVFS } from "@schemanix/core";
 import { AidDriver } from "@schemanix/driver-aid";
-import { ShellSession, parsePosixFlags, type BatchProgressEvent } from "@schemanix/shell";
+import { ShellSession, parsePosixFlags, type BatchProgressEvent, type KeyValuePersistence, type PagerAction } from "@schemanix/shell";
 import { createAidClient, loadCliEnv } from "./auth.js";
 import { NodeLocalFsDriver } from "./local-fs-driver.js";
 
@@ -27,6 +27,7 @@ export interface CreateCliSessionOptions {
   localDir?: string;
   mountLocal?: boolean;
   color?: boolean;
+  persistence?: KeyValuePersistence;
   onProgress?: (event: BatchProgressEvent) => void;
   confirm?: (promptText: string, signal?: AbortSignal) => Promise<boolean>;
   openEditor?: (
@@ -34,6 +35,54 @@ export interface CreateCliSessionOptions {
     initialContent: string,
     signal?: AbortSignal
   ) => Promise<string | null>;
+}
+
+export function createCliFilePersistence(
+  filePath = path.join(os.homedir(), ".schemanix", "storage.json")
+): KeyValuePersistence {
+  const memory = new Map<string, string>();
+  const loadMap = (): Record<string, string> => {
+    try {
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+        const out: Record<string, string> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === "string") out[k] = v;
+        }
+        return out;
+      }
+    } catch {
+      // Ignore corrupt CLI storage file
+    }
+    return {};
+  };
+  const saveMap = (data: Record<string, string>): void => {
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+    } catch {
+      // Ignore disk write failure
+    }
+  };
+  return {
+    getItem(key: string): string | null {
+      const disk = loadMap();
+      if (key in disk) return disk[key];
+      return memory.get(key) ?? null;
+    },
+    setItem(key: string, value: string): void {
+      memory.set(key, value);
+      const disk = loadMap();
+      disk[key] = value;
+      saveMap(disk);
+    },
+    removeItem(key: string): void {
+      memory.delete(key);
+      const disk = loadMap();
+      delete disk[key];
+      saveMap(disk);
+    }
+  };
 }
 
 export function createDefaultProgressReporter(
@@ -70,10 +119,13 @@ export function createCliSession(options: CreateCliSessionOptions = {}): ShellSe
     vfs.mount("/local", new NodeLocalFsDriver({ rootDir: localRoot }));
   }
 
+  const persistence = options.persistence ?? createCliFilePersistence();
+
   return new ShellSession({
     vfs,
     user: process.env.USER || process.env.USERNAME || "schemanix",
     color: options.color ?? Boolean(process.stdout.isTTY),
+    persistence,
     onProgress: options.onProgress ?? createDefaultProgressReporter(),
     getTerminalSize: () => ({
       cols: process.stdout.columns || 80,
@@ -177,6 +229,7 @@ export async function runCli(
     } catch {
       // Keep default '/' if auth token or user query is unavailable
     }
+    await session.loadStartupFiles();
   }
 
   const oneShot =
@@ -280,6 +333,53 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
       }
     });
 
+    const readCliPagerAction = (promptText: string, signal?: AbortSignal): Promise<PagerAction> => {
+      if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== "function" || signal?.aborted) {
+        return Promise.resolve("page");
+      }
+      return new Promise<PagerAction>((resolveAction) => {
+        isModalBusy = true;
+        const wasRaw = Boolean(process.stdin.isRaw);
+        rl.pause();
+        process.stdin.setRawMode(true);
+        process.stdout.write(`\x1b[7m${promptText}\x1b[0m`);
+
+        const cleanup = () => {
+          process.stdin.removeListener("data", onData);
+          if (signal) signal.removeEventListener("abort", onAbort);
+          process.stdin.setRawMode(wasRaw);
+          process.stdout.write("\r\x1b[2K");
+          rl.resume();
+          isModalBusy = false;
+        };
+
+        const finish = (action: PagerAction) => {
+          cleanup();
+          resolveAction(action);
+        };
+
+        const onAbort = () => finish("quit");
+
+        const onData = (buf: Buffer) => {
+          const s = buf.toString("utf8");
+          if (s === "\r" || s === "\n" || s === "j" || s === "J") {
+            finish("line");
+          } else if (s === " " || s === "f" || s === "F") {
+            finish("page");
+          } else if (s === "b" || s === "B" || s === "k" || s === "K") {
+            finish("back");
+          } else if (s === "q" || s === "Q" || s.includes("\x03")) {
+            finish("quit");
+          }
+        };
+
+        if (signal) {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        process.stdin.on("data", onData);
+      });
+    };
+
     const interactiveSession = new ShellSession({
       vfs: session.vfs,
       cwd: session.cwd,
@@ -292,6 +392,7 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
         cols: process.stdout.columns || 80,
         rows: process.stdout.rows || 24
       }),
+      readPagerAction: process.stdin.isTTY ? readCliPagerAction : undefined,
       confirm: (promptText: string) =>
         new Promise<boolean>((resolveConfirm) => {
           isModalBusy = true;
@@ -310,6 +411,10 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
           initialContent
         )
     });
+
+    for (const [k, v] of session.aliases.entries()) {
+      interactiveSession.aliases.set(k, v);
+    }
 
     rl.on("SIGINT", () => {
       if (isRunningCommand && activeController) {
@@ -335,9 +440,11 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
         isRunningCommand = true;
         activeController = new AbortController();
         try {
-          const res = await interactiveSession.execute(trimmed, { signal: activeController.signal });
-          if (res.stdout) process.stdout.write(res.stdout);
-          if (res.stderr) process.stderr.write(res.stderr);
+          await interactiveSession.execute(trimmed, {
+            signal: activeController.signal,
+            onStdout: (chunk) => process.stdout.write(chunk),
+            onStderr: (chunk) => process.stderr.write(chunk)
+          });
         } finally {
           isRunningCommand = false;
           activeController = null;
