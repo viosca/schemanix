@@ -1,5 +1,6 @@
 import { InodeCache } from "./cache.js";
 import { dirname, joinPath, normalizePath, splitPath } from "./path.js";
+import { TokenBucketLimiter } from "./throttler.js";
 import {
   VFSError,
   type SchemanixDriver,
@@ -13,6 +14,8 @@ export interface SchemanixVFSOptions {
   cacheTtlMs?: number;
   maxCacheEntries?: number;
   maxSymlinkDepth?: number;
+  disableRateLimiting?: boolean;
+  defaultMaxConcurrent?: number;
 }
 
 export interface VFSMount {
@@ -37,6 +40,9 @@ interface ResolvedTarget {
 export class SchemanixVFS implements SchemanixFileSystem {
   readonly cache: InodeCache;
   private readonly maxSymlinkDepth: number;
+  private readonly disableRateLimiting: boolean;
+  private readonly defaultMaxConcurrent: number;
+  private readonly limiters = new WeakMap<SchemanixDriver, TokenBucketLimiter>();
   private mounts: VFSMount[] = [];
 
   constructor(options: SchemanixVFSOptions = {}) {
@@ -45,6 +51,41 @@ export class SchemanixVFS implements SchemanixFileSystem {
       maxEntries: options.maxCacheEntries ?? 1000
     });
     this.maxSymlinkDepth = options.maxSymlinkDepth ?? 16;
+    this.disableRateLimiting = Boolean(options.disableRateLimiting);
+    this.defaultMaxConcurrent = Math.max(1, Math.floor(options.defaultMaxConcurrent ?? 4));
+  }
+
+  private getDriverLimiter(driver: SchemanixDriver): TokenBucketLimiter | null {
+    if (this.disableRateLimiting) return null;
+    const rps = driver.capabilities.maxRequestsPerSecond;
+    if (typeof rps !== "number" || !Number.isFinite(rps) || rps <= 0) {
+      return null;
+    }
+    let limiter = this.limiters.get(driver);
+    if (!limiter) {
+      limiter = new TokenBucketLimiter({
+        requestsPerSecond: rps,
+        burstCapacity: Math.max(1, Math.ceil(rps)),
+        maxConcurrent: this.defaultMaxConcurrent
+      });
+      this.limiters.set(driver, limiter);
+    }
+    return limiter;
+  }
+
+  private async runMutation<T>(
+    driver: SchemanixDriver,
+    fn: () => Promise<T>,
+    signal?: AbortSignal
+  ): Promise<T> {
+    if (signal?.aborted) {
+      throw VFSError.eintr("", "EINTR: operation aborted");
+    }
+    const limiter = this.getDriverLimiter(driver);
+    if (!limiter) {
+      return fn();
+    }
+    return limiter.schedule(fn, signal);
   }
 
   mount(mountPoint: string, driver: SchemanixDriver): void {
@@ -343,7 +384,11 @@ export class SchemanixVFS implements SchemanixFileSystem {
     if (!resolved.mount) {
       throw VFSError.erofs(path);
     }
-    await resolved.mount.driver.writeFile(resolved.mount.subPath, content, signal);
+    await this.runMutation(
+      resolved.mount.driver,
+      () => resolved.mount!.driver.writeFile(resolved.mount!.subPath, content, signal),
+      signal
+    );
     this.cache.invalidatePath(path);
     this.cache.invalidatePath(resolved.virtualPath);
   }
@@ -357,7 +402,11 @@ export class SchemanixVFS implements SchemanixFileSystem {
     if (from.mount.driver !== to.mount.driver || from.mount.mountPoint !== to.mount.mountPoint) {
       throw VFSError.enotsup("cross-mount rename", oldPath);
     }
-    await from.mount.driver.rename(from.mount.subPath, to.mount.subPath, signal);
+    await this.runMutation(
+      from.mount.driver,
+      () => from.mount!.driver.rename(from.mount!.subPath, to.mount!.subPath, signal),
+      signal
+    );
     this.cache.invalidatePath(oldPath);
     this.cache.invalidatePath(newPath);
     this.cache.invalidatePath(from.virtualPath);
@@ -369,7 +418,11 @@ export class SchemanixVFS implements SchemanixFileSystem {
     if (!resolved.mount) {
       throw VFSError.enoent(path);
     }
-    await resolved.mount.driver.unlink(resolved.mount.subPath, signal);
+    await this.runMutation(
+      resolved.mount.driver,
+      () => resolved.mount!.driver.unlink(resolved.mount!.subPath, signal),
+      signal
+    );
     this.cache.invalidatePath(path);
     this.cache.invalidatePath(resolved.virtualPath);
   }
@@ -379,7 +432,11 @@ export class SchemanixVFS implements SchemanixFileSystem {
     if (!resolved.mount) {
       throw VFSError.erofs(path);
     }
-    await resolved.mount.driver.mkdir(resolved.mount.subPath, signal);
+    await this.runMutation(
+      resolved.mount.driver,
+      () => resolved.mount!.driver.mkdir(resolved.mount!.subPath, signal),
+      signal
+    );
     this.cache.invalidatePath(path);
     this.cache.invalidatePath(resolved.virtualPath);
   }
@@ -389,7 +446,11 @@ export class SchemanixVFS implements SchemanixFileSystem {
     if (!resolved.mount) {
       throw VFSError.enoent(path);
     }
-    await resolved.mount.driver.rmdir(resolved.mount.subPath, signal);
+    await this.runMutation(
+      resolved.mount.driver,
+      () => resolved.mount!.driver.rmdir(resolved.mount!.subPath, signal),
+      signal
+    );
     this.cache.invalidatePath(path);
     this.cache.invalidatePath(resolved.virtualPath);
   }
@@ -399,7 +460,11 @@ export class SchemanixVFS implements SchemanixFileSystem {
     if (!resolved.mount) {
       throw VFSError.erofs(linkPath);
     }
-    await resolved.mount.driver.symlink(target, resolved.mount.subPath, signal);
+    await this.runMutation(
+      resolved.mount.driver,
+      () => resolved.mount!.driver.symlink(target, resolved.mount!.subPath, signal),
+      signal
+    );
     this.cache.invalidatePath(linkPath);
     this.cache.invalidatePath(resolved.virtualPath);
   }

@@ -400,4 +400,55 @@ describe("@schemanix/driver-aid", () => {
     await vfs.unlink("/adventures/Old_Draft--DEL-111");
     expect(adventures.get("DEL-111").deletedAt).toBeTruthy();
   });
+
+  it("deduplicates concurrent container fetches and updates storyCards cache in place on mutations", async () => {
+    const { transport, calls } = createStatefulMockTransport();
+    const slowTransport: GraphQLTransport = {
+      async request<T>(op: string, q: string, vars?: Record<string, unknown>, sig?: AbortSignal): Promise<T> {
+        if (op === "GetGameplayAdventure" || op === "GetScenarioDetails") {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return transport.request<T>(op, q, vars, sig);
+      }
+    };
+
+    const driver = new AidDriver({ transport: slowTransport });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    // Concurrent uncached reads hit GetGameplayAdventure & GetScenarioDetails only ONCE each
+    await Promise.all([
+      vfs.readdir("/adventures/She_Chose_You--PPAY-feOMK7X/cards"),
+      vfs.readFile("/adventures/She_Chose_You--PPAY-feOMK7X/context/memory.txt"),
+      vfs.readFile("/adventures/She_Chose_You--PPAY-feOMK7X/context/authors_note.txt"),
+      vfs.readdir("/scenarios/Fantasy_Core--SCN-core1/cards"),
+      vfs.readFile("/scenarios/Fantasy_Core--SCN-core1/prompt.txt")
+    ]);
+
+    expect(calls.filter((c) => c.operationName === "GetGameplayAdventure")).toHaveLength(1);
+    expect(calls.filter((c) => c.operationName === "GetScenarioDetails")).toHaveLength(1);
+
+    // Subsequent mutations update cached storyCards in place without refetching GetGameplayAdventure
+    await Promise.all([
+      vfs.writeFile(
+        "/adventures/She_Chose_You--PPAY-feOMK7X/cards/CardOne.yaml",
+        "Title: CardOne\nType: Custom\nKeys: one\nEntry: First batch card."
+      ),
+      vfs.writeFile(
+        "/adventures/She_Chose_You--PPAY-feOMK7X/cards/CardTwo.yaml",
+        "Title: CardTwo\nType: Custom\nKeys: two\nEntry: Second batch card."
+      )
+    ]);
+    await vfs.rename(
+      "/adventures/She_Chose_You--PPAY-feOMK7X/cards/CardTwo.yaml",
+      "/adventures/She_Chose_You--PPAY-feOMK7X/cards/CardTwoRenamed.yaml"
+    );
+    await vfs.unlink("/adventures/She_Chose_You--PPAY-feOMK7X/cards/CardOne.yaml");
+
+    const listed = await vfs.readdir("/adventures/She_Chose_You--PPAY-feOMK7X/cards");
+    const names = listed.map((e) => e.name);
+    expect(names).toContain("CardTwoRenamed.yaml");
+    expect(names).not.toContain("CardOne.yaml");
+    expect(calls.filter((c) => c.operationName === "GetGameplayAdventure")).toHaveLength(1);
+  });
 });

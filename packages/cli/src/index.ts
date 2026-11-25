@@ -5,10 +5,12 @@ import path from "node:path";
 import readline from "node:readline";
 import { SchemanixVFS } from "@schemanix/core";
 import { AidDriver } from "@schemanix/driver-aid";
-import { ShellSession, parsePosixFlags } from "@schemanix/shell";
+import { ShellSession, parsePosixFlags, type BatchProgressEvent } from "@schemanix/shell";
 import { createAidClient, loadCliEnv } from "./auth.js";
+import { NodeLocalFsDriver } from "./local-fs-driver.js";
 
 export * from "./auth.js";
+export * from "./local-fs-driver.js";
 
 export const CLI_VERSION = "0.1.0";
 
@@ -22,13 +24,27 @@ export interface CreateCliSessionOptions {
   token?: string;
   endpoint?: string;
   activeAdventureShortId?: string;
+  localDir?: string;
+  mountLocal?: boolean;
   color?: boolean;
+  onProgress?: (event: BatchProgressEvent) => void;
   confirm?: (promptText: string, signal?: AbortSignal) => Promise<boolean>;
   openEditor?: (
     filePath: string,
     initialContent: string,
     signal?: AbortSignal
   ) => Promise<string | null>;
+}
+
+export function createDefaultProgressReporter(
+  writeErr: (text: string) => void = (t) => process.stderr.write(t),
+  isTTY = Boolean(process.stderr.isTTY)
+): (event: BatchProgressEvent) => void {
+  return (event: BatchProgressEvent) => {
+    if (!isTTY) return;
+    const prefix = `\r\x1b[2K[${event.operation}] ${event.completed}/${event.total} ${event.currentPath}`;
+    writeErr(event.completed >= event.total ? `${prefix}\n` : prefix);
+  };
 }
 
 export function createCliSession(options: CreateCliSessionOptions = {}): ShellSession {
@@ -49,11 +65,16 @@ export function createCliSession(options: CreateCliSessionOptions = {}): ShellSe
 
   const vfs = new SchemanixVFS();
   vfs.mount("/", driver);
+  if (options.mountLocal !== false) {
+    const localRoot = path.resolve(options.localDir || process.cwd());
+    vfs.mount("/local", new NodeLocalFsDriver({ rootDir: localRoot }));
+  }
 
   return new ShellSession({
     vfs,
     user: process.env.USER || process.env.USERNAME || "schemanix",
     color: options.color ?? Boolean(process.stdout.isTTY),
+    onProgress: options.onProgress ?? createDefaultProgressReporter(),
     confirm: options.confirm,
     openEditor: options.openEditor
   });
@@ -66,6 +87,8 @@ function getHelpText(): string {
     "Usage: snx [options] [command...]",
     "  -c, --command <cmd>     Execute command string and exit",
     "  -a, --adventure <id>    Override /adventures/active shortId",
+    "  -l, --local <dir>       Mount host directory at /local (default: cwd)",
+    "      --no-local          Disable /local host directory mount",
     "      --endpoint <url>    Custom GraphQL endpoint",
     "      --token <jwt>       Explicit Firebase/Bearer token",
     "      --no-color          Disable ANSI color output",
@@ -93,6 +116,8 @@ export async function runCli(
     "help|h": false,
     "command|c=s": "",
     "adventure|a=s": "",
+    "local|l=s": "",
+    "no-local": false,
     "endpoint=s": "",
     "token=s": "",
     "no-color": false
@@ -126,6 +151,8 @@ export async function runCli(
       token: (parsed.flags.token as string) || undefined,
       endpoint: (parsed.flags.endpoint as string) || undefined,
       activeAdventureShortId: (parsed.flags.adventure as string) || undefined,
+      localDir: (parsed.flags.local as string) || undefined,
+      mountLocal: !parsed.flags["no-local"],
       color: useColor
     });
 
@@ -237,6 +264,7 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
       home: session.env.HOME,
       env: session.env,
       color: Boolean(process.stdout.isTTY),
+      onProgress: createDefaultProgressReporter(),
       confirm: (promptText: string) =>
         new Promise<boolean>((resolveConfirm) => {
           isModalBusy = true;

@@ -1,7 +1,112 @@
 import { describe, expect, it } from "vitest";
-import { SchemanixVFS, type GraphQLTransport } from "@schemanix/core";
+import {
+  SchemanixVFS,
+  VFSError,
+  dirname,
+  normalizePath,
+  splitPath,
+  type GraphQLTransport,
+  type SchemanixDriver,
+  type VFSDirEntry,
+  type VFSEncoding,
+  type VFSStat
+} from "@schemanix/core";
 import { AidDriver, parseStoryCardYaml } from "@schemanix/driver-aid";
-import { ShellSession, UnbashParser, matchGlob, parsePosixFlags } from "@schemanix/shell";
+import {
+  ShellSession,
+  UnbashParser,
+  matchGlob,
+  parsePosixFlags,
+  type ArchiveDownloadPayload,
+  type BatchProgressEvent
+} from "@schemanix/shell";
+
+class MemoryHostDriver implements SchemanixDriver {
+  readonly id = "local-mem";
+  readonly name = "Memory Host Driver";
+  readonly capabilities = { readOnly: false, supportsRename: true, supportsSymlinks: false, supportsMkdir: true };
+  private readonly nodes = new Map<string, { kind: "dir" } | { kind: "file"; content: string }>([
+    ["/", { kind: "dir" }]
+  ]);
+
+  async stat(path: string): Promise<VFSStat> {
+    const norm = normalizePath(path);
+    const node = this.nodes.get(norm);
+    if (!node) throw VFSError.enoent(path);
+    return node.kind === "dir"
+      ? { type: "directory", size: 0, mtime: new Date(0) }
+      : { type: "file", size: new TextEncoder().encode(node.content).length, mtime: new Date(0) };
+  }
+  async lstat(path: string): Promise<VFSStat> {
+    return this.stat(path);
+  }
+  async readdir(path: string): Promise<VFSDirEntry[]> {
+    const norm = normalizePath(path);
+    const node = this.nodes.get(norm);
+    if (!node) throw VFSError.enoent(path);
+    if (node.kind !== "dir") throw VFSError.enotdir(path);
+    const prefix = norm === "/" ? "/" : `${norm}/`;
+    const out: VFSDirEntry[] = [];
+    for (const [k, v] of this.nodes.entries()) {
+      if (k === "/" || !k.startsWith(prefix)) continue;
+      const rest = k.slice(prefix.length);
+      if (!rest || rest.includes("/")) continue;
+      out.push({ name: rest, type: v.kind === "dir" ? "directory" : "file" });
+    }
+    return out;
+  }
+  async readFile(path: string, encoding: VFSEncoding = "utf-8"): Promise<string | Uint8Array> {
+    const node = this.nodes.get(normalizePath(path));
+    if (!node) throw VFSError.enoent(path);
+    if (node.kind === "dir") throw VFSError.eisdir(path);
+    return encoding === "binary" ? new TextEncoder().encode(node.content) : node.content;
+  }
+  async readlink(linkPath: string): Promise<string> {
+    throw VFSError.enotsup("readlink", linkPath);
+  }
+  async writeFile(path: string, content: string | Uint8Array): Promise<void> {
+    const norm = normalizePath(path);
+    let cur = "/";
+    for (const seg of splitPath(dirname(norm))) {
+      cur = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
+      if (!this.nodes.has(cur)) this.nodes.set(cur, { kind: "dir" });
+    }
+    const text = typeof content === "string" ? content : new TextDecoder().decode(content);
+    this.nodes.set(norm, { kind: "file", content: text });
+  }
+  async rename(oldPath: string, newPath: string): Promise<void> {
+    const oldNorm = normalizePath(oldPath);
+    const node = this.nodes.get(oldNorm);
+    if (!node) throw VFSError.enoent(oldPath);
+    this.nodes.delete(oldNorm);
+    this.nodes.set(normalizePath(newPath), node);
+  }
+  async unlink(path: string): Promise<void> {
+    const norm = normalizePath(path);
+    if (!this.nodes.has(norm)) throw VFSError.enoent(path);
+    this.nodes.delete(norm);
+  }
+  async mkdir(path: string): Promise<void> {
+    const norm = normalizePath(path);
+    if (this.nodes.has(norm)) throw VFSError.eexist(path);
+    if (!this.nodes.has(dirname(norm))) throw VFSError.enoent(path);
+    this.nodes.set(norm, { kind: "dir" });
+  }
+  async rmdir(path: string): Promise<void> {
+    const norm = normalizePath(path);
+    const node = this.nodes.get(norm);
+    if (!node) throw VFSError.enoent(path);
+    if (node.kind !== "dir") throw VFSError.enotdir(path);
+    const prefix = `${norm}/`;
+    for (const k of this.nodes.keys()) {
+      if (k.startsWith(prefix)) throw VFSError.eexist(path);
+    }
+    this.nodes.delete(norm);
+  }
+  async symlink(_target: string, linkPath: string): Promise<void> {
+    throw VFSError.enotsup("symlink", linkPath);
+  }
+}
 
 function createTestSession(options: {
   confirm?: (promptText: string) => Promise<boolean>;
@@ -283,5 +388,66 @@ describe("@schemanix/shell", () => {
     const editRes = await session.execute("nano context/authors_note.txt");
     expect(editRes.exitCode).toBe(0);
     expect((await session.execute("cat context/authors_note.txt")).stdout).toContain("Remember Case.");
+  });
+
+  it("supports mkdir, rmdir, concurrent cp/scp to /local, export/import archives, and AbortSignal", async () => {
+    const base = createTestSession();
+    const localDriver = new MemoryHostDriver();
+    (base.vfs as SchemanixVFS).mount("/local", localDriver);
+
+    const progressEvents: BatchProgressEvent[] = [];
+    const downloads: ArchiveDownloadPayload[] = [];
+    const session = new ShellSession({
+      vfs: base.vfs,
+      user: "viosca",
+      color: false,
+      onProgress: (ev) => progressEvents.push(ev),
+      onDownloadArchive: (payload) => {
+        downloads.push(payload);
+      }
+    });
+
+    // mkdir & rmdir
+    expect((await session.execute("mkdir -p /local/nested/temp")).exitCode).toBe(0);
+    expect((await session.execute("rmdir /local/nested/temp /local/nested")).exitCode).toBe(0);
+
+    // Concurrent cp -r from /adventures/active/cards/ to /local/backup/
+    const cpRes = await session.execute("cp -r /adventures/active/cards/Molly.yaml /adventures/active/cards/Chiba_Clinic.yaml /local/backup/");
+    expect(cpRes.exitCode).toBe(0);
+    expect(cpRes.stdout).toContain("Copied 2 files");
+    expect(progressEvents.some((e) => e.operation === "cp" && e.completed === 2 && e.total === 2)).toBe(true);
+    expect((await session.execute("cat /local/backup/Molly.yaml")).stdout).toContain("Molly");
+
+    // scp with local:/ normalization
+    const scpOut = await session.execute("scp /local/backup/Molly.yaml local:/staged/Molly_Staged.yaml");
+    expect(scpOut.exitCode).toBe(0);
+    const scpIn = await session.execute("scp local:/staged/Molly_Staged.yaml /adventures/active/cards/Molly_Restored.yaml");
+    expect(scpIn.exitCode).toBe(0);
+    expect((await session.execute("cat /adventures/active/cards/Molly_Restored.yaml")).stdout).toContain("Molly_Restored");
+
+    // export -f json to file AND browser download hook when dest is omitted
+    const expFile = await session.execute("export -f json /local/backup /local/cards.json");
+    expect(expFile.exitCode).toBe(0);
+    const bundleJson = JSON.parse((await session.execute("cat /local/cards.json")).stdout);
+    expect(bundleJson.schemanixArchive).toBe(1);
+    expect(bundleJson.files.length).toBeGreaterThanOrEqual(2);
+
+    const expDownload = await session.execute("export /local/backup");
+    expect(expDownload.exitCode).toBe(0);
+    expect(downloads).toHaveLength(1);
+    expect(downloads[0].filename).toBe("backup.json");
+
+    // import JSON bundle back into a new directory
+    const impRes = await session.execute("import /local/cards.json /local/unpacked/");
+    expect(impRes.exitCode).toBe(0);
+    expect((await session.execute("ls /local/unpacked")).stdout).toContain("Molly.yaml");
+
+    // AbortSignal cancellation
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await session.execute("cp /local/backup/Molly.yaml /local/aborted.yaml", {
+      signal: controller.signal
+    });
+    expect(aborted.exitCode).toBe(130);
   });
 });

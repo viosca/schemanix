@@ -95,11 +95,11 @@ Session 4: Xterm.js Scoped Browser Modal & AID-QoL-Tool Integration
 ### Session 3: Rate Limiter, Bulk Operations & `/local` Host Sync
 *Goal: High-productivity batch workflows: cross-adventure lore cloning, local backups, and script deployment.*
 
-- [ ] **Milestone 3.1: Token-Bucket Rate Limiter & Progress Reporting (`@schemanix/core`)**
+- [x] **Milestone 3.1: Token-Bucket Rate Limiter & Progress Reporting (`@schemanix/core`)**
   - Implement concurrency-limited token-bucket queue for mutating driver calls with `Ctrl+C` cancellation and live terminal progress indicators.
-- [ ] **Milestone 3.2: Cross-Adventure & Scenario Cloning (`cp -r`)**
+- [x] **Milestone 3.2: Cross-Adventure & Scenario Cloning (`cp -r`)**
   - Support batch copying cards across scenarios and adventures (`cp /scenarios/Fantasy_Core/cards/*.yaml /adventures/active/cards/`).
-- [ ] **Milestone 3.3: Host `/local` Mount & Import/Export**
+- [x] **Milestone 3.3: Host `/local` Mount & Import/Export**
   - In `@schemanix/cli`: Implement `NodeLocalFsDriver` mounted at `/local` so `cp -r /adventures/active/cards/* /local/backup/` syncs directly with host disk.
   - In `@schemanix/web`: Implement `BrowserLocalFsDriver` using Chromium's `showDirectoryPicker()` (with `.zip`/`.yaml` download & drag-and-drop upload fallback) plus convenience `export` / `import` commands.
 

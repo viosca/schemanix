@@ -3,6 +3,19 @@ import { createDefaultBuiltins } from "./builtins.js";
 import { expandCommandWords, expandStringValue } from "./expand.js";
 import { defaultShellParser, type ShellCommand, type ShellParser } from "./index.js";
 
+export interface BatchProgressEvent {
+  operation: "cp" | "scp" | "export" | "import";
+  completed: number;
+  total: number;
+  currentPath: string;
+}
+
+export interface ArchiveDownloadPayload {
+  filename: string;
+  content: string | Uint8Array;
+  mimeType: string;
+}
+
 export interface ShellSessionOptions {
   vfs: SchemanixFileSystem;
   cwd?: string;
@@ -12,6 +25,8 @@ export interface ShellSessionOptions {
   parser?: ShellParser;
   color?: boolean;
   onClear?: () => void;
+  onProgress?: (event: BatchProgressEvent) => void;
+  onDownloadArchive?: (payload: ArchiveDownloadPayload) => void | Promise<void>;
   confirm?: (promptText: string, signal?: AbortSignal) => Promise<boolean>;
   openEditor?: (
     filePath: string,
@@ -60,6 +75,10 @@ export class ShellSession {
   private readonly parser: ShellParser;
   private readonly colorDefault: boolean;
   private readonly onClear?: () => void;
+  private readonly onProgressHook?: (event: BatchProgressEvent) => void;
+  private readonly onDownloadArchiveHook?: (
+    payload: ArchiveDownloadPayload
+  ) => void | Promise<void>;
   private readonly confirmHook?: (promptText: string, signal?: AbortSignal) => Promise<boolean>;
   private readonly openEditorHook?: (
     filePath: string,
@@ -76,6 +95,8 @@ export class ShellSession {
     this.parser = options.parser ?? defaultShellParser;
     this.colorDefault = options.color ?? false;
     this.onClear = options.onClear;
+    this.onProgressHook = options.onProgress;
+    this.onDownloadArchiveHook = options.onDownloadArchive;
     this.confirmHook = options.confirm;
     this.openEditorHook = options.openEditor;
 
@@ -92,6 +113,20 @@ export class ShellSession {
 
   get hasEditor(): boolean {
     return typeof this.openEditorHook === "function";
+  }
+
+  get hasDownloadArchive(): boolean {
+    return typeof this.onDownloadArchiveHook === "function";
+  }
+
+  reportProgress(event: BatchProgressEvent): void {
+    this.onProgressHook?.(event);
+  }
+
+  async triggerDownloadArchive(payload: ArchiveDownloadPayload): Promise<boolean> {
+    if (!this.onDownloadArchiveHook) return false;
+    await this.onDownloadArchiveHook(payload);
+    return true;
   }
 
   registerCommand(name: string, handler: ShellCommandHandler): void {

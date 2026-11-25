@@ -1,8 +1,17 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { SchemanixVFS, type GraphQLTransport } from "@schemanix/core";
 import { AidDriver } from "@schemanix/driver-aid";
 import { ShellSession } from "@schemanix/shell";
-import { CLI_VERSION, runCli } from "@schemanix/cli";
+import {
+  CLI_VERSION,
+  NodeLocalFsDriver,
+  createCliSession,
+  createDefaultProgressReporter,
+  runCli
+} from "@schemanix/cli";
 
 function createMockSession(): ShellSession {
   const transport: GraphQLTransport = {
@@ -65,5 +74,78 @@ describe("@schemanix/cli", () => {
     expect(res.stdout).toContain("scenarios");
     expect(res.stdout).toContain("user");
     expect(err).toEqual([]);
+  });
+
+  it("provides sandboxed NodeLocalFsDriver host operations and blocks path escapes", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "schemanix-local-"));
+    try {
+      const driver = new NodeLocalFsDriver({ rootDir: tmpRoot });
+
+      await driver.mkdir("/backup");
+      await driver.writeFile("/backup/note.yaml", "title: HostNote\n");
+      expect(await driver.readFile("/backup/note.yaml", "utf-8")).toBe("title: HostNote\n");
+
+      const entries = await driver.readdir("/backup");
+      expect(entries.map((e) => e.name)).toEqual(["note.yaml"]);
+
+      await driver.rename("/backup/note.yaml", "/backup/renamed.yaml");
+      expect(await driver.stat("/backup/renamed.yaml")).toMatchObject({ type: "file" });
+
+      // Block directory traversal outside sandbox root
+      await expect(driver.readFile("/../outside.txt")).rejects.toMatchObject({ code: "EACCES" });
+      await expect(driver.writeFile("/../../escape.txt", "bad")).rejects.toMatchObject({
+        code: "EACCES"
+      });
+
+      await expect(driver.symlink("../../escape.yaml", "/backup/badlink.yaml")).rejects.toMatchObject({
+        code: "EACCES"
+      });
+
+      // OS symlink check (skip gently if Windows lacks Developer Mode privileges)
+      try {
+        await driver.symlink("/backup/renamed.yaml", "/backup/link.yaml");
+        expect(await driver.readlink("/backup/link.yaml")).toBe("/backup/renamed.yaml");
+        expect(await driver.readFile("/backup/link.yaml", "utf-8")).toBe("title: HostNote\n");
+        await driver.unlink("/backup/link.yaml");
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        if (code !== "EPERM" && code !== "EACCES") {
+          throw err;
+        }
+      }
+
+      await driver.unlink("/backup/renamed.yaml");
+      await driver.rmdir("/backup");
+      await expect(driver.stat("/backup")).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("mounts /local in createCliSession with --local and formats TTY progress", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "schemanix-cli-local-"));
+    try {
+      fs.writeFileSync(path.join(tmpRoot, "local.txt"), "hello-host\n", "utf8");
+      const progressLines: string[] = [];
+      const report = createDefaultProgressReporter((line) => progressLines.push(line), true);
+
+      const session = createCliSession({
+        token: "test-token",
+        localDir: tmpRoot,
+        onProgress: report
+      });
+
+      const lsRes = await session.execute("ls /local");
+      expect(lsRes.exitCode).toBe(0);
+      expect(lsRes.stdout).toContain("local.txt");
+
+      report({ operation: "scp", completed: 1, total: 2, currentPath: "/local/a.yaml" });
+      report({ operation: "scp", completed: 2, total: 2, currentPath: "/local/b.yaml" });
+      expect(progressLines).toHaveLength(2);
+      expect(progressLines[0]).toContain("[scp] 1/2 /local/a.yaml");
+      expect(progressLines[1].endsWith("\n")).toBe(true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

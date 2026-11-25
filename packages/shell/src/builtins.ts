@@ -1,13 +1,16 @@
 import {
   VFSError,
   basename,
+  dirname,
   joinPath,
   normalizePath,
   resolvePath,
+  splitPath,
+  type SchemanixFileSystem,
   type VFSDirEntry
 } from "@schemanix/core";
 import { parsePosixFlags } from "./index.js";
-import type { ShellCommandContext, ShellCommandHandler } from "./session.js";
+import type { BatchProgressEvent, ShellCommandContext, ShellCommandHandler } from "./session.js";
 
 function formatSize(bytes: number, human: boolean): string {
   if (!human) return String(bytes);
@@ -457,15 +460,275 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
       if (lines.length > 0) ctx.writeOut(lines.join("\n") + "\n");
       return 0;
     }
-    for (const arg of args) {
-      const eq = arg.indexOf("=");
-      if (eq > 0) {
+
+    const isAllEnvAssignments = args.every((arg) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg));
+    if (isAllEnvAssignments) {
+      for (const arg of args) {
+        const eq = arg.indexOf("=");
         const key = arg.slice(0, eq);
         const val = arg.slice(eq + 1);
         ctx.session.env[key] = val;
       }
+      return 0;
     }
-    return 0;
+
+    const parsed = parsePosixFlags(args, {
+      "format|f=s": ""
+    });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`export: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    if (parsed.operands.length < 1 || parsed.operands.length > 2) {
+      ctx.writeErr("export: usage: export [-f json] <src> [dest]\n");
+      return 1;
+    }
+
+    const srcArg = parsed.operands[0];
+    const destArg = parsed.operands[1] ? normalizeScpTarget(parsed.operands[1]) : undefined;
+    const resolvedSrc = resolvePath(ctx.session.cwd, normalizeScpTarget(srcArg), ctx.session.env.HOME);
+    const resolvedDest = destArg ? resolvePath(ctx.session.cwd, destArg, ctx.session.env.HOME) : undefined;
+    const formatFlag = String(parsed.flags.format || "").toLowerCase();
+    const wantsJson =
+      formatFlag === "json" ||
+      !resolvedDest ||
+      resolvedDest.toLowerCase().endsWith(".json");
+
+    if (formatFlag && formatFlag !== "json" && formatFlag !== "dir") {
+      ctx.writeErr(`export: unsupported format '${formatFlag}' (expected 'json' or 'dir')\n`);
+      return 2;
+    }
+
+    try {
+      const files = await collectExportFiles(ctx.session.vfs, resolvedSrc, ctx.signal);
+      if (!wantsJson && resolvedDest) {
+        await ensureDirRecursive(ctx.session.vfs, resolvedDest, ctx.signal);
+        const dirs = new Set<string>();
+        const jobs: BatchFileJob[] = files.map((f) => {
+          const dstPath = joinPath(resolvedDest, f.relPath);
+          dirs.add(dirname(dstPath));
+          return {
+            srcPath: f.absPath,
+            dstPath,
+            relLabel: f.relPath
+          };
+        });
+        for (const d of dirs) {
+          await ensureDirRecursive(ctx.session.vfs, d, ctx.signal);
+        }
+        await runBatchFileJobs(jobs, "export", ctx);
+        ctx.writeOut(`[+] Exported ${files.length} file${files.length === 1 ? "" : "s"} to ${destArg}.\n`);
+        return 0;
+      }
+
+      const exportedEntries: Array<{ path: string; content: string }> = [];
+      for (let i = 0; i < files.length; i++) {
+        if (ctx.signal?.aborted) throw VFSError.eintr(resolvedSrc);
+        const f = files[i];
+        const raw = await ctx.session.vfs.readFile(f.absPath, "utf-8", ctx.signal);
+        const content = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
+        exportedEntries.push({ path: f.relPath, content });
+        ctx.session.reportProgress({
+          operation: "export",
+          completed: i + 1,
+          total: files.length,
+          currentPath: f.absPath
+        });
+      }
+
+      const archiveText =
+        JSON.stringify(
+          {
+            schemanixArchive: 1,
+            format: "json",
+            exportedAt: new Date().toISOString(),
+            root: resolvedSrc,
+            files: exportedEntries
+          },
+          null,
+          2
+        ) + "\n";
+
+      if (resolvedDest) {
+        await ensureDirRecursive(ctx.session.vfs, dirname(resolvedDest), ctx.signal);
+        await ctx.session.vfs.writeFile(resolvedDest, archiveText, ctx.signal);
+        ctx.writeOut(
+          `[+] Exported ${exportedEntries.length} file${exportedEntries.length === 1 ? "" : "s"} to ${destArg}.\n`
+        );
+        return 0;
+      }
+
+      const fileName = `${basename(resolvedSrc) || "schemanix-export"}.json`;
+      if (
+        await ctx.session.triggerDownloadArchive({
+          filename: fileName,
+          content: archiveText,
+          mimeType: "application/json"
+        })
+      ) {
+        ctx.writeOut(
+          `[+] Prepared download '${fileName}' (${exportedEntries.length} file${exportedEntries.length === 1 ? "" : "s"}).\n`
+        );
+        return 0;
+      }
+
+      ctx.writeOut(archiveText);
+      return 0;
+    } catch (err) {
+      ctx.writeErr(`export: ${srcArg}: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
+  });
+
+  map.set("import", async (args, ctx) => {
+    if (args.length < 1 || args.length > 2) {
+      ctx.writeErr("import: usage: import <src> [dest]\n");
+      return 1;
+    }
+
+    const srcArg = args[0];
+    const destArg = args[1] ? normalizeScpTarget(args[1]) : ctx.session.cwd;
+    const resolvedSrc = resolvePath(ctx.session.cwd, normalizeScpTarget(srcArg), ctx.session.env.HOME);
+    const resolvedDest = resolvePath(ctx.session.cwd, destArg, ctx.session.env.HOME);
+
+    try {
+      const st = await ctx.session.vfs.stat(resolvedSrc, ctx.signal);
+      if (st.type === "directory") {
+        const files = await collectExportFiles(ctx.session.vfs, resolvedSrc, ctx.signal);
+        const jobs: BatchFileJob[] = files.map((f) => ({
+          srcPath: f.absPath,
+          dstPath: joinPath(resolvedDest, f.relPath),
+          relLabel: f.relPath
+        }));
+        const dirs = new Set<string>();
+        for (const job of jobs) {
+          dirs.add(dirname(job.dstPath));
+        }
+        for (const d of dirs) {
+          await ensureDirRecursive(ctx.session.vfs, d, ctx.signal);
+        }
+        await runBatchFileJobs(jobs, "import", ctx);
+        ctx.writeOut(`[+] Imported ${jobs.length} file${jobs.length === 1 ? "" : "s"} into ${destArg}.\n`);
+        return 0;
+      }
+
+      const raw = await ctx.session.vfs.readFile(resolvedSrc, "utf-8", ctx.signal);
+      const text = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
+
+      let parsedArchive: { schemanixArchive?: unknown; files?: Array<{ path?: unknown; content?: unknown }> } | null =
+        null;
+      if (resolvedSrc.toLowerCase().endsWith(".json") || text.trimStart().startsWith("{")) {
+        try {
+          const candidate = JSON.parse(text) as {
+            schemanixArchive?: unknown;
+            files?: Array<{ path?: unknown; content?: unknown }>;
+          };
+          if (candidate && candidate.schemanixArchive === 1 && Array.isArray(candidate.files)) {
+            parsedArchive = candidate;
+          }
+        } catch {
+          parsedArchive = null;
+        }
+      }
+
+      if (parsedArchive && parsedArchive.files) {
+        const writeJobs: Array<{ dstPath: string; content: string }> = [];
+        for (const item of parsedArchive.files) {
+          if (typeof item?.path !== "string" || typeof item?.content !== "string") {
+            throw VFSError.einval(resolvedSrc, "EINVAL: invalid archive entry");
+          }
+          const cleanRel = sanitizeArchiveRelativePath(item.path);
+          writeJobs.push({
+            dstPath: joinPath(resolvedDest, cleanRel),
+            content: item.content
+          });
+        }
+
+        const dirs = new Set<string>();
+        for (const j of writeJobs) dirs.add(dirname(j.dstPath));
+        for (const d of dirs) await ensureDirRecursive(ctx.session.vfs, d, ctx.signal);
+
+        await runBatchWriteJobs(writeJobs, "import", ctx);
+        ctx.writeOut(
+          `[+] Imported ${writeJobs.length} file${writeJobs.length === 1 ? "" : "s"} from ${srcArg}.\n`
+        );
+        return 0;
+      }
+
+      let targetFile = resolvedDest;
+      try {
+        const dstStat = await ctx.session.vfs.stat(resolvedDest, ctx.signal);
+        if (dstStat.type === "directory") {
+          targetFile = joinPath(resolvedDest, basename(resolvedSrc));
+        }
+      } catch {
+        await ensureDirRecursive(ctx.session.vfs, dirname(resolvedDest), ctx.signal);
+      }
+
+      await ctx.session.vfs.writeFile(targetFile, text, ctx.signal);
+      ctx.session.reportProgress({
+        operation: "import",
+        completed: 1,
+        total: 1,
+        currentPath: targetFile
+      });
+      ctx.writeOut(`[+] Imported 1 file into ${destArg}.\n`);
+      return 0;
+    } catch (err) {
+      ctx.writeErr(`import: ${srcArg}: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
+  });
+
+  map.set("mkdir", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {
+      "parents|p": false
+    });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`mkdir: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    if (parsed.operands.length === 0) {
+      ctx.writeErr("mkdir: missing operand\n");
+      return 1;
+    }
+
+    const parents = Boolean(parsed.flags.parents);
+    let exitCode = 0;
+
+    for (const arg of parsed.operands) {
+      const resolved = resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME);
+      try {
+        if (parents) {
+          await ensureDirRecursive(ctx.session.vfs, resolved, ctx.signal);
+        } else {
+          await ctx.session.vfs.mkdir(resolved, ctx.signal);
+        }
+      } catch (err) {
+        ctx.writeErr(`mkdir: cannot create directory '${arg}': ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
+      }
+    }
+
+    return exitCode;
+  });
+
+  map.set("rmdir", async (args, ctx) => {
+    if (args.length === 0) {
+      ctx.writeErr("rmdir: missing operand\n");
+      return 1;
+    }
+    let exitCode = 0;
+    for (const arg of args) {
+      const resolved = resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME);
+      try {
+        await ctx.session.vfs.rmdir(resolved, ctx.signal);
+      } catch (err) {
+        ctx.writeErr(`rmdir: failed to remove '${arg}': ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
+      }
+    }
+    return exitCode;
   });
 
   map.set("touch", async (args, ctx) => {
@@ -614,115 +877,300 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     return exitCode;
   });
 
-  map.set("cp", async (args, ctx) => {
-    const parsed = parsePosixFlags(args, {
-      "recursive|r": false,
-      "dereference-recursive|R": false
-    });
+const BATCH_COPY_CONCURRENCY = 4;
+const batchTextDecoder = new TextDecoder();
 
-    if (parsed.errors.length > 0) {
-      ctx.writeErr(`cp: ${parsed.errors.join("; ")}\n`);
-      return 2;
-    }
+interface BatchFileJob {
+  srcPath: string;
+  dstPath: string;
+  relLabel?: string;
+}
 
-    if (parsed.operands.length < 2) {
-      ctx.writeErr("cp: missing destination file operand\n");
-      return 1;
-    }
+interface ExportFileEntry {
+  absPath: string;
+  relPath: string;
+}
 
-    const recursive = Boolean(parsed.flags.recursive);
-    const derefRecursive = Boolean(parsed.flags["dereference-recursive"]);
-    const allowDir = recursive || derefRecursive;
-    const srcs = parsed.operands.slice(0, -1);
-    const destArg = parsed.operands[parsed.operands.length - 1];
-    const resolvedDest = resolvePath(ctx.session.cwd, destArg, ctx.session.env.HOME);
+function normalizeScpTarget(raw: string): string {
+  const match = raw.match(/^(?:[A-Za-z0-9_.-]+@)?local:(.*)$/i);
+  if (!match) return raw;
+  const sub = match[1].replace(/^\/+/, "");
+  return sub ? `/local/${sub}` : "/local";
+}
 
-    let destIsDir = false;
+function sanitizeArchiveRelativePath(rel: string): string {
+  const cleaned = rel.replace(/\\/g, "/").replace(/^\/+/, "");
+  const parts = cleaned.split("/").filter(Boolean);
+  if (parts.length === 0 || parts.some((seg) => seg === "." || seg === "..")) {
+    throw VFSError.eacces(rel, `EACCES: unsafe archive entry path '${rel}'`);
+  }
+  return parts.join("/");
+}
+
+async function ensureDirRecursive(
+  vfs: SchemanixFileSystem,
+  targetDir: string,
+  signal?: AbortSignal
+): Promise<void> {
+  const norm = normalizePath(targetDir);
+  if (norm === "/") return;
+  const segments = splitPath(norm);
+  let cur = "/";
+  for (const seg of segments) {
+    if (signal?.aborted) throw VFSError.eintr(cur);
+    cur = joinPath(cur, seg);
     try {
-      const destStat = await ctx.session.vfs.stat(resolvedDest, ctx.signal);
-      destIsDir = destStat.type === "directory";
-    } catch {
-      destIsDir = false;
-    }
-
-    if (srcs.length > 1 && !destIsDir) {
-      ctx.writeErr(`cp: target '${destArg}' is not a directory\n`);
-      return 1;
-    }
-
-    let copiedFiles = 0;
-
-    const copyEntry = async (srcPath: string, dstPath: string, isRootArg: boolean): Promise<void> => {
-      const st = derefRecursive
-        ? await ctx.session.vfs.stat(srcPath, ctx.signal)
-        : await ctx.session.vfs.lstat(srcPath, ctx.signal);
-
-      if (st.type === "symlink") {
-        if (!derefRecursive && !isRootArg) return;
-        const targetStat = await ctx.session.vfs.stat(srcPath, ctx.signal);
-        if (targetStat.type === "directory") {
-          if (!allowDir) {
-            throw VFSError.eisdir(srcPath);
-          }
-          try {
-            await ctx.session.vfs.mkdir(dstPath, ctx.signal);
-          } catch (err) {
-            if (!(err instanceof VFSError && (err.code === "EEXIST" || err.code === "ENOTSUP"))) {
-              throw err;
-            }
-          }
-          const entries = await ctx.session.vfs.readdir(srcPath, ctx.signal);
-          for (const e of entries) {
-            await copyEntry(joinPath(srcPath, e.name), joinPath(dstPath, e.name), false);
-          }
-          return;
-        }
-        const data = await ctx.session.vfs.readFile(srcPath, "binary", ctx.signal);
-        await ctx.session.vfs.writeFile(dstPath, data, ctx.signal);
-        copiedFiles++;
-        return;
+      const st = await vfs.stat(cur, signal);
+      if (st.type !== "directory") {
+        throw VFSError.enotdir(cur);
       }
-
-      if (st.type === "directory") {
-        if (!allowDir) {
-          throw VFSError.eisdir(srcPath);
-        }
+    } catch (err) {
+      if (err instanceof VFSError && err.code === "ENOENT") {
         try {
-          await ctx.session.vfs.mkdir(dstPath, ctx.signal);
-        } catch (err) {
-          if (!(err instanceof VFSError && (err.code === "EEXIST" || err.code === "ENOTSUP"))) {
-            throw err;
+          await vfs.mkdir(cur, signal);
+        } catch (mkdirErr) {
+          if (!(mkdirErr instanceof VFSError && (mkdirErr.code === "EEXIST" || mkdirErr.code === "ENOTSUP"))) {
+            throw mkdirErr;
           }
         }
+      } else {
+        throw err;
+      }
+    }
+  }
+}
+
+async function collectExportFiles(
+  vfs: SchemanixFileSystem,
+  srcPath: string,
+  signal?: AbortSignal
+): Promise<ExportFileEntry[]> {
+  const st = await vfs.stat(srcPath, signal);
+  if (st.type !== "directory") {
+    return [{ absPath: srcPath, relPath: basename(srcPath) }];
+  }
+
+  const out: ExportFileEntry[] = [];
+  const walk = async (dirPath: string, relPrefix: string): Promise<void> => {
+    if (signal?.aborted) throw VFSError.eintr(dirPath);
+    const entries = await vfs.readdir(dirPath, signal);
+    for (const e of entries) {
+      if (e.type === "symlink") continue;
+      const childAbs = joinPath(dirPath, e.name);
+      const childRel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
+      if (e.type === "directory") {
+        await walk(childAbs, childRel);
+      } else {
+        out.push({ absPath: childAbs, relPath: childRel });
+      }
+    }
+  };
+  await walk(srcPath, "");
+  return out;
+}
+
+async function runWithWorkerPool<T>(
+  items: ReadonlyArray<T>,
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>,
+  signal?: AbortSignal
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      if (signal?.aborted) {
+        throw VFSError.eintr("", "EINTR: operation aborted");
+      }
+      const current = nextIdx++;
+      if (current >= items.length) return;
+      await worker(items[current], current);
+    }
+  });
+
+  await Promise.all(runners);
+}
+
+async function runBatchFileJobs(
+  jobs: ReadonlyArray<BatchFileJob>,
+  operation: BatchProgressEvent["operation"],
+  ctx: ShellCommandContext
+): Promise<void> {
+  let completed = 0;
+  const total = jobs.length;
+  await runWithWorkerPool(
+    jobs,
+    BATCH_COPY_CONCURRENCY,
+    async (job) => {
+      const data = await ctx.session.vfs.readFile(job.srcPath, "binary", ctx.signal);
+      await ctx.session.vfs.writeFile(job.dstPath, data, ctx.signal);
+      completed++;
+      ctx.session.reportProgress({
+        operation,
+        completed,
+        total,
+        currentPath: job.dstPath
+      });
+    },
+    ctx.signal
+  );
+}
+
+async function runBatchWriteJobs(
+  jobs: ReadonlyArray<{ dstPath: string; content: string }>,
+  operation: BatchProgressEvent["operation"],
+  ctx: ShellCommandContext
+): Promise<void> {
+  let completed = 0;
+  const total = jobs.length;
+  await runWithWorkerPool(
+    jobs,
+    BATCH_COPY_CONCURRENCY,
+    async (job) => {
+      await ctx.session.vfs.writeFile(job.dstPath, job.content, ctx.signal);
+      completed++;
+      ctx.session.reportProgress({
+        operation,
+        completed,
+        total,
+        currentPath: job.dstPath
+      });
+    },
+    ctx.signal
+  );
+}
+
+async function executeCopyCommand(
+  cmdName: "cp" | "scp",
+  args: string[],
+  ctx: ShellCommandContext
+): Promise<number> {
+  const parsed = parsePosixFlags(args, {
+    "recursive|r": false,
+    "dereference-recursive|R": false
+  });
+
+  if (parsed.errors.length > 0) {
+    ctx.writeErr(`${cmdName}: ${parsed.errors.join("; ")}\n`);
+    return 2;
+  }
+
+  if (parsed.operands.length < 2) {
+    ctx.writeErr(`${cmdName}: missing destination file operand\n`);
+    return 1;
+  }
+
+  const recursive = Boolean(parsed.flags.recursive);
+  const derefRecursive = Boolean(parsed.flags["dereference-recursive"]);
+  const allowDir = recursive || derefRecursive;
+  const normalizeArg = (raw: string): string => (cmdName === "scp" ? normalizeScpTarget(raw) : raw);
+
+  const srcs = parsed.operands.slice(0, -1);
+  const rawDestArg = parsed.operands[parsed.operands.length - 1];
+  const normalizedDestArg = normalizeArg(rawDestArg);
+  const resolvedDest = resolvePath(ctx.session.cwd, normalizedDestArg, ctx.session.env.HOME);
+
+  let destIsDir = rawDestArg.endsWith("/");
+  try {
+    const destStat = await ctx.session.vfs.stat(resolvedDest, ctx.signal);
+    destIsDir = destStat.type === "directory";
+  } catch {
+    if (srcs.length > 1 || rawDestArg.endsWith("/")) {
+      if (cmdName === "scp" || resolvedDest.startsWith("/local/")) {
+        destIsDir = true;
+      }
+    }
+  }
+
+  if (srcs.length > 1 && !destIsDir) {
+    ctx.writeErr(`${cmdName}: target '${rawDestArg}' is not a directory\n`);
+    return 1;
+  }
+
+  const dirsToCreate = new Set<string>();
+  const jobs: BatchFileJob[] = [];
+  let exitCode = 0;
+
+  const collectEntry = async (srcPath: string, dstPath: string, isRootArg: boolean): Promise<void> => {
+    if (ctx.signal?.aborted) throw VFSError.eintr(srcPath);
+    const st = derefRecursive
+      ? await ctx.session.vfs.stat(srcPath, ctx.signal)
+      : await ctx.session.vfs.lstat(srcPath, ctx.signal);
+
+    if (st.type === "symlink") {
+      if (!derefRecursive && !isRootArg) return;
+      const targetStat = await ctx.session.vfs.stat(srcPath, ctx.signal);
+      if (targetStat.type === "directory") {
+        if (!allowDir) throw VFSError.eisdir(srcPath);
+        dirsToCreate.add(dstPath);
         const entries = await ctx.session.vfs.readdir(srcPath, ctx.signal);
         for (const e of entries) {
-          await copyEntry(joinPath(srcPath, e.name), joinPath(dstPath, e.name), false);
+          await collectEntry(joinPath(srcPath, e.name), joinPath(dstPath, e.name), false);
         }
         return;
       }
+      dirsToCreate.add(dirname(dstPath));
+      jobs.push({ srcPath, dstPath });
+      return;
+    }
 
-      const data = await ctx.session.vfs.readFile(srcPath, "binary", ctx.signal);
-      await ctx.session.vfs.writeFile(dstPath, data, ctx.signal);
-      copiedFiles++;
-    };
-
-    let exitCode = 0;
-    for (const srcArg of srcs) {
-      const resolvedSrc = resolvePath(ctx.session.cwd, srcArg, ctx.session.env.HOME);
-      const targetPath = destIsDir ? joinPath(resolvedDest, basename(resolvedSrc)) : resolvedDest;
-      try {
-        await copyEntry(resolvedSrc, targetPath, true);
-      } catch (err) {
-        ctx.writeErr(`cp: ${srcArg}: ${err instanceof Error ? err.message : String(err)}\n`);
-        exitCode = 1;
+    if (st.type === "directory") {
+      if (!allowDir) throw VFSError.eisdir(srcPath);
+      dirsToCreate.add(dstPath);
+      const entries = await ctx.session.vfs.readdir(srcPath, ctx.signal);
+      for (const e of entries) {
+        await collectEntry(joinPath(srcPath, e.name), joinPath(dstPath, e.name), false);
       }
+      return;
     }
 
-    if (copiedFiles > 0 && exitCode === 0) {
-      ctx.writeOut(`[+] Copied ${copiedFiles} file${copiedFiles === 1 ? "" : "s"}.\n`);
+    dirsToCreate.add(dirname(dstPath));
+    jobs.push({ srcPath, dstPath });
+  };
+
+  for (const srcArg of srcs) {
+    const resolvedSrc = resolvePath(ctx.session.cwd, normalizeArg(srcArg), ctx.session.env.HOME);
+    const targetPath = destIsDir ? joinPath(resolvedDest, basename(resolvedSrc)) : resolvedDest;
+    try {
+      await collectEntry(resolvedSrc, targetPath, true);
+    } catch (err) {
+      ctx.writeErr(`${cmdName}: ${srcArg}: ${err instanceof Error ? err.message : String(err)}\n`);
+      exitCode = 1;
     }
-    return exitCode;
-  });
+  }
+
+  for (const dir of dirsToCreate) {
+    if (dir === "/") continue;
+    try {
+      if (allowDir || dir.startsWith("/local")) {
+        await ensureDirRecursive(ctx.session.vfs, dir, ctx.signal);
+      }
+    } catch (err) {
+      ctx.writeErr(`${cmdName}: cannot create directory '${dir}': ${err instanceof Error ? err.message : String(err)}\n`);
+      exitCode = 1;
+    }
+  }
+
+  if (jobs.length > 0) {
+    try {
+      await runBatchFileJobs(jobs, cmdName, ctx);
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      ctx.writeErr(`${cmdName}: ${err instanceof Error ? err.message : String(err)}\n`);
+      exitCode = 1;
+    }
+  }
+
+  if (jobs.length > 0 && exitCode === 0) {
+    ctx.writeOut(`[+] Copied ${jobs.length} file${jobs.length === 1 ? "" : "s"}.\n`);
+  }
+  return exitCode;
+}
+
+  map.set("cp", (args, ctx) => executeCopyCommand("cp", args, ctx));
+  map.set("scp", (args, ctx) => executeCopyCommand("scp", args, ctx));
 
   const editHandler: ShellCommandHandler = async (args, ctx) => {
     if (args.length !== 1) {
@@ -770,12 +1218,17 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
       "  cat [-n] [file...]       Print file contents or stdin",
       "  grep [-inrRvlc] pat [p]  Search patterns across files or stdin",
       "  touch <file...>          Create empty file(s) if missing",
-      "  cp [-rR] <src...> <dst>  Copy files or directories",
+      "  mkdir [-p] <dir...>      Create directories (e.g. inside /local)",
+      "  rmdir <dir...>           Remove empty directories",
+      "  cp [-rR] <src...> <dst>  Copy files or directories concurrently",
+      "  scp [-rR] <src...> <dst> Copy across VFS and local:/path mounts",
       "  mv <src...> <dst>        Rename or move files (atomic when on same mount)",
       "  rm [-fi] [-rR] <target>  Delete files/cards (prompts unless -f is passed)",
       "  edit / nano <file>       Edit a file interactively",
       "  echo [-n] [text...]      Print arguments (supports > and >> redirection)",
-      "  env / export [K=V]       Inspect or set environment variables",
+      "  export [-f json] <s> [d] Set env vars (K=V) or export files/JSON bundle",
+      "  import <src> [dest]      Import a JSON bundle, directory, or file",
+      "  env                      Inspect environment variables",
       "  history                  Show command history",
       "  clear                    Clear terminal screen",
       "  help                     Display this help reference"

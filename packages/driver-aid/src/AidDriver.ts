@@ -220,6 +220,29 @@ function isYamlFileName(fileName: string): boolean {
   return /\.(ya?ml)$/i.test(fileName);
 }
 
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(VFSError.eintr("", "EINTR: operation aborted"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(VFSError.eintr("", "EINTR: operation aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 /**
  * AI Dungeon GraphQL Schema Driver for Schemanix (Read + Full StoryCard/Context/Script CRUD).
  */
@@ -246,6 +269,9 @@ export class AidDriver implements SchemanixDriver {
   private readonly adventureDetailCache = new Map<string, TimedEntry<AidAdventureDetail | null>>();
   private readonly adventureScriptsCache = new Map<string, TimedEntry<AidAdventureScript[]>>();
   private readonly scenarioDetailCache = new Map<string, TimedEntry<AidScenarioDetail | null>>();
+  private readonly inflightAdventures = new Map<string, Promise<AidAdventureDetail | null>>();
+  private readonly inflightScenarios = new Map<string, Promise<AidScenarioDetail | null>>();
+  private readonly containerEpochs = new Map<string, number>();
 
   constructor(options: AidDriverOptions) {
     this.sdk = new AIDGraphQLClient({
@@ -272,13 +298,65 @@ export class AidDriver implements SchemanixDriver {
     };
   }
 
+  private getContainerEpoch(contentType: "adventure" | "scenario", shortId: string): number {
+    return this.containerEpochs.get(`${contentType}:${shortId}`) ?? 0;
+  }
+
+  private bumpContainerEpoch(contentType: "adventure" | "scenario", shortId: string): void {
+    const key = `${contentType}:${shortId}`;
+    this.containerEpochs.set(key, (this.containerEpochs.get(key) ?? 0) + 1);
+  }
+
   private invalidateAdventure(shortId: string): void {
+    this.bumpContainerEpoch("adventure", shortId);
+    this.inflightAdventures.delete(shortId);
     this.adventureDetailCache.delete(shortId);
     this.adventureScriptsCache.delete(shortId);
   }
 
   private invalidateScenario(shortId: string): void {
+    this.bumpContainerEpoch("scenario", shortId);
+    this.inflightScenarios.delete(shortId);
     this.scenarioDetailCache.delete(shortId);
+  }
+
+  private applyCachedCardUpdate(
+    contentType: "adventure" | "scenario",
+    shortId: string,
+    updater: (cards: AidStoryCardLike[]) => AidStoryCardLike[]
+  ): boolean {
+    if (contentType === "adventure") {
+      const cached = this.getCached(this.adventureDetailCache.get(shortId));
+      if (!cached) return false;
+      this.bumpContainerEpoch("adventure", shortId);
+      const nextCards = updater(Array.isArray(cached.storyCards) ? cached.storyCards : []);
+      this.adventureDetailCache.set(
+        shortId,
+        this.makeTimed({
+          ...cached,
+          storyCardCount: nextCards.length,
+          storyCards: nextCards
+        })
+      );
+      return true;
+    }
+
+    const cached = this.getCached(this.scenarioDetailCache.get(shortId));
+    if (!cached) return false;
+    this.bumpContainerEpoch("scenario", shortId);
+    const prevState = cached.state ?? {};
+    const nextCards = updater(Array.isArray(prevState.storyCards) ? prevState.storyCards : []);
+    this.scenarioDetailCache.set(
+      shortId,
+      this.makeTimed({
+        ...cached,
+        state: {
+          ...prevState,
+          storyCards: nextCards
+        }
+      })
+    );
+    return true;
   }
 
   private invalidateCatalog(contentType: "adventure" | "scenario"): void {
@@ -326,12 +404,32 @@ export class AidDriver implements SchemanixDriver {
   }
 
   private async getAdventure(shortId: string, signal?: AbortSignal): Promise<AidAdventureDetail | null> {
+    if (signal?.aborted) {
+      throw VFSError.eintr("", "EINTR: operation aborted");
+    }
     const hit = this.getCached(this.adventureDetailCache.get(shortId));
     if (hit !== undefined) return hit;
 
-    const adv = (await this.sdk.getAdventure(shortId, signal)) as AidAdventureDetail | null;
-    this.adventureDetailCache.set(shortId, this.makeTimed(adv ?? null));
-    return adv ?? null;
+    let pending = this.inflightAdventures.get(shortId);
+    if (!pending) {
+      const epoch = this.getContainerEpoch("adventure", shortId);
+      pending = (this.sdk.getAdventure(shortId) as Promise<AidAdventureDetail | null>)
+        .then((adv) => {
+          const normalized = adv ?? null;
+          if (this.getContainerEpoch("adventure", shortId) === epoch) {
+            this.adventureDetailCache.set(shortId, this.makeTimed(normalized));
+          }
+          return normalized;
+        })
+        .finally(() => {
+          if (this.inflightAdventures.get(shortId) === pending) {
+            this.inflightAdventures.delete(shortId);
+          }
+        });
+      this.inflightAdventures.set(shortId, pending);
+    }
+
+    return raceWithAbort(pending, signal);
   }
 
   private async getAdventureScripts(
@@ -347,13 +445,33 @@ export class AidDriver implements SchemanixDriver {
   }
 
   private async getScenario(shortId: string, signal?: AbortSignal): Promise<AidScenarioDetail | null> {
+    if (signal?.aborted) {
+      throw VFSError.eintr("", "EINTR: operation aborted");
+    }
     const hit = this.getCached(this.scenarioDetailCache.get(shortId));
     if (hit !== undefined) return hit;
 
-    // Default to draft state (viewPublished: false) per Golden Rule 7
-    const scn = (await this.sdk.getScenario(shortId, false, signal)) as AidScenarioDetail | null;
-    this.scenarioDetailCache.set(shortId, this.makeTimed(scn ?? null));
-    return scn ?? null;
+    let pending = this.inflightScenarios.get(shortId);
+    if (!pending) {
+      const epoch = this.getContainerEpoch("scenario", shortId);
+      // Default to draft state (viewPublished: false) per Golden Rule 7
+      pending = (this.sdk.getScenario(shortId, false) as Promise<AidScenarioDetail | null>)
+        .then((scn) => {
+          const normalized = scn ?? null;
+          if (this.getContainerEpoch("scenario", shortId) === epoch) {
+            this.scenarioDetailCache.set(shortId, this.makeTimed(normalized));
+          }
+          return normalized;
+        })
+        .finally(() => {
+          if (this.inflightScenarios.get(shortId) === pending) {
+            this.inflightScenarios.delete(shortId);
+          }
+        });
+      this.inflightScenarios.set(shortId, pending);
+    }
+
+    return raceWithAbort(pending, signal);
   }
 
   private async resolveActiveShortId(signal?: AbortSignal): Promise<string | null> {
@@ -1177,28 +1295,55 @@ export class AidDriver implements SchemanixDriver {
           : parseStoryCardYaml(text);
 
       if (existing) {
-        await this.sdk.updateStoryCard(
+        const nextTitle = parsed.title || existing.card.title || stem;
+        const nextType = inferredType ?? (parsed.type || existing.card.type || "Custom");
+        const nextDescription = parsed.description ?? existing.card.description ?? "";
+        const nextPinned = inferredPinned ?? (parsed.isPinned ?? Boolean(existing.card.isPinned));
+        const nextCharCreate =
+          parsed.useForCharacterCreation ?? Boolean(existing.card.useForCharacterCreation);
+
+        const res = await this.sdk.updateStoryCard(
           target.shortId,
           existing.card,
           {
             contentType: target.contentType,
-            title: parsed.title || existing.card.title || stem,
-            type: inferredType ?? (parsed.type || existing.card.type || "Custom"),
+            title: nextTitle,
+            type: nextType,
             keys: parsed.keys,
             value: parsed.value,
-            description: parsed.description ?? existing.card.description ?? "",
-            isPinned: inferredPinned ?? (parsed.isPinned ?? Boolean(existing.card.isPinned)),
-            useForCharacterCreation:
-              parsed.useForCharacterCreation ?? Boolean(existing.card.useForCharacterCreation)
+            description: nextDescription,
+            isPinned: nextPinned,
+            useForCharacterCreation: nextCharCreate
           },
           signal
         );
+
+        const authoritativeCard: AidStoryCardLike = res?.storyCard
+          ? { ...existing.card, ...res.storyCard }
+          : {
+              ...existing.card,
+              title: nextTitle,
+              type: nextType,
+              keys: parsed.keys,
+              value: parsed.value,
+              description: nextDescription,
+              isPinned: nextPinned,
+              useForCharacterCreation: nextCharCreate
+            };
+
+        if (
+          !this.applyCachedCardUpdate(target.contentType, target.shortId, (list) =>
+            list.map((c) => (c.id === existing.card.id ? authoritativeCard : c))
+          )
+        ) {
+          this.invalidateContainer(target.contentType, target.shortId);
+        }
       } else {
         const resolvedNewTitle =
           parsed.id && sanitizeSegment(parsed.title) !== sanitizeSegment(stem)
             ? stem
             : parsed.title || stem;
-        await this.sdk.createStoryCard(
+        const res = await this.sdk.createStoryCard(
           {
             shortId: target.shortId,
             contentType: target.contentType,
@@ -1212,9 +1357,21 @@ export class AidDriver implements SchemanixDriver {
           },
           signal
         );
+
+        const createdCard = res?.storyCard;
+        if (
+          createdCard?.id &&
+          this.applyCachedCardUpdate(target.contentType, target.shortId, (list) =>
+            list.some((c) => c.id === createdCard.id)
+              ? list.map((c) => (c.id === createdCard.id ? { ...c, ...createdCard } : c))
+              : [...list, createdCard]
+          )
+        ) {
+          return;
+        }
+        this.invalidateContainer(target.contentType, target.shortId);
       }
 
-      this.invalidateContainer(target.contentType, target.shortId);
       return;
     }
 
@@ -1385,8 +1542,23 @@ export class AidDriver implements SchemanixDriver {
         updates.isPinned = false;
       }
 
-      await this.sdk.updateStoryCard(oldTarget.shortId, existing.card, updates, signal);
-      this.invalidateContainer(oldTarget.contentType, oldTarget.shortId);
+      const res = await this.sdk.updateStoryCard(oldTarget.shortId, existing.card, updates, signal);
+      const updatedCard: AidStoryCardLike = res?.storyCard
+        ? { ...existing.card, ...res.storyCard }
+        : {
+            ...existing.card,
+            ...(typeof updates.title === "string" ? { title: updates.title } : {}),
+            ...(typeof updates.type === "string" ? { type: updates.type } : {}),
+            ...(typeof updates.isPinned === "boolean" ? { isPinned: updates.isPinned } : {})
+          };
+
+      if (
+        !this.applyCachedCardUpdate(oldTarget.contentType, oldTarget.shortId, (list) =>
+          list.map((c) => (c.id === existing.card.id ? updatedCard : c))
+        )
+      ) {
+        this.invalidateContainer(oldTarget.contentType, oldTarget.shortId);
+      }
       return;
     }
 
@@ -1443,12 +1615,23 @@ export class AidDriver implements SchemanixDriver {
       if (!existing) throw VFSError.enoent(path);
 
       if (target.section === "pinned") {
-        await this.sdk.updateStoryCard(
+        const res = await this.sdk.updateStoryCard(
           target.shortId,
           existing.card,
           { isPinned: false, contentType: target.contentType },
           signal
         );
+        const updatedCard: AidStoryCardLike = res?.storyCard
+          ? { ...existing.card, ...res.storyCard }
+          : { ...existing.card, isPinned: false };
+
+        if (
+          !this.applyCachedCardUpdate(target.contentType, target.shortId, (list) =>
+            list.map((c) => (c.id === existing.card.id ? updatedCard : c))
+          )
+        ) {
+          this.invalidateContainer(target.contentType, target.shortId);
+        }
       } else {
         await this.sdk.deleteStoryCard(
           target.shortId,
@@ -1456,8 +1639,14 @@ export class AidDriver implements SchemanixDriver {
           target.contentType,
           signal
         );
+        if (
+          !this.applyCachedCardUpdate(target.contentType, target.shortId, (list) =>
+            list.filter((c) => c.id !== existing.card.id)
+          )
+        ) {
+          this.invalidateContainer(target.contentType, target.shortId);
+        }
       }
-      this.invalidateContainer(target.contentType, target.shortId);
       return;
     }
 

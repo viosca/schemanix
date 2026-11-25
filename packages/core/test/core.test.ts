@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   FetchGraphQLTransport,
   InodeCache,
   SchemanixVFS,
+  TokenBucketLimiter,
   VFSError,
   basename,
   dirname,
@@ -271,5 +272,98 @@ describe("@schemanix/core", () => {
     await expect(errorTransport.request("FailQuery", "query FailQuery { x }")).rejects.toThrow(
       /UNAUTHENTICATED.*Not authorized/
     );
+  });
+
+  it("enforces burst, concurrency, FIFO order, and AbortSignal cancellation in TokenBucketLimiter", async () => {
+    vi.useFakeTimers();
+    try {
+      const limiter = new TokenBucketLimiter({
+        requestsPerSecond: 10,
+        burstCapacity: 2,
+        maxConcurrent: 1,
+        now: () => Date.now()
+      });
+
+      const order: string[] = [];
+      let peakConcurrent = 0;
+
+      const makeTask = (label: string, delayMs = 10) => async () => {
+        peakConcurrent = Math.max(peakConcurrent, limiter.activeRequests);
+        order.push(`start:${label}`);
+        await new Promise((r) => setTimeout(r, delayMs));
+        order.push(`end:${label}`);
+        return label;
+      };
+
+      const abortController = new AbortController();
+      const p1 = limiter.schedule(makeTask("A", 10));
+      const p2 = limiter.schedule(makeTask("B", 10));
+      const pAborted = limiter.schedule(makeTask("ABORT", 10), abortController.signal);
+      const p3 = limiter.schedule(makeTask("C", 10));
+
+      expect(limiter.activeRequests).toBe(1);
+      expect(limiter.pendingCount).toBe(3);
+
+      abortController.abort();
+      await expect(pAborted).rejects.toMatchObject({ code: "EINTR" });
+
+      await vi.advanceTimersByTimeAsync(250);
+      expect(await Promise.all([p1, p2, p3])).toEqual(["A", "B", "C"]);
+      expect(peakConcurrent).toBe(1);
+      expect(order).toEqual([
+        "start:A",
+        "end:A",
+        "start:B",
+        "end:B",
+        "start:C",
+        "end:C"
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("throttles VFS mutations per-driver unless disableRateLimiting is true", async () => {
+    vi.useFakeTimers();
+    try {
+      const throttledDriver = new MemoryMockDriver("throttled");
+      (throttledDriver as { capabilities: DriverCapabilities }).capabilities = {
+        supportsRename: true,
+        supportsSymlinks: true,
+        maxRequestsPerSecond: 2
+      };
+
+      const vfs = new SchemanixVFS();
+      vfs.mount("/slow", throttledDriver);
+
+      let completed = 0;
+      const writes = [1, 2, 3, 4].map((n) =>
+        vfs.writeFile(`/slow/f${n}.txt`, `v${n}`).then(() => {
+          completed++;
+        })
+      );
+
+      // Burst capacity is ceil(2) = 2, so 2 complete right away and 2 wait for refill
+      await vi.advanceTimersByTimeAsync(0);
+      expect(completed).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(1100);
+      await Promise.all(writes);
+      expect(completed).toBe(4);
+
+      const unthrottledVfs = new SchemanixVFS({ disableRateLimiting: true });
+      unthrottledVfs.mount("/slow", throttledDriver);
+      let fastCompleted = 0;
+      await Promise.all(
+        [1, 2, 3, 4].map((n) =>
+          unthrottledVfs.writeFile(`/slow/u${n}.txt`, `v${n}`).then(() => {
+            fastCompleted++;
+          })
+        )
+      );
+      expect(fastCompleted).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

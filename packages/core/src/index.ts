@@ -1,6 +1,7 @@
 export * from "./path.js";
 export * from "./cache.js";
 export * from "./transport.js";
+export * from "./throttler.js";
 export * from "./vfs.js";
 
 export type VFSErrorCode =
@@ -13,7 +14,8 @@ export type VFSErrorCode =
   | "EPERM"
   | "EINVAL"
   | "ELOOP"
-  | "EACCES";
+  | "EACCES"
+  | "EINTR";
 
 /**
  * Standardized POSIX filesystem error thrown by kernel and schema drivers.
@@ -59,6 +61,18 @@ export class VFSError extends Error {
 
   static eloop(path: string, message?: string): VFSError {
     return new VFSError("ELOOP", path, message ?? `ELOOP: too many levels of symbolic links, '${path}'`);
+  }
+
+  static eacces(path: string, message?: string): VFSError {
+    return new VFSError("EACCES", path, message ?? `EACCES: permission denied, '${path}'`);
+  }
+
+  static eperm(path: string, message?: string): VFSError {
+    return new VFSError("EPERM", path, message ?? `EPERM: operation not permitted, '${path}'`);
+  }
+
+  static eintr(path = "", message?: string): VFSError {
+    return new VFSError("EINTR", path, message ?? `EINTR: interrupted system call${path ? `, '${path}'` : ""}`);
   }
 }
 
