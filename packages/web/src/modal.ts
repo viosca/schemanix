@@ -1,3 +1,4 @@
+import type { EditorOpenOptions } from "@schemanix/shell";
 import { DEFAULT_TOGGLE_HOTKEY } from "./index.js";
 import type { XtermReadlineController } from "./readline.js";
 import {
@@ -109,7 +110,12 @@ export class SchemanixModalHost {
   private terminalHostEl: HTMLElement | null = null;
   private editorOverlayEl: HTMLElement | null = null;
   private editorPathEl: HTMLElement | null = null;
+  private editorFmtBtnEl: HTMLButtonElement | null = null;
+  private editorStatusEl: HTMLElement | null = null;
   private editorTextareaEl: HTMLTextAreaElement | null = null;
+  private activeEditorFormat: "json" | "yaml" | "raw" = "raw";
+  private activeEditorPath = "";
+  private activeEditorOptions: EditorOpenOptions | undefined;
   private resizeObserver: ResizeObserver | null = null;
   private fitAddon: { fit(): void } | null = null;
   private xtermInstance: {
@@ -246,6 +252,8 @@ export class SchemanixModalHost {
     this.terminalHostEl = null;
     this.editorOverlayEl = null;
     this.editorPathEl = null;
+    this.editorFmtBtnEl = null;
+    this.editorStatusEl = null;
     this.editorTextareaEl = null;
     this.mountingPromise = null;
     this.visible = false;
@@ -390,6 +398,11 @@ export class SchemanixModalHost {
       const editorBtns = document.createElement("div");
       editorBtns.className = "schemanix-controls";
 
+      const fmtToggleBtn = document.createElement("button");
+      fmtToggleBtn.type = "button";
+      fmtToggleBtn.className = "schemanix-btn schemanix-hidden";
+      fmtToggleBtn.textContent = "YAML (Alt+Y)";
+
       const saveBtn = document.createElement("button");
       saveBtn.type = "button";
       saveBtn.className = "schemanix-btn";
@@ -400,30 +413,49 @@ export class SchemanixModalHost {
       cancelBtn.className = "schemanix-btn schemanix-btn-close";
       cancelBtn.textContent = "Cancel (Esc)";
 
-      editorBtns.append(saveBtn, cancelBtn);
+      editorBtns.append(fmtToggleBtn, saveBtn, cancelBtn);
       editorBar.append(editorPath, editorBtns);
+
+      const editorStatus = document.createElement("div");
+      editorStatus.className = "schemanix-editor-status schemanix-hidden";
 
       const editorTextarea = document.createElement("textarea");
       editorTextarea.className = "schemanix-editor-textarea";
       editorTextarea.spellcheck = false;
 
+      fmtToggleBtn.addEventListener("click", () => {
+        this.toggleEditorFormat();
+      });
       saveBtn.addEventListener("click", () => {
-        this.closeEditorOverlay(editorTextarea.value);
+        this.commitEditorSave();
       });
       cancelBtn.addEventListener("click", () => {
         this.closeEditorOverlay(null);
       });
+      editorTextarea.addEventListener("input", () => {
+        this.setEditorError(null);
+      });
       editorTextarea.addEventListener("keydown", (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
           e.preventDefault();
-          this.closeEditorOverlay(editorTextarea.value);
+          this.commitEditorSave();
+        } else if (
+          e.altKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          (e.key.toLowerCase() === "y" || e.code === "KeyY")
+        ) {
+          if (this.activeEditorOptions?.canToggleYaml && this.activeEditorOptions.convertFormat) {
+            e.preventDefault();
+            this.toggleEditorFormat();
+          }
         } else if (e.key === "Escape") {
           e.preventDefault();
           this.closeEditorOverlay(null);
         }
       });
 
-      editorOverlay.append(editorBar, editorTextarea);
+      editorOverlay.append(editorBar, editorStatus, editorTextarea);
       body.append(termHost, editorOverlay, resizeGrip);
       root.append(header, body);
       document.body.appendChild(root);
@@ -460,6 +492,8 @@ export class SchemanixModalHost {
       this.terminalHostEl = termHost;
       this.editorOverlayEl = editorOverlay;
       this.editorPathEl = editorPath;
+      this.editorFmtBtnEl = fmtToggleBtn;
+      this.editorStatusEl = editorStatus;
       this.editorTextareaEl = editorTextarea;
       this.xtermInstance = terminal;
       this.fitAddon = fitAddon;
@@ -604,9 +638,93 @@ export class SchemanixModalHost {
     });
   }
 
+  private setEditorError(message: string | null): void {
+    if (!this.editorStatusEl) return;
+    if (message) {
+      this.editorStatusEl.textContent = message;
+      this.editorStatusEl.classList.remove("schemanix-hidden");
+    } else {
+      this.editorStatusEl.textContent = "";
+      this.editorStatusEl.classList.add("schemanix-hidden");
+    }
+  }
+
+  private updateEditorChrome(): void {
+    if (this.editorPathEl) {
+      const modeTag =
+        this.activeEditorOptions?.canToggleYaml && this.activeEditorFormat !== "raw"
+          ? ` [${this.activeEditorFormat.toUpperCase()}]`
+          : "";
+      this.editorPathEl.textContent = `Editing${modeTag}: ${this.activeEditorPath}`;
+    }
+    if (this.editorFmtBtnEl) {
+      const showToggle = Boolean(
+        this.activeEditorOptions?.canToggleYaml && this.activeEditorOptions.convertFormat
+      );
+      this.editorFmtBtnEl.classList.toggle("schemanix-hidden", !showToggle);
+      if (showToggle) {
+        this.editorFmtBtnEl.textContent =
+          this.activeEditorFormat === "yaml" ? "JSON (Alt+Y)" : "YAML (Alt+Y)";
+      }
+    }
+  }
+
+  toggleEditorFormat(): boolean {
+    if (
+      !this.editorTextareaEl ||
+      !this.activeEditorOptions?.canToggleYaml ||
+      !this.activeEditorOptions.convertFormat ||
+      (this.activeEditorFormat !== "json" && this.activeEditorFormat !== "yaml")
+    ) {
+      return false;
+    }
+    const nextFormat = this.activeEditorFormat === "yaml" ? "json" : "yaml";
+    try {
+      const converted = this.activeEditorOptions.convertFormat(
+        this.editorTextareaEl.value,
+        this.activeEditorFormat,
+        nextFormat
+      );
+      this.editorTextareaEl.value = converted;
+      this.activeEditorFormat = nextFormat;
+      this.setEditorError(null);
+      this.updateEditorChrome();
+      return true;
+    } catch (err) {
+      this.setEditorError(
+        `Cannot convert ${this.activeEditorFormat.toUpperCase()} -> ${nextFormat.toUpperCase()}: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return false;
+    }
+  }
+
+  private commitEditorSave(): void {
+    if (!this.editorTextareaEl) return;
+    let value = this.editorTextareaEl.value;
+    if (
+      this.activeEditorFormat === "yaml" &&
+      this.activeEditorOptions?.convertFormat &&
+      value.trim() !== ""
+    ) {
+      try {
+        value = this.activeEditorOptions.convertFormat(value, "yaml", "json");
+      } catch (err) {
+        this.setEditorError(
+          `Invalid YAML: ${err instanceof Error ? err.message : String(err)}`
+        );
+        return;
+      }
+    }
+    this.setEditorError(null);
+    this.closeEditorOverlay(value);
+  }
+
   private closeEditorOverlay(result: string | null): void {
     const resolve = this.pendingEditorResolve;
     this.pendingEditorResolve = null;
+    this.activeEditorOptions = undefined;
+    this.activeEditorFormat = "raw";
+    this.setEditorError(null);
     if (this.editorOverlayEl) {
       this.editorOverlayEl.classList.add("schemanix-hidden");
     }
@@ -614,7 +732,12 @@ export class SchemanixModalHost {
     resolve?.(result);
   }
 
-  openEditor(filePath: string, initialContent: string, signal?: AbortSignal): Promise<string | null> {
+  openEditor(
+    filePath: string,
+    initialContent: string,
+    signal?: AbortSignal,
+    options?: EditorOpenOptions
+  ): Promise<string | null> {
     if (!this.editorOverlayEl || !this.editorTextareaEl || !this.editorPathEl) {
       return Promise.resolve(null);
     }
@@ -637,7 +760,11 @@ export class SchemanixModalHost {
         signal.addEventListener("abort", onAbort, { once: true });
       }
 
-      this.editorPathEl!.textContent = `Editing: ${filePath}`;
+      this.activeEditorPath = filePath;
+      this.activeEditorOptions = options;
+      this.activeEditorFormat = options?.initialFormat ?? "raw";
+      this.setEditorError(null);
+      this.updateEditorChrome();
       this.editorTextareaEl!.value = initialContent;
       this.editorOverlayEl!.classList.remove("schemanix-hidden");
       this.editorTextareaEl!.focus();

@@ -381,6 +381,8 @@ export class XtermReadlineController {
         data.startsWith("\x1b[A")
       ) {
         this.pendingPager("back");
+      } else if (data === "y" || data === "Y") {
+        this.pendingPager("toggle-yaml");
       } else if (data === "q" || data === "Q" || data.includes("\x03") || data.includes("\x07")) {
         this.pendingPager("quit");
       }

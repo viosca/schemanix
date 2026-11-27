@@ -24,6 +24,10 @@ function expandTildePrefix(text: string, home: string): string {
   return text;
 }
 
+function escapeGlobLiteral(text: string): string {
+  return text.replace(/[\\*?[\]{}()!]/g, "\\$&");
+}
+
 function expandSegment(seg: ShellWordSegment, isFirstSegment: boolean, session: ShellSession): string {
   if (seg.quoted === "single") {
     return seg.value;
@@ -38,35 +42,62 @@ function expandSegment(seg: ShellWordSegment, isFirstSegment: boolean, session: 
   return expandVarString(text, session);
 }
 
-function buildExpandedWord(word: ShellWord, session: ShellSession): { value: string; hasUnquotedGlob: boolean } {
+function buildExpandedWord(
+  word: ShellWord,
+  session: ShellSession
+): { value: string; globPattern: string; hasUnquotedGlob: boolean } {
   if (!word.segments || word.segments.length === 0) {
-    return { value: word.value, hasUnquotedGlob: word.hasUnquotedGlob };
+    return { value: word.value, globPattern: word.value, hasUnquotedGlob: word.hasUnquotedGlob };
   }
   let out = "";
+  let globPat = "";
   let hasGlob = false;
   for (let i = 0; i < word.segments.length; i++) {
     const seg = word.segments[i];
-    out += expandSegment(seg, i === 0, session);
+    const expanded = expandSegment(seg, i === 0, session);
+    out += expanded;
     if (seg.quoted === "none" && seg.hasGlob) {
       hasGlob = true;
+      globPat += expanded;
+    } else {
+      globPat += escapeGlobLiteral(expanded);
     }
   }
-  return { value: out, hasUnquotedGlob: hasGlob };
+  return { value: out, globPattern: globPat, hasUnquotedGlob: hasGlob };
+}
+
+function splitDirAndPattern(pattern: string): { dirToken: string; filePattern: string } {
+  let slashIdx = -1;
+  for (let i = 0; i < pattern.length; i++) {
+    if (pattern[i] === "\\" && i + 1 < pattern.length) {
+      i++;
+      continue;
+    }
+    if (pattern[i] === "/") {
+      slashIdx = i;
+    }
+  }
+  if (slashIdx === -1) {
+    return { dirToken: "", filePattern: pattern };
+  }
+  return {
+    dirToken: pattern.slice(0, slashIdx + 1),
+    filePattern: pattern.slice(slashIdx + 1)
+  };
+}
+
+function unescapeGlobSlashPrefix(rawDirToken: string): string {
+  return rawDirToken.replace(/\\([\\*?[\]{}()!])/g, "$1");
 }
 
 async function expandGlobPattern(
-  pattern: string,
+  globPattern: string,
+  literalFallback: string,
   session: ShellSession,
   signal?: AbortSignal
 ): Promise<string[]> {
-  const slashIdx = pattern.lastIndexOf("/");
-  let dirToken = "";
-  let filePattern = pattern;
-
-  if (slashIdx !== -1) {
-    dirToken = pattern.slice(0, slashIdx + 1); // keep trailing slash
-    filePattern = pattern.slice(slashIdx + 1);
-  }
+  const { dirToken: rawDirToken, filePattern } = splitDirAndPattern(globPattern);
+  const dirToken = unescapeGlobSlashPrefix(rawDirToken);
 
   const targetDir = dirToken
     ? resolvePath(session.cwd, dirToken === "/" ? "/" : dirToken.slice(0, -1), session.env.HOME)
@@ -77,11 +108,11 @@ async function expandGlobPattern(
     const names = entries.map((e) => e.name);
     const matched = matchGlob(filePattern, names).sort();
     if (matched.length === 0) {
-      return [pattern];
+      return [literalFallback];
     }
     return matched.map((name) => `${dirToken}${name}`);
   } catch {
-    return [pattern];
+    return [literalFallback];
   }
 }
 
@@ -99,7 +130,7 @@ export async function expandCommandWords(
       let val = expandTildePrefix(arg, session.env.HOME || "/");
       val = expandVarString(val, session);
       if (/[*?[\]]/.test(val)) {
-        out.push(...(await expandGlobPattern(val, session, signal)));
+        out.push(...(await expandGlobPattern(val, val, session, signal)));
       } else {
         out.push(val);
       }
@@ -109,9 +140,9 @@ export async function expandCommandWords(
 
   const expanded: string[] = [];
   for (const word of cmd.words) {
-    const { value, hasUnquotedGlob } = buildExpandedWord(word, session);
-    if (hasUnquotedGlob && /[*?[\]{}]/.test(value)) {
-      expanded.push(...(await expandGlobPattern(value, session, signal)));
+    const { value, globPattern, hasUnquotedGlob } = buildExpandedWord(word, session);
+    if (hasUnquotedGlob && /[*?[\]{}]/.test(globPattern)) {
+      expanded.push(...(await expandGlobPattern(globPattern, value, session, signal)));
     } else {
       expanded.push(value);
     }

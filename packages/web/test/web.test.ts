@@ -4,6 +4,7 @@ import { ShellSession } from "@schemanix/shell";
 import {
   BrowserLocalFsDriver,
   DEFAULT_TOGGLE_HOTKEY,
+  SCHEMANIX_WEB_VERSION,
   XtermReadlineController,
   buildScopedSchemanixCss,
   createBrowserAidAuth,
@@ -96,6 +97,7 @@ function createMockDirectoryHandle(
 
 describe("@schemanix/web", () => {
   it("exports default hotkey, keyboard-trap defaults, and BrowserAidAuth", () => {
+    expect(SCHEMANIX_WEB_VERSION).toBe("0.4.0");
     expect(DEFAULT_TOGGLE_HOTKEY).toBe("Alt+Ctrl+`");
     const cfg = resolveWebConfig();
     expect(cfg.hotkey).toBe(DEFAULT_TOGGLE_HOTKEY);
@@ -342,10 +344,14 @@ describe("@schemanix/web", () => {
       false
     );
 
+    expect(app.version).toBe("0.4.0");
     expect(await app.vfs.readlink("/home/viosca/adventures/active")).toBe("/home/viosca/adventures/Alpha");
 
     // Mutate active adventure -> triggers Apollo refetch, bridge notice, and terminal warning
-    await app.vfs.writeFile("/home/viosca/adventures/active/cards/NewCard.yaml", "Title: NewCard\nEntry: Hi");
+    await app.vfs.writeFile(
+      "/home/viosca/adventures/active/storyCards/NewCard",
+      JSON.stringify({ title: "NewCard", value: "Hi" })
+    );
     expect(refetched).toHaveLength(1);
     expect(bridgeNotified).toHaveLength(1);
     expect(termOutput).toContain("Story Card Editor");
@@ -354,10 +360,14 @@ describe("@schemanix/web", () => {
     fakeWindow!.history.pushState({}, "", "/adventure/ADV_B/play");
     expect(await app.vfs.readlink("/home/viosca/adventures/active")).toBe("/home/viosca/adventures/Beta");
 
-    // Test interactive `more` pager keystroke in XtermReadlineController
+    // Test interactive `more` pager keystroke in XtermReadlineController (including 'y' JSON/YAML toggle)
     const pagerPromise = app.readline.readPagerKey("-- More (50%) --");
+    await app.readline.handleInput("y");
+    expect(await pagerPromise).toBe("toggle-yaml");
+
+    const pagerQuit = app.readline.readPagerKey("-- More (50%) --");
     await app.readline.handleInput("q");
-    expect(await pagerPromise).toBe("quit");
+    expect(await pagerQuit).toBe("quit");
 
     // Startup RC mounts (/etc/bashrc, ~/.bashrc) loaded cleanly for user home
     app.session.setHomeUser("viosca");

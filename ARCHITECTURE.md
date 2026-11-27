@@ -122,46 +122,39 @@ Maps AI Dungeon's flat relational GraphQL backend (`https://api.aidungeon.com/gr
 ### Virtual Directory Layout
 ```
 /
-├── adventures/
-│   ├── active -> /adventures/She_Chose_You--PPAY-feOMK7X
-│   ├── trash/                                  # Soft-deleted adventures (deletedAt != null)
-│   ├── by-tag/
-│   │   └── fantasy/                            # Symlinks to matching adventures
-│   └── She_Chose_You--PPAY-feOMK7X/            # Addressable by full slug OR raw shortId
-│       ├── cards/
-│       │   ├── Molly.yaml
-│       │   ├── Guard.yaml
-│       │   ├── Guard__2.yaml                   # Deterministic duplicate-title disambiguation
-│       │   ├── pinned/                         # Virtual symlink view (isPinned == true)
-│       │   └── by-type/
-│       │       └── Person/
-│       │           └── Molly.yaml -> ../../Molly.yaml
-│       ├── context/
-│       │   ├── memory.txt                      # adventure.memory (Plot Essentials)
-│       │   ├── authors_note.txt                # adventure.authorsNote
-│       │   └── instructions.txt                # adventure.instructions
-│       ├── scripts/
-│       │   └── attached_scripts.json           # adventureScripts (enabled/disabled module toggles)
-│       ├── state/
-│       │   └── gameState.json
-│       └── history.log                         # Formatted adventure.actionWindow
-├── scenarios/
-│   └── Fantasy_Core--s8K2mLp9/                 # Defaults to draft state (viewPublished: false)
-│       ├── prompt.txt                          # scenario.state.prompt
-│       ├── context/
-│       │   ├── plot_essentials.txt             # scenario.state.plotEssentials
-│       │   ├── authors_note.txt                # scenario.state.authorsNote
-│       │   └── instructions.txt                # scenario.state.instructions
-│       ├── cards/
-│       └── scripts/                            # Editable QuickJS scenario hook source files
-│           ├── sharedLibrary.js
-│           ├── onInput.js
-│           ├── onModelContext.js
-│           └── onOutput.js
-├── user/
-│   ├── profile.json
-│   └── settings.json
-└── local/                                      # Host Bridge Mount (Node fs OR Browser Directory Picker)
+├── bin/                                        # Read-only builtin manuals & executables (/bin/json, /bin/yaml, ...)
+├── etc/                                        # Persistent system defaults (/etc/bashrc, /etc/motd, /etc/shells)
+├── home/
+│   ├── <user>/ (~, j:rw)                       # cat ~ returns user profile JSON
+│   │   ├── .bashrc                             # Persistent user startup script (localStorage / ~/.schemanix/storage.json)
+│   │   ├── profile                             # User profile JSON (j:ro)
+│   │   ├── settings                            # User settings JSON (j:ro)
+│   │   ├── trash/                              # Symlinks to ../adventures/trash & ../scenarios/trash
+│   │   ├── adventures/ (d:dir -> E2BIG on cat)
+│   │   │   ├── active -> /home/<user>/adventures/She Chose You?!
+│   │   │   ├── by-tag/
+│   │   │   ├── trash/                          # Soft-deleted adventures (contentFilters: ["deleted"])
+│   │   │   └── She Chose You?!/ (j:prv|pub|unl) # Verbatim title; cat serializes adventure JSON
+│   │   │       ├── title / description / memory / authorsNote / instructions / storySummary
+│   │   │       ├── storyCardInstructions / storyCardStoryInformation / thirdPerson
+│   │   │       ├── gameState (j:rw)            # Dual file + traversable JSON tree
+│   │   │       ├── scripts (j:ro)              # Attached adventure scripts JSON array
+│   │   │       ├── actionWindow (j:ro)         # Recent action log JSON array
+│   │   │       └── storyCards/ (j:rw)          # cat serializes ordered StoryCard[] JSON array
+│   │   │           ├── Molly (j:rw)            # Dual file + traversable JSON fields (id, title, type, keys, value, isPinned, ...)
+│   │   │           ├── Guard (j:rw)
+│   │   │           ├── Guard__2 (j:rw)         # Deterministic duplicate-title disambiguation
+│   │   │           ├── pinned/                 # Virtual symlink view (isPinned == true)
+│   │   │           └── by-type/Person/Molly -> ../../Molly
+│   │   └── scenarios/ (d:dir -> E2BIG on cat)
+│   │       └── Fantasy Core/ (j:prv|pub|unl)   # Defaults to draft state (viewPublished: false)
+│   │           ├── title / description / prompt / plotEssentials / authorsNote / instructions / storySummary
+│   │           ├── storyCardInstructions / storyCardStoryInformation
+│   │           ├── storyCards/ (j:rw)
+│   │           └── scripts/ (j:rw)             # Editable QuickJS scenario hooks (sharedLibrary, onInput, onModelContext, onOutput)
+│   └── <creator>/ (j:ro)                       # Autofs-style public creator profiles & published creations
+├── search/ (d:dir -> E2BIG on cat)             # Global public scenario feeds (popular, trending, newest, by-tag, query) & by-id/
+└── local/                                      # Host Bridge Mount (Node fs OR Browser FSA Picker; *.json files also j:rw)
 ```
 
 ### Key Driver Safeguards & Gotcha Protections

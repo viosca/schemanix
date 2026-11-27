@@ -7,6 +7,7 @@ import {
   VFSError,
   basename,
   dirname,
+  isJsonModeTag,
   normalizePath,
   resolvePath,
   type DriverCapabilities,
@@ -170,6 +171,11 @@ describe("@schemanix/core", () => {
 
     expect(VFSError.erofs("/articles/Physics.md").code).toBe("EROFS");
     expect(VFSError.enotsup("mkdir", "/issues/142").code).toBe("ENOTSUP");
+    expect(VFSError.e2big("/home").code).toBe("E2BIG");
+    expect(isJsonModeTag("j:rw")).toBe(true);
+    expect(isJsonModeTag("j:pub")).toBe(true);
+    expect(isJsonModeTag("d:dir")).toBe(false);
+    expect(isJsonModeTag("f:rw")).toBe(false);
   });
 
   it("normalizes and resolves POSIX paths", () => {
@@ -365,5 +371,81 @@ describe("@schemanix/core", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("exposes universal JSON-tree traversal, raw scalar leaves, and typed writes across mounts", async () => {
+    const vfs = new SchemanixVFS();
+    const localDriver = new MemoryMockDriver("local");
+    const roDriver = new MemoryMockDriver("ro");
+    (roDriver as { capabilities: DriverCapabilities }).capabilities = { readOnly: true };
+
+    const cscpFrame = "molly\u200B\uFE00\uFE0F\u{E0100}end";
+    const sampleDoc = {
+      title: "Molly",
+      count: 3,
+      isPinned: true,
+      keys: cscpFrame,
+      nested: {
+        tags: ["hero", "healer"],
+        empty: null
+      }
+    };
+    localDriver.addFile("/config.json", JSON.stringify(sampleDoc, null, 2));
+    roDriver.addFile("/readonly.json", JSON.stringify({ flag: true, name: "Static" }));
+
+    vfs.mount("/local", localDriver);
+    vfs.mount("/ro", roDriver);
+
+    // .json files automatically receive j:rw / j:ro modeTags
+    expect((await vfs.stat("/local/config.json")).modeTag).toBe("j:rw");
+    expect((await vfs.stat("/ro/readonly.json")).modeTag).toBe("j:ro");
+
+    const localEntries = await vfs.readdir("/local");
+    expect(localEntries.find((e) => e.name === "config.json")?.modeTag).toBe("j:rw");
+
+    // readdir traverses into JSON objects and arrays preserving order
+    const docEntries = await vfs.readdir("/local/config.json");
+    expect(docEntries.map((e) => e.name)).toEqual(["title", "count", "isPinned", "keys", "nested"]);
+    expect(docEntries.find((e) => e.name === "nested")?.modeTag).toBe("j:rw");
+    expect(docEntries.find((e) => e.name === "title")?.modeTag).toBe("f:rw");
+
+    const arrEntries = await vfs.readdir("/local/config.json/nested/tags");
+    expect(arrEntries.map((e) => e.name)).toEqual(["0", "1"]);
+    expect(await vfs.readFile("/local/config.json/nested/tags/1")).toBe("healer");
+
+    // Scalar leaves return raw unescaped bytes (no quotes, bit-exact CSCP frames)
+    expect(await vfs.readFile("/local/config.json/keys")).toBe(cscpFrame);
+    const bin = (await vfs.readFile("/local/config.json/keys", "binary")) as Uint8Array;
+    expect(bin).toEqual(new TextEncoder().encode(cscpFrame));
+    expect(await vfs.readFile("/local/config.json/count")).toBe("3");
+    expect(await vfs.readFile("/local/config.json/isPinned")).toBe("true");
+    expect(await vfs.readFile("/local/config.json/nested/empty")).toBe("null");
+    await expect(vfs.readdir("/local/config.json/keys")).rejects.toMatchObject({ code: "ENOTDIR" });
+
+    // Typed leaf writes preserve types and update parent JSON atomically
+    await vfs.writeFile("/local/config.json/isPinned", "false\n");
+    await vfs.writeFile("/local/config.json/count", "42");
+    await vfs.writeFile("/local/config.json/nested/extra", "hello world");
+    await expect(vfs.writeFile("/local/config.json/count", "not-a-number")).rejects.toMatchObject({
+      code: "EINVAL"
+    });
+
+    const updatedRoot = JSON.parse((await vfs.readFile("/local/config.json")) as string);
+    expect(updatedRoot.isPinned).toBe(false);
+    expect(updatedRoot.count).toBe(42);
+    expect(updatedRoot.nested.extra).toBe("hello world");
+
+    // Intra-document rename and unlink
+    await vfs.rename("/local/config.json/nested/extra", "/local/config.json/nested/renamed");
+    expect(await vfs.readFile("/local/config.json/nested/renamed")).toBe("hello world");
+    await expect(vfs.stat("/local/config.json/nested/extra")).rejects.toMatchObject({ code: "ENOENT" });
+
+    await vfs.unlink("/local/config.json/nested/renamed");
+    await expect(vfs.stat("/local/config.json/nested/renamed")).rejects.toMatchObject({ code: "ENOENT" });
+
+    // Read-only mount enforces EROFS on JSON leaf writes
+    await expect(vfs.writeFile("/ro/readonly.json/flag", "false")).rejects.toMatchObject({
+      code: "EROFS"
+    });
   });
 });

@@ -15,7 +15,8 @@ export type VFSErrorCode =
   | "EINVAL"
   | "ELOOP"
   | "EACCES"
-  | "EINTR";
+  | "EINTR"
+  | "E2BIG";
 
 /**
  * Standardized POSIX filesystem error thrown by kernel and schema drivers.
@@ -74,6 +75,18 @@ export class VFSError extends Error {
   static eintr(path = "", message?: string): VFSError {
     return new VFSError("EINTR", path, message ?? `EINTR: interrupted system call${path ? `, '${path}'` : ""}`);
   }
+
+  static e2big(path: string, message?: string): VFSError {
+    return new VFSError(
+      "E2BIG",
+      path,
+      message ?? `E2BIG: result or collection too large to serialize, '${path}'`
+    );
+  }
+}
+
+export function isJsonModeTag(modeTag?: string): boolean {
+  return Boolean(modeTag && modeTag.trim().startsWith("j:"));
 }
 
 export type VFSNodeType = "file" | "directory" | "symlink";

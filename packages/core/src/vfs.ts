@@ -1,14 +1,177 @@
 import { InodeCache } from "./cache.js";
-import { dirname, joinPath, normalizePath, splitPath } from "./path.js";
+import { basename, dirname, joinPath, normalizePath, splitPath } from "./path.js";
 import { TokenBucketLimiter } from "./throttler.js";
 import {
   VFSError,
+  isJsonModeTag,
   type SchemanixDriver,
   type SchemanixFileSystem,
   type VFSDirEntry,
   type VFSEncoding,
   type VFSStat
 } from "./index.js";
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function utf8ByteLength(text: string): number {
+  return textEncoder.encode(text).byteLength;
+}
+
+function isPlainJsonRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isJsonContainer(value: unknown): value is Record<string, unknown> | unknown[] {
+  return typeof value === "object" && value !== null;
+}
+
+function isArrayIndexSegment(segment: string): boolean {
+  return /^(?:0|[1-9]\d*)$/.test(segment);
+}
+
+function isJsonDocumentCandidate(stat: VFSStat, virtualPath: string): boolean {
+  return stat.type === "file" && (isJsonModeTag(stat.modeTag) || virtualPath.toLowerCase().endsWith(".json"));
+}
+
+function isReadOnlyStat(stat: VFSStat, driver: SchemanixDriver): boolean {
+  return Boolean(driver.capabilities.readOnly) || stat.modeTag === "j:ro" || stat.modeTag === "f:ro";
+}
+
+function decorateJsonStat(stat: VFSStat, virtualPath: string, readOnlyMount: boolean): VFSStat {
+  if (
+    stat.type === "file" &&
+    virtualPath.toLowerCase().endsWith(".json") &&
+    !isJsonModeTag(stat.modeTag)
+  ) {
+    return {
+      ...stat,
+      modeTag: stat.modeTag === "f:ro" || readOnlyMount ? "j:ro" : "j:rw"
+    };
+  }
+  return stat;
+}
+
+function decorateJsonDirEntry(entry: VFSDirEntry, readOnlyMount: boolean): VFSDirEntry {
+  if (
+    entry.type === "file" &&
+    entry.name.toLowerCase().endsWith(".json") &&
+    !isJsonModeTag(entry.modeTag)
+  ) {
+    return {
+      ...entry,
+      modeTag: entry.modeTag === "f:ro" || readOnlyMount ? "j:ro" : "j:rw"
+    };
+  }
+  return entry;
+}
+
+function formatJsonValue(value: unknown): string {
+  return JSON.stringify(value, null, 2) + "\n";
+}
+
+function formatScalarLeaf(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value === null) return "null";
+  return String(value);
+}
+
+function parseJsonRoot(rawText: string, ancestorPath: string): Record<string, unknown> | unknown[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw VFSError.einval(
+      ancestorPath,
+      `EINVAL: invalid JSON in '${ancestorPath}': ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!isJsonContainer(parsed)) {
+    throw VFSError.enotdir(ancestorPath);
+  }
+  return parsed;
+}
+
+function traverseJsonPath(
+  root: unknown,
+  keySegments: string[],
+  fullPath: string
+): unknown {
+  let current: unknown = root;
+  for (let i = 0; i < keySegments.length; i++) {
+    const seg = keySegments[i];
+    if (Array.isArray(current)) {
+      if (!isArrayIndexSegment(seg)) {
+        throw VFSError.enoent(fullPath);
+      }
+      const idx = Number(seg);
+      if (idx >= current.length) {
+        throw VFSError.enoent(fullPath);
+      }
+      current = current[idx];
+      continue;
+    }
+    if (isPlainJsonRecord(current)) {
+      if (!Object.prototype.hasOwnProperty.call(current, seg)) {
+        throw VFSError.enoent(fullPath);
+      }
+      current = current[seg];
+      continue;
+    }
+    throw VFSError.enotdir(fullPath);
+  }
+  return current;
+}
+
+function coerceJsonLeafWrite(
+  rawText: string,
+  existingVal: unknown,
+  hasExisting: boolean,
+  path: string
+): unknown {
+  const trimmed = rawText.trim();
+  if (hasExisting && isJsonContainer(existingVal)) {
+    try {
+      return JSON.parse(rawText);
+    } catch (err) {
+      throw VFSError.einval(
+        path,
+        `EINVAL: expected valid JSON for '${path}': ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+  if (hasExisting && typeof existingVal === "boolean") {
+    if (/^(true|1)$/i.test(trimmed)) return true;
+    if (/^(false|0)$/i.test(trimmed)) return false;
+    throw VFSError.einval(path, `EINVAL: expected boolean ('true'/'false') for '${path}'`);
+  }
+  if (hasExisting && typeof existingVal === "number") {
+    if (trimmed !== "" && Number.isFinite(Number(trimmed))) {
+      return Number(trimmed);
+    }
+    throw VFSError.einval(path, `EINVAL: expected finite number for '${path}'`);
+  }
+  if (hasExisting && typeof existingVal === "string") {
+    return rawText;
+  }
+
+  // New key or previously null leaf
+  if (/^true$/i.test(trimmed)) return true;
+  if (/^false$/i.test(trimmed)) return false;
+  if (trimmed === "null") return null;
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num)) return num;
+  }
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return JSON.parse(rawText);
+    } catch {
+      // Treat as raw string if not valid JSON
+    }
+  }
+  return rawText;
+}
 
 export interface SchemanixVFSOptions {
   cacheTtlMs?: number;
@@ -201,9 +364,342 @@ export class SchemanixVFS implements SchemanixFileSystem {
   ): Promise<VFSStat> {
     const cached = this.cache.getLstat(virtualPath);
     if (cached) return cached;
-    const stat = await mount.driver.lstat(mount.subPath, signal);
+    const rawStat = await mount.driver.lstat(mount.subPath, signal);
+    const stat = decorateJsonStat(rawStat, virtualPath, Boolean(mount.driver.capabilities.readOnly));
     this.cache.setLstat(virtualPath, stat);
     return stat;
+  }
+
+  private async findJsonAncestor(
+    mount: ResolvedMount,
+    virtualPath: string,
+    allowExactMatch: boolean,
+    signal?: AbortSignal
+  ): Promise<{
+    ancestorSubPath: string;
+    ancestorVirtualPath: string;
+    ancestorStat: VFSStat;
+    keySegments: string[];
+  } | null> {
+    const subSegments = splitPath(mount.subPath);
+    const maxPrefixLen = allowExactMatch ? subSegments.length : subSegments.length - 1;
+
+    for (let len = 1; len <= maxPrefixLen; len++) {
+      const prefixSegs = subSegments.slice(0, len);
+      const ancestorSubPath = `/${prefixSegs.join("/")}`;
+      const ancestorVirtualPath =
+        mount.mountPoint === "/" ? ancestorSubPath : joinPath(mount.mountPoint, ancestorSubPath);
+      try {
+        const rawStat = await mount.driver.lstat(ancestorSubPath, signal);
+        const st =
+          rawStat.type === "symlink"
+            ? await mount.driver.stat(ancestorSubPath, signal)
+            : rawStat;
+        const decorated = decorateJsonStat(
+          st,
+          ancestorVirtualPath,
+          Boolean(mount.driver.capabilities.readOnly)
+        );
+        if (isJsonDocumentCandidate(decorated, ancestorVirtualPath)) {
+          return {
+            ancestorSubPath,
+            ancestorVirtualPath,
+            ancestorStat: decorated,
+            keySegments: subSegments.slice(len)
+          };
+        }
+        if (decorated.type === "file") {
+          return null;
+        }
+      } catch (err) {
+        if (err instanceof VFSError && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+          return null;
+        }
+        throw err;
+      }
+    }
+
+    void virtualPath;
+    return null;
+  }
+
+  private async readJsonRoot(
+    mount: ResolvedMount,
+    ancestorSubPath: string,
+    ancestorVirtualPath: string,
+    signal?: AbortSignal
+  ): Promise<Record<string, unknown> | unknown[]> {
+    const raw = await mount.driver.readFile(ancestorSubPath, "utf-8", signal);
+    const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
+    return parseJsonRoot(text, ancestorVirtualPath);
+  }
+
+  private async statJsonPath(
+    mount: ResolvedMount,
+    virtualPath: string,
+    signal?: AbortSignal
+  ): Promise<VFSStat | null> {
+    const ancestor = await this.findJsonAncestor(mount, virtualPath, false, signal);
+    if (!ancestor || ancestor.keySegments.length === 0) {
+      return null;
+    }
+    const root = await this.readJsonRoot(
+      mount,
+      ancestor.ancestorSubPath,
+      ancestor.ancestorVirtualPath,
+      signal
+    );
+    const val = traverseJsonPath(root, ancestor.keySegments, virtualPath);
+    const readOnly = isReadOnlyStat(ancestor.ancestorStat, mount.driver);
+    const rendered = isJsonContainer(val) ? formatJsonValue(val) : formatScalarLeaf(val);
+    return {
+      type: "file",
+      size: utf8ByteLength(rendered),
+      mtime: ancestor.ancestorStat.mtime,
+      modeTag: isJsonContainer(val) ? (readOnly ? "j:ro" : "j:rw") : readOnly ? "f:ro" : "f:rw",
+      owner: ancestor.ancestorStat.owner
+    };
+  }
+
+  private async readdirJsonPath(
+    mount: ResolvedMount,
+    virtualPath: string,
+    signal?: AbortSignal
+  ): Promise<VFSDirEntry[] | null> {
+    const ancestor = await this.findJsonAncestor(mount, virtualPath, true, signal);
+    if (!ancestor) {
+      return null;
+    }
+    const root = await this.readJsonRoot(
+      mount,
+      ancestor.ancestorSubPath,
+      ancestor.ancestorVirtualPath,
+      signal
+    );
+    const targetVal = traverseJsonPath(root, ancestor.keySegments, virtualPath);
+    if (!isJsonContainer(targetVal)) {
+      throw VFSError.enotdir(virtualPath);
+    }
+    const readOnly = isReadOnlyStat(ancestor.ancestorStat, mount.driver);
+    const childEntries: Array<[string, unknown]> = Array.isArray(targetVal)
+      ? targetVal.map((item, idx) => [String(idx), item])
+      : Object.entries(targetVal);
+
+    return childEntries.map(([name, val]) => {
+      const container = isJsonContainer(val);
+      const rendered = container ? formatJsonValue(val) : formatScalarLeaf(val);
+      return {
+        name,
+        type: "file",
+        size: utf8ByteLength(rendered),
+        mtime: ancestor.ancestorStat.mtime,
+        modeTag: container ? (readOnly ? "j:ro" : "j:rw") : readOnly ? "f:ro" : "f:rw",
+        owner: ancestor.ancestorStat.owner
+      };
+    });
+  }
+
+  private async readJsonLeafFile(
+    mount: ResolvedMount,
+    virtualPath: string,
+    encoding: VFSEncoding,
+    signal?: AbortSignal
+  ): Promise<string | Uint8Array | null> {
+    const ancestor = await this.findJsonAncestor(mount, virtualPath, false, signal);
+    if (!ancestor || ancestor.keySegments.length === 0) {
+      return null;
+    }
+    const root = await this.readJsonRoot(
+      mount,
+      ancestor.ancestorSubPath,
+      ancestor.ancestorVirtualPath,
+      signal
+    );
+    const val = traverseJsonPath(root, ancestor.keySegments, virtualPath);
+    const rendered = isJsonContainer(val) ? formatJsonValue(val) : formatScalarLeaf(val);
+    return encoding === "binary" ? textEncoder.encode(rendered) : rendered;
+  }
+
+  private async writeJsonLeafFile(
+    mount: ResolvedMount,
+    virtualPath: string,
+    content: string | Uint8Array,
+    signal?: AbortSignal
+  ): Promise<string | null> {
+    const ancestor = await this.findJsonAncestor(mount, virtualPath, false, signal);
+    if (!ancestor || ancestor.keySegments.length === 0) {
+      return null;
+    }
+    if (isReadOnlyStat(ancestor.ancestorStat, mount.driver)) {
+      throw VFSError.erofs(virtualPath);
+    }
+
+    const root = await this.readJsonRoot(
+      mount,
+      ancestor.ancestorSubPath,
+      ancestor.ancestorVirtualPath,
+      signal
+    );
+    const parentSegs = ancestor.keySegments.slice(0, -1);
+    const leafSeg = ancestor.keySegments[ancestor.keySegments.length - 1];
+    const parentVal = traverseJsonPath(root, parentSegs, virtualPath);
+
+    const rawText = typeof content === "string" ? content : textDecoder.decode(content);
+
+    if (Array.isArray(parentVal)) {
+      if (!isArrayIndexSegment(leafSeg)) {
+        throw VFSError.einval(virtualPath, `EINVAL: invalid array index '${leafSeg}'`);
+      }
+      const idx = Number(leafSeg);
+      if (idx > parentVal.length) {
+        throw VFSError.enoent(virtualPath);
+      }
+      const hasExisting = idx < parentVal.length;
+      const nextVal = coerceJsonLeafWrite(
+        rawText,
+        hasExisting ? parentVal[idx] : undefined,
+        hasExisting,
+        virtualPath
+      );
+      parentVal[idx] = nextVal;
+    } else if (isPlainJsonRecord(parentVal)) {
+      const hasExisting = Object.prototype.hasOwnProperty.call(parentVal, leafSeg);
+      const nextVal = coerceJsonLeafWrite(
+        rawText,
+        hasExisting ? parentVal[leafSeg] : undefined,
+        hasExisting,
+        virtualPath
+      );
+      parentVal[leafSeg] = nextVal;
+    } else {
+      throw VFSError.enotdir(virtualPath);
+    }
+
+    const nextJson = formatJsonValue(root);
+    await this.runMutation(
+      mount.driver,
+      () => mount.driver.writeFile(ancestor.ancestorSubPath, nextJson, signal),
+      signal
+    );
+    return ancestor.ancestorVirtualPath;
+  }
+
+  private async unlinkJsonLeafFile(
+    mount: ResolvedMount,
+    virtualPath: string,
+    signal?: AbortSignal
+  ): Promise<string | null> {
+    const ancestor = await this.findJsonAncestor(mount, virtualPath, false, signal);
+    if (!ancestor || ancestor.keySegments.length === 0) {
+      return null;
+    }
+    if (isReadOnlyStat(ancestor.ancestorStat, mount.driver)) {
+      throw VFSError.erofs(virtualPath);
+    }
+    const root = await this.readJsonRoot(
+      mount,
+      ancestor.ancestorSubPath,
+      ancestor.ancestorVirtualPath,
+      signal
+    );
+    const parentSegs = ancestor.keySegments.slice(0, -1);
+    const leafSeg = ancestor.keySegments[ancestor.keySegments.length - 1];
+    const parentVal = traverseJsonPath(root, parentSegs, virtualPath);
+
+    if (Array.isArray(parentVal)) {
+      if (!isArrayIndexSegment(leafSeg)) throw VFSError.enoent(virtualPath);
+      const idx = Number(leafSeg);
+      if (idx >= parentVal.length) throw VFSError.enoent(virtualPath);
+      parentVal.splice(idx, 1);
+    } else if (isPlainJsonRecord(parentVal)) {
+      if (!Object.prototype.hasOwnProperty.call(parentVal, leafSeg)) {
+        throw VFSError.enoent(virtualPath);
+      }
+      delete parentVal[leafSeg];
+    } else {
+      throw VFSError.enotdir(virtualPath);
+    }
+
+    const nextJson = formatJsonValue(root);
+    await this.runMutation(
+      mount.driver,
+      () => mount.driver.writeFile(ancestor.ancestorSubPath, nextJson, signal),
+      signal
+    );
+    return ancestor.ancestorVirtualPath;
+  }
+
+  private async renameJsonLeafPath(
+    oldMount: ResolvedMount,
+    newMount: ResolvedMount,
+    oldVirtualPath: string,
+    newVirtualPath: string,
+    signal?: AbortSignal
+  ): Promise<string | null> {
+    const oldAnc = await this.findJsonAncestor(oldMount, oldVirtualPath, false, signal);
+    const newAnc = await this.findJsonAncestor(newMount, newVirtualPath, false, signal);
+    if (!oldAnc || oldAnc.keySegments.length === 0) {
+      return null;
+    }
+    if (
+      !newAnc ||
+      newAnc.keySegments.length === 0 ||
+      oldAnc.ancestorVirtualPath !== newAnc.ancestorVirtualPath
+    ) {
+      throw VFSError.enotsup("cross-document json rename", oldVirtualPath);
+    }
+    if (isReadOnlyStat(oldAnc.ancestorStat, oldMount.driver)) {
+      throw VFSError.erofs(oldVirtualPath);
+    }
+
+    const root = await this.readJsonRoot(
+      oldMount,
+      oldAnc.ancestorSubPath,
+      oldAnc.ancestorVirtualPath,
+      signal
+    );
+    const oldParent = traverseJsonPath(root, oldAnc.keySegments.slice(0, -1), oldVirtualPath);
+    const oldLeaf = oldAnc.keySegments[oldAnc.keySegments.length - 1];
+
+    let movedValue: unknown;
+    if (Array.isArray(oldParent)) {
+      if (!isArrayIndexSegment(oldLeaf)) throw VFSError.enoent(oldVirtualPath);
+      const idx = Number(oldLeaf);
+      if (idx >= oldParent.length) throw VFSError.enoent(oldVirtualPath);
+      movedValue = oldParent[idx];
+      oldParent.splice(idx, 1);
+    } else if (isPlainJsonRecord(oldParent)) {
+      if (!Object.prototype.hasOwnProperty.call(oldParent, oldLeaf)) {
+        throw VFSError.enoent(oldVirtualPath);
+      }
+      movedValue = oldParent[oldLeaf];
+      delete oldParent[oldLeaf];
+    } else {
+      throw VFSError.enotdir(oldVirtualPath);
+    }
+
+    const newParent = traverseJsonPath(root, newAnc.keySegments.slice(0, -1), newVirtualPath);
+    const newLeaf = newAnc.keySegments[newAnc.keySegments.length - 1];
+    if (Array.isArray(newParent)) {
+      if (!isArrayIndexSegment(newLeaf)) {
+        throw VFSError.einval(newVirtualPath, `EINVAL: invalid array index '${newLeaf}'`);
+      }
+      const idx = Number(newLeaf);
+      if (idx > newParent.length) throw VFSError.enoent(newVirtualPath);
+      newParent.splice(idx, 0, movedValue);
+    } else if (isPlainJsonRecord(newParent)) {
+      newParent[newLeaf] = movedValue;
+    } else {
+      throw VFSError.enotdir(newVirtualPath);
+    }
+
+    const nextJson = formatJsonValue(root);
+    await this.runMutation(
+      oldMount.driver,
+      () => oldMount.driver.writeFile(oldAnc.ancestorSubPath, nextJson, signal),
+      signal
+    );
+    return oldAnc.ancestorVirtualPath;
   }
 
   private async driverReadlink(
@@ -241,6 +737,7 @@ export class SchemanixVFS implements SchemanixFileSystem {
     }
 
     let current = "/";
+    let jsonAncestorMount: ResolvedMount | null = null;
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i];
       current = current === "/" ? `/${seg}` : `${current}/${seg}`;
@@ -265,6 +762,16 @@ export class SchemanixVFS implements SchemanixFileSystem {
         if (this.isMountAncestor(current) && err instanceof VFSError && err.code === "ENOENT") {
           continue;
         }
+        if (
+          jsonAncestorMount &&
+          mount.driver === jsonAncestorMount.driver &&
+          mount.mountPoint === jsonAncestorMount.mountPoint &&
+          err instanceof VFSError &&
+          (err.code === "ENOENT" || err.code === "ENOTDIR")
+        ) {
+          const leafMount = this.matchMount(norm);
+          return { virtualPath: norm, mount: leafMount ?? mount };
+        }
         if (isLast && allowMissingLeaf && err instanceof VFSError && err.code === "ENOENT") {
           return { virtualPath: current, mount };
         }
@@ -279,6 +786,10 @@ export class SchemanixVFS implements SchemanixFileSystem {
         const remaining = segments.slice(i + 1);
         const nextPath = remaining.length > 0 ? joinPath(resolvedBase, ...remaining) : resolvedBase;
         return this.resolveDriverTarget(nextPath, followFinalSymlink, signal, depth + 1, allowMissingLeaf);
+      }
+
+      if (isJsonDocumentCandidate(st, current)) {
+        jsonAncestorMount = mount;
       }
     }
 
@@ -301,7 +812,12 @@ export class SchemanixVFS implements SchemanixFileSystem {
     }
 
     try {
-      const st = await resolved.mount.driver.stat(resolved.mount.subPath, signal);
+      const rawStat = await resolved.mount.driver.stat(resolved.mount.subPath, signal);
+      const st = decorateJsonStat(
+        rawStat,
+        resolved.virtualPath,
+        Boolean(resolved.mount.driver.capabilities.readOnly)
+      );
       this.cache.setStat(norm, st);
       if (resolved.virtualPath !== norm) {
         this.cache.setStat(resolved.virtualPath, st);
@@ -316,6 +832,16 @@ export class SchemanixVFS implements SchemanixFileSystem {
         const synthetic: VFSStat = { type: "directory", size: 0, mtime: new Date(0) };
         this.cache.setStat(norm, synthetic);
         return synthetic;
+      }
+      if (err instanceof VFSError && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+        const jsonStat = await this.statJsonPath(resolved.mount, resolved.virtualPath, signal);
+        if (jsonStat) {
+          this.cache.setStat(norm, jsonStat);
+          if (resolved.virtualPath !== norm) {
+            this.cache.setStat(resolved.virtualPath, jsonStat);
+          }
+          return jsonStat;
+        }
       }
       throw err;
     }
@@ -352,6 +878,16 @@ export class SchemanixVFS implements SchemanixFileSystem {
         this.cache.setLstat(norm, synthetic);
         return synthetic;
       }
+      if (err instanceof VFSError && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+        const jsonStat = await this.statJsonPath(resolved.mount, resolved.virtualPath, signal);
+        if (jsonStat) {
+          this.cache.setLstat(norm, jsonStat);
+          if (resolved.virtualPath !== norm) {
+            this.cache.setLstat(resolved.virtualPath, jsonStat);
+          }
+          return jsonStat;
+        }
+      }
       throw err;
     }
   }
@@ -367,7 +903,9 @@ export class SchemanixVFS implements SchemanixFileSystem {
     let driverEntries: VFSDirEntry[] = [];
     if (resolved.mount) {
       try {
-        driverEntries = await resolved.mount.driver.readdir(resolved.mount.subPath, signal);
+        const rawEntries = await resolved.mount.driver.readdir(resolved.mount.subPath, signal);
+        const readOnlyMount = Boolean(resolved.mount.driver.capabilities.readOnly);
+        driverEntries = rawEntries.map((entry) => decorateJsonDirEntry(entry, readOnlyMount));
       } catch (err) {
         if (
           mountEntries.length > 0 &&
@@ -375,6 +913,10 @@ export class SchemanixVFS implements SchemanixFileSystem {
           err.code === "ENOENT"
         ) {
           driverEntries = [];
+        } else if (err instanceof VFSError && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+          const jsonEntries = await this.readdirJsonPath(resolved.mount, resolved.virtualPath, signal);
+          if (!jsonEntries) throw err;
+          driverEntries = jsonEntries;
         } else {
           throw err;
         }
@@ -413,7 +955,15 @@ export class SchemanixVFS implements SchemanixFileSystem {
       }
       throw VFSError.enoent(path);
     }
-    return resolved.mount.driver.readFile(resolved.mount.subPath, encoding, signal);
+    try {
+      return await resolved.mount.driver.readFile(resolved.mount.subPath, encoding, signal);
+    } catch (err) {
+      if (err instanceof VFSError && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+        const jsonData = await this.readJsonLeafFile(resolved.mount, resolved.virtualPath, encoding, signal);
+        if (jsonData !== null) return jsonData;
+      }
+      throw err;
+    }
   }
 
   async writeFile(
@@ -425,13 +975,36 @@ export class SchemanixVFS implements SchemanixFileSystem {
     if (!resolved.mount) {
       throw VFSError.erofs(path);
     }
-    await this.runMutation(
-      resolved.mount.driver,
-      () => resolved.mount!.driver.writeFile(resolved.mount!.subPath, content, signal),
-      signal
-    );
+    try {
+      await this.runMutation(
+        resolved.mount.driver,
+        () => resolved.mount!.driver.writeFile(resolved.mount!.subPath, content, signal),
+        signal
+      );
+    } catch (err) {
+      if (
+        err instanceof VFSError &&
+        (err.code === "ENOENT" || err.code === "ENOTDIR" || err.code === "ENOTSUP")
+      ) {
+        const ancestorPath = await this.writeJsonLeafFile(
+          resolved.mount,
+          resolved.virtualPath,
+          content,
+          signal
+        );
+        if (!ancestorPath) throw err;
+        this.cache.invalidatePath(ancestorPath);
+      } else {
+        throw err;
+      }
+    }
     this.cache.invalidatePath(path);
     this.cache.invalidatePath(resolved.virtualPath);
+    const leafName = basename(resolved.virtualPath);
+    if (leafName === "title" || leafName === "type" || leafName === "isPinned") {
+      this.cache.invalidatePath(dirname(dirname(normalizePath(path))));
+      this.cache.invalidatePath(dirname(dirname(resolved.virtualPath)));
+    }
   }
 
   async rename(oldPath: string, newPath: string, signal?: AbortSignal): Promise<void> {
@@ -443,11 +1016,30 @@ export class SchemanixVFS implements SchemanixFileSystem {
     if (from.mount.driver !== to.mount.driver || from.mount.mountPoint !== to.mount.mountPoint) {
       throw VFSError.enotsup("cross-mount rename", oldPath);
     }
-    await this.runMutation(
-      from.mount.driver,
-      () => from.mount!.driver.rename(from.mount!.subPath, to.mount!.subPath, signal),
-      signal
-    );
+    try {
+      await this.runMutation(
+        from.mount.driver,
+        () => from.mount!.driver.rename(from.mount!.subPath, to.mount!.subPath, signal),
+        signal
+      );
+    } catch (err) {
+      if (
+        err instanceof VFSError &&
+        (err.code === "ENOENT" || err.code === "ENOTDIR" || err.code === "ENOTSUP")
+      ) {
+        const ancestorPath = await this.renameJsonLeafPath(
+          from.mount,
+          to.mount,
+          from.virtualPath,
+          to.virtualPath,
+          signal
+        );
+        if (!ancestorPath) throw err;
+        this.cache.invalidatePath(ancestorPath);
+      } else {
+        throw err;
+      }
+    }
     this.cache.invalidatePath(oldPath);
     this.cache.invalidatePath(newPath);
     this.cache.invalidatePath(from.virtualPath);
@@ -459,13 +1051,35 @@ export class SchemanixVFS implements SchemanixFileSystem {
     if (!resolved.mount) {
       throw VFSError.enoent(path);
     }
-    await this.runMutation(
-      resolved.mount.driver,
-      () => resolved.mount!.driver.unlink(resolved.mount!.subPath, signal),
-      signal
-    );
+    try {
+      await this.runMutation(
+        resolved.mount.driver,
+        () => resolved.mount!.driver.unlink(resolved.mount!.subPath, signal),
+        signal
+      );
+    } catch (err) {
+      if (
+        err instanceof VFSError &&
+        (err.code === "ENOENT" || err.code === "ENOTDIR" || err.code === "ENOTSUP")
+      ) {
+        const ancestorPath = await this.unlinkJsonLeafFile(
+          resolved.mount,
+          resolved.virtualPath,
+          signal
+        );
+        if (!ancestorPath) throw err;
+        this.cache.invalidatePath(ancestorPath);
+      } else {
+        throw err;
+      }
+    }
     this.cache.invalidatePath(path);
     this.cache.invalidatePath(resolved.virtualPath);
+    const leafName = basename(resolved.virtualPath);
+    if (leafName === "title" || leafName === "type" || leafName === "isPinned") {
+      this.cache.invalidatePath(dirname(dirname(normalizePath(path))));
+      this.cache.invalidatePath(dirname(dirname(resolved.virtualPath)));
+    }
   }
 
   async mkdir(path: string, signal?: AbortSignal): Promise<void> {
@@ -494,6 +1108,11 @@ export class SchemanixVFS implements SchemanixFileSystem {
     );
     this.cache.invalidatePath(path);
     this.cache.invalidatePath(resolved.virtualPath);
+    const leafName = basename(resolved.virtualPath);
+    if (leafName === "title" || leafName === "type" || leafName === "isPinned") {
+      this.cache.invalidatePath(dirname(dirname(normalizePath(path))));
+      this.cache.invalidatePath(dirname(dirname(resolved.virtualPath)));
+    }
   }
 
   async symlink(target: string, linkPath: string, signal?: AbortSignal): Promise<void> {

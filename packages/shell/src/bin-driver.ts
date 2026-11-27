@@ -14,18 +14,28 @@ export const COMMAND_MANUALS: Record<string, string> = {
     "  -o, --owner   jump to /home/<owner> of [dir] (or current directory if omitted)\n\nEXAMPLES\n" +
     "  cd -o Cyber_Sprawl\n  cd -o\n  cd ~Random_Variable/scenarios\n",
   ls:
-    "NAME\n  ls - list directory contents\n\nSYNOPSIS\n  ls [-la1hitSrTv] [-O cols] [-s field] [-w expr] [path...]\n\nOPTIONS\n" +
+    "NAME\n  ls - list directory contents\n\nSYNOPSIS\n  ls [-la1hitSrTvNUd] [-O cols] [-s field] [-w expr] [path...]\n\nOPTIONS\n" +
     "  -l  long listing (tag, id, owner, size/metric, date with year, name)\n" +
     "  -T, --full-time  long listing with YYYY-MM-DD-HH:MM:SS.TZ timestamps\n" +
     "  -O, --stats <c>  include stat columns (plays,actions,votes,saves,comments,rating,flags,tags,owner,all)\n" +
     "  -v, --verbose    long listing showing all available stat columns + header\n" +
     "  -s, --sort <f>   sort by field (name,time,size,owner,mode,type,plays,actions,votes,saves,comments,rating; prefix -/+)\n" +
-    "  -w, --where <e>  filter by attribute expression (e.g. -w 'plays>=1k' -w 'scripts && !prv' -w tags~noir)\n" +
+    "  -w, --where <e>  filter by attribute expression (e.g. -w 'plays>=1k' -w 'scripts && !prv' -w tags~noir -w json)\n" +
+    "  -U  unsorted (preserve underlying array/entry order)\n" +
+    "  -N  literal unquoted names (disable TTY shell quoting)\n" +
+    "  -d  list directories and j:* JSON nodes themselves rather than their contents\n" +
     "  -a  include dotfiles and . / ..\n  -i  show shortId/id in grid mode\n" +
     "  -1  one entry per line\n  -h  human-readable byte sizes and counts\n" +
     "  -t  sort by modified time descending\n  -S  sort by size/metric descending\n" +
     "  -r  reverse sort order\n",
   cat: "NAME\n  cat - concatenate and print files\n\nSYNOPSIS\n  cat [-n] [file...]\n",
+  json:
+    "NAME\n  json - format or extract fields from JSON nodes/files or stdin\n\nSYNOPSIS\n" +
+    "  json [-r | --raw] [-c | --compact] [.path] [file...]\n\nEXAMPLES\n" +
+    "  json -r .keys storyCards/Molly\n  json .[0].title storyCards\n",
+  yaml:
+    "NAME\n  yaml - convert between JSON and YAML\n\nSYNOPSIS\n  yaml [-j | --json] [file...]\n\nOPTIONS\n" +
+    "  -j, --json  convert YAML input to pretty JSON\n",
   grep:
     "NAME\n  grep - search lines matching a pattern\n\nSYNOPSIS\n  grep [-inrRvlc] <pattern> [path...]\n",
   head: "NAME\n  head - output the first lines of files\n\nSYNOPSIS\n  head [-n count] [file...]\n",
@@ -37,9 +47,9 @@ export const COMMAND_MANUALS: Record<string, string> = {
     "  hexdump [-C] [-n length] [-s offset] [file...]\n\nEXAMPLES\n  hexdump ~/adventures/active/cards/Molly.yaml | more\n  cat card.yaml | hexdump -n 128\n",
   hd: "NAME\n  hd - alias for hexdump\n\nSYNOPSIS\n  hd [-C] [-n length] [-s offset] [file...]\n",
   more:
-    "NAME\n  more - paginate terminal output (Space=page, Enter=line, b=back, q=quit)\n\nSYNOPSIS\n  more [file...]\n",
+    "NAME\n  more - paginate terminal output (Space=page, Enter=line, b=back, y=JSON/YAML, q=quit)\n\nSYNOPSIS\n  more [-y] [file...]\n",
   less:
-    "NAME\n  less - paginate terminal output (alias for more; Space/f=page, Enter/j=line, b=back, q=quit)\n\nSYNOPSIS\n  less [file...]\n",
+    "NAME\n  less - paginate terminal output (Space/f=page, Enter/j=line, b=back, y=JSON/YAML, q=quit)\n\nSYNOPSIS\n  less [-y] [file...]\n",
   alias:
     "NAME\n  alias - define or display command aliases\n\nSYNOPSIS\n  alias [name[=value]...]\n",
   unalias:
@@ -64,8 +74,8 @@ export const COMMAND_MANUALS: Record<string, string> = {
   scp: "NAME\n  scp - copy files between VFS paths and local:/path\n\nSYNOPSIS\n  scp [-rR] <src...> <dst>\n",
   mv: "NAME\n  mv - rename or move files atomically when on same mount\n\nSYNOPSIS\n  mv <src...> <dst>\n",
   rm: "NAME\n  rm - remove files or cards (prompts unless -f is passed)\n\nSYNOPSIS\n  rm [-fi] [-rR] <target...>\n",
-  edit: "NAME\n  edit, nano - open interactive file editor\n\nSYNOPSIS\n  edit <file>\n",
-  nano: "NAME\n  nano - alias for edit\n\nSYNOPSIS\n  nano <file>\n",
+  edit: "NAME\n  edit, nano - open interactive file editor (-y starts in YAML view; Alt+Y toggles JSON<->YAML)\n\nSYNOPSIS\n  edit [-y] <file>\n",
+  nano: "NAME\n  nano - alias for edit\n\nSYNOPSIS\n  nano [-y] <file>\n",
   echo: "NAME\n  echo - write arguments to stdout\n\nSYNOPSIS\n  echo [-n] [text...]\n",
   export:
     "NAME\n  export - set environment variables or export JSON/dir backup\n\nSYNOPSIS\n" +

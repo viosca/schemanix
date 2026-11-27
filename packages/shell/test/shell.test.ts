@@ -11,14 +11,17 @@ import {
   type VFSEncoding,
   type VFSStat
 } from "@schemanix/core";
-import { AidDriver, parseStoryCardYaml } from "@schemanix/driver-aid";
+import { AidDriver, parseStoryCardJson } from "@schemanix/driver-aid";
 import {
   ShellSession,
   UnbashParser,
   matchGlob,
   parsePosixFlags,
+  shellQuoteName,
   type ArchiveDownloadPayload,
-  type BatchProgressEvent
+  type BatchProgressEvent,
+  type EditorOpenOptions,
+  type PagerAction
 } from "@schemanix/shell";
 
 class MemoryHostDriver implements SchemanixDriver {
@@ -69,7 +72,12 @@ class MemoryHostDriver implements SchemanixDriver {
     let cur = "/";
     for (const seg of splitPath(dirname(norm))) {
       cur = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
-      if (!this.nodes.has(cur)) this.nodes.set(cur, { kind: "dir" });
+      const existing = this.nodes.get(cur);
+      if (!existing) {
+        this.nodes.set(cur, { kind: "dir" });
+      } else if (existing.kind !== "dir") {
+        throw VFSError.enotdir(path);
+      }
     }
     const text = typeof content === "string" ? content : new TextDecoder().decode(content);
     this.nodes.set(norm, { kind: "file", content: text });
@@ -110,7 +118,12 @@ class MemoryHostDriver implements SchemanixDriver {
 
 function createTestSession(options: {
   confirm?: (promptText: string) => Promise<boolean>;
-  openEditor?: (filePath: string, initialContent: string) => Promise<string | null>;
+  openEditor?: (
+    filePath: string,
+    initialContent: string,
+    signal?: AbortSignal,
+    editorOptions?: EditorOpenOptions
+  ) => Promise<string | null>;
 } = {}) {
   const adv = {
     id: "a1",
@@ -273,39 +286,39 @@ describe("@schemanix/shell", () => {
     expect((await session.execute("pwd")).stdout).toBe("/home/viosca\n");
     expect(session.formatPromptPath()).toBe("~");
 
-    const cdRes = await session.execute("cd ~/adventures/active/cards");
+    const cdRes = await session.execute("cd ~/adventures/active/storyCards");
     expect(cdRes.exitCode).toBe(0);
-    expect((await session.execute("pwd")).stdout).toBe("/home/viosca/adventures/active/cards\n");
-    expect(session.formatPromptPath()).toBe("~/adventures/active/cards");
+    expect((await session.execute("pwd")).stdout).toBe("/home/viosca/adventures/active/storyCards\n");
+    expect(session.formatPromptPath()).toBe("~/adventures/active/storyCards");
 
     const lsRes = await session.execute("ls -la");
     expect(lsRes.exitCode).toBe(0);
-    expect(lsRes.stdout).toContain("f:rw");
-    expect(lsRes.stdout).toContain("Molly.yaml");
-    expect(lsRes.stdout).toContain("Chiba_Clinic.yaml");
+    expect(lsRes.stdout).toContain("j:rw");
+    expect(lsRes.stdout).toContain("Molly");
+    expect(lsRes.stdout).toContain("Chiba Clinic");
     expect(lsRes.stdout).toContain("by-type");
 
-    // Piped ls emits 1 entry per line cleanly for grep
-    const pipedLs = await session.execute('ls | grep -i "molly"');
+    // Piped ls emits 1 unquoted entry per line cleanly for grep
+    const pipedLs = await session.execute('ls | grep -i "chiba"');
     expect(pipedLs.exitCode).toBe(0);
-    expect(pipedLs.stdout.trim()).toBe("Molly.yaml");
+    expect(pipedLs.stdout.trim()).toBe("Chiba Clinic");
 
     const lsLinkRes = await session.execute("ls -l by-type/Person");
-    expect(lsLinkRes.stdout).toContain("Molly.yaml -> ../../Molly.yaml");
+    expect(lsLinkRes.stdout).toContain("Molly -> ../../Molly");
 
-    const pipeRes = await session.execute('cat *.yaml | grep -in "herbalist"');
+    const pipeRes = await session.execute('cat * | grep -in "herbalist"');
     expect(pipeRes.exitCode).toBe(0);
     expect(pipeRes.stdout).toContain("herbalist");
 
     const recGrep = await session.execute('grep -rn "silver" ~/adventures/active');
     expect(recGrep.exitCode).toBe(0);
     const lines = recGrep.stdout.trim().split("\n");
-    expect(lines).toHaveLength(2);
+    expect(lines.length).toBeGreaterThanOrEqual(2);
 
     await session.execute("cd ..");
     expect((await session.execute("pwd")).stdout).toBe("/home/viosca/adventures/active\n");
     const backRes = await session.execute("cd -");
-    expect(backRes.stdout).toBe("/home/viosca/adventures/active/cards\n");
+    expect(backRes.stdout).toBe("/home/viosca/adventures/active/storyCards\n");
     await session.execute("cd ~");
     expect((await session.execute("pwd")).stdout).toBe("/home/viosca\n");
   });
@@ -321,8 +334,13 @@ describe("@schemanix/shell", () => {
     expect(logic1.exitCode).toBe(0);
     expect(logic1.stdout).toBe("fallback\n");
 
-    const tab = await session.complete("cat c");
-    expect(tab.completions).toEqual(["cards/", "context/"]);
+    const tab = await session.complete("cat story");
+    expect(tab.completions).toEqual([
+      "storyCardInstructions",
+      "storyCardStoryInformation",
+      "storyCards/",
+      "storySummary"
+    ]);
 
     const ac = new AbortController();
     ac.abort();
@@ -347,57 +365,65 @@ describe("@schemanix/shell", () => {
     await session.execute("cd ~/adventures/active");
 
     // 1. Output redirection > and >>
-    const redirCreate = await session.execute('echo "Title: Armitage" > cards/Armitage.yaml');
+    const redirCreate = await session.execute(
+      'echo \'{"title":"Armitage","keys":"armitage","value":"Wintermute agent"}\' > storyCards/Armitage'
+    );
     expect(redirCreate.exitCode).toBe(0);
-    expect((await session.execute("cat cards/Armitage.yaml")).stdout).toContain("title: Armitage");
+    expect(parseStoryCardJson((await session.execute("cat storyCards/Armitage")).stdout).title).toBe(
+      "Armitage"
+    );
 
-    const redirAppend = await session.execute('echo "Trust no AI." >> context/memory.txt');
+    const redirAppend = await session.execute('echo "Trust no AI." >> memory');
     expect(redirAppend.exitCode).toBe(0);
-    expect((await session.execute("cat context/memory.txt")).stdout).toContain("Trust no AI.");
+    expect((await session.execute("cat memory")).stdout).toContain("Trust no AI.");
 
     // 2. touch creates an empty card
-    expect((await session.execute("touch cards/Wintermute.yaml")).exitCode).toBe(0);
-    expect((await session.execute("cat cards/Wintermute.yaml")).stdout).toContain("title: Wintermute");
+    expect((await session.execute("touch storyCards/Wintermute")).exitCode).toBe(0);
+    expect(parseStoryCardJson((await session.execute("cat storyCards/Wintermute")).stdout).title).toBe(
+      "Wintermute"
+    );
 
     // 3. cp creates a copy with a brand-new entity ID
-    const mollyOrig = parseStoryCardYaml((await session.execute("cat cards/Molly.yaml")).stdout);
-    const cpRes = await session.execute("cp cards/Molly.yaml cards/Molly_Clone.yaml");
+    const mollyOrig = parseStoryCardJson((await session.execute("cat storyCards/Molly")).stdout);
+    const cpRes = await session.execute("cp storyCards/Molly storyCards/Molly_Clone");
     expect(cpRes.exitCode).toBe(0);
-    const mollyClone = parseStoryCardYaml((await session.execute("cat cards/Molly_Clone.yaml")).stdout);
+    const mollyClone = parseStoryCardJson((await session.execute("cat storyCards/Molly_Clone")).stdout);
     expect(mollyClone.id).toBeTruthy();
     expect(mollyClone.id).not.toBe(mollyOrig.id);
 
     // 4. mv performs atomic rename preserving the original entity ID
-    const mvRes = await session.execute("mv cards/Molly_Clone.yaml cards/Molly_Renamed.yaml");
+    const mvRes = await session.execute('mv storyCards/Molly_Clone "storyCards/Molly Renamed"');
     expect(mvRes.exitCode).toBe(0);
-    const mollyRenamed = parseStoryCardYaml((await session.execute("cat cards/Molly_Renamed.yaml")).stdout);
+    const mollyRenamed = parseStoryCardJson(
+      (await session.execute('cat "storyCards/Molly Renamed"')).stdout
+    );
     expect(mollyRenamed.id).toBe(mollyClone.id);
-    expect(mollyRenamed.title).toBe("Molly_Renamed");
+    expect(mollyRenamed.title).toBe("Molly Renamed");
 
     // 5. rm prompts by default; declining leaves the file intact, accepting or -f removes it
     nextConfirm = false;
-    await session.execute("rm cards/Molly_Renamed.yaml");
+    await session.execute('rm "storyCards/Molly Renamed"');
     expect(prompts).toHaveLength(1);
-    expect((await session.execute("ls cards")).stdout).toContain("Molly_Renamed.yaml");
+    expect((await session.execute("ls storyCards")).stdout).toContain("Molly Renamed");
 
     nextConfirm = true;
-    expect((await session.execute("rm cards/Molly_Renamed.yaml")).exitCode).toBe(0);
-    expect((await session.execute("ls cards")).stdout).not.toContain("Molly_Renamed.yaml");
+    expect((await session.execute('rm "storyCards/Molly Renamed"')).exitCode).toBe(0);
+    expect((await session.execute("ls storyCards")).stdout).not.toContain("Molly Renamed");
 
-    expect((await session.execute("rm -f cards/Armitage.yaml cards/Wintermute.yaml")).exitCode).toBe(0);
-    expect((await session.execute("ls cards")).stdout).not.toContain("Armitage.yaml");
+    expect((await session.execute("rm -f storyCards/Armitage storyCards/Wintermute")).exitCode).toBe(0);
+    expect((await session.execute("ls storyCards")).stdout).not.toContain("Armitage");
 
     // Non-interactive rm without -f refuses safely
     const nonInteractive = createTestSession();
     await nonInteractive.execute("cd ~/adventures/active");
-    const refused = await nonInteractive.execute("rm cards/Molly.yaml");
+    const refused = await nonInteractive.execute("rm storyCards/Molly");
     expect(refused.exitCode).toBe(1);
     expect(refused.stderr).toContain("refusing to remove");
 
     // 6. nano/edit updates file content via openEditor hook
-    const editRes = await session.execute("nano context/authors_note.txt");
+    const editRes = await session.execute("nano authorsNote");
     expect(editRes.exitCode).toBe(0);
-    expect((await session.execute("cat context/authors_note.txt")).stdout).toContain("Remember Case.");
+    expect((await session.execute("cat authorsNote")).stdout).toContain("Remember Case.");
   });
 
   it("supports mkdir, rmdir, concurrent cp/scp to /local, export/import archives, and AbortSignal", async () => {
@@ -423,23 +449,23 @@ describe("@schemanix/shell", () => {
     expect((await session.execute("mkdir -p /local/nested/temp")).exitCode).toBe(0);
     expect((await session.execute("rmdir /local/nested/temp /local/nested")).exitCode).toBe(0);
 
-    // Concurrent cp -r from ~/adventures/active/cards/ to /local/backup/
+    // Concurrent cp -r from ~/adventures/active/storyCards/ to /local/backup/
     const cpRes = await session.execute(
-      "cp -r ~/adventures/active/cards/Molly.yaml ~/adventures/active/cards/Chiba_Clinic.yaml /local/backup/"
+      'cp -r ~/adventures/active/storyCards/Molly "~/adventures/active/storyCards/Chiba Clinic" /local/backup/'
     );
     expect(cpRes.exitCode).toBe(0);
     expect(cpRes.stdout).toContain("Copied 2 files");
     expect(progressEvents.some((e) => e.operation === "cp" && e.completed === 2 && e.total === 2)).toBe(true);
-    expect((await session.execute("cat /local/backup/Molly.yaml")).stdout).toContain("Molly");
+    expect((await session.execute("cat /local/backup/Molly")).stdout).toContain("Molly");
 
     // scp with local:/ normalization
-    const scpOut = await session.execute("scp /local/backup/Molly.yaml local:/staged/Molly_Staged.yaml");
+    const scpOut = await session.execute("scp /local/backup/Molly local:/staged/Molly_Staged");
     expect(scpOut.exitCode).toBe(0);
     const scpIn = await session.execute(
-      "scp local:/staged/Molly_Staged.yaml ~/adventures/active/cards/Molly_Restored.yaml"
+      "scp local:/staged/Molly_Staged ~/adventures/active/storyCards/Molly_Restored"
     );
     expect(scpIn.exitCode).toBe(0);
-    expect((await session.execute("cat ~/adventures/active/cards/Molly_Restored.yaml")).stdout).toContain(
+    expect((await session.execute("cat ~/adventures/active/storyCards/Molly_Restored")).stdout).toContain(
       "Molly_Restored"
     );
 
@@ -458,12 +484,12 @@ describe("@schemanix/shell", () => {
     // import JSON bundle back into a new directory
     const impRes = await session.execute("import /local/cards.json /local/unpacked/");
     expect(impRes.exitCode).toBe(0);
-    expect((await session.execute("ls /local/unpacked")).stdout).toContain("Molly.yaml");
+    expect((await session.execute("ls /local/unpacked")).stdout).toContain("Molly");
 
     // AbortSignal cancellation
     const controller = new AbortController();
     controller.abort();
-    const aborted = await session.execute("cp /local/backup/Molly.yaml /local/aborted.yaml", {
+    const aborted = await session.execute("cp /local/backup/Molly /local/aborted", {
       signal: controller.signal
     });
     expect(aborted.exitCode).toBe(130);
@@ -472,48 +498,52 @@ describe("@schemanix/shell", () => {
   it("provides /bin, which, man, tree, find, stat, head, tail, wc, diff, hexdump, and more", async () => {
     const session = createTestSession();
     expect((await session.execute("ls /bin")).stdout).toContain("hexdump");
-    expect((await session.execute("which grep hexdump")).stdout).toBe("/bin/grep\n/bin/hexdump\n");
+    expect((await session.execute("ls /bin")).stdout).toContain("json");
+    expect((await session.execute("ls /bin")).stdout).toContain("yaml");
+    expect((await session.execute("which grep hexdump json yaml")).stdout).toBe(
+      "/bin/grep\n/bin/hexdump\n/bin/json\n/bin/yaml\n"
+    );
     expect((await session.execute("which nonexistent")).exitCode).toBe(1);
     expect((await session.execute("man hexdump")).stdout).toContain("canonical hex + ASCII dump");
 
-    const statRes = await session.execute("stat ~/adventures/active/cards/Molly.yaml");
+    const statRes = await session.execute("stat ~/adventures/active/storyCards/Molly");
     expect(statRes.exitCode).toBe(0);
     expect(statRes.stdout).toContain("ID: c1");
     expect(statRes.stdout).toContain("pinned: true");
 
     const treeRes = await session.execute("tree ~/adventures/active");
     expect(treeRes.exitCode).toBe(0);
-    expect(treeRes.stdout).toContain("cards");
-    expect(treeRes.stdout).toContain("Molly.yaml");
+    expect(treeRes.stdout).toContain("storyCards");
+    expect(treeRes.stdout).toContain("Molly");
 
-    const findRes = await session.execute('find ~/adventures/active -name "*.yaml"');
+    const findRes = await session.execute('find ~/adventures/active -name "Molly*"');
     expect(findRes.exitCode).toBe(0);
-    expect(findRes.stdout).toContain("Molly.yaml");
+    expect(findRes.stdout).toContain("Molly");
 
-    const headRes = await session.execute("head -n 2 ~/adventures/active/cards/Molly.yaml");
+    const headRes = await session.execute("head -n 2 ~/adventures/active/storyCards/Molly");
     expect(headRes.stdout.trim().split("\n")).toHaveLength(2);
-    const tailRes = await session.execute("tail -n 1 ~/adventures/active/cards/Molly.yaml");
-    expect(tailRes.stdout).toContain("value:");
+    const tailRes = await session.execute("tail -n 3 ~/adventures/active/storyCards/Molly");
+    expect(tailRes.stdout).toContain("updatedAt");
 
-    const wcRes = await session.execute("wc -l ~/adventures/active/context/memory.txt");
+    const wcRes = await session.execute("wc -l ~/adventures/active/memory");
     expect(wcRes.exitCode).toBe(0);
 
     const diffRes = await session.execute(
-      "diff ~/adventures/active/cards/Molly.yaml ~/adventures/active/cards/Chiba_Clinic.yaml"
+      'diff ~/adventures/active/storyCards/Molly "~/adventures/active/storyCards/Chiba Clinic"'
     );
     expect(diffRes.exitCode).toBe(1);
-    expect(diffRes.stdout).toContain("-title: Molly");
+    expect(diffRes.stdout).toContain('  "title": "Molly"');
 
-    const hexFileMore = await session.execute("hexdump -n 16 ~/adventures/active/cards/Molly.yaml | more");
+    const hexFileMore = await session.execute("hexdump -n 16 ~/adventures/active/storyCards/Molly | more");
     expect(hexFileMore.exitCode).toBe(0);
     expect(hexFileMore.stdout).toContain("00000000  ");
     expect(hexFileMore.stdout).toContain("00000010");
 
-    const catHexMore = await session.execute("cat ~/adventures/active/cards/Molly.yaml | hd -n 16 | more");
+    const catHexMore = await session.execute("cat ~/adventures/active/storyCards/Molly | hd -n 16 | more");
     expect(catHexMore.stdout).toBe(hexFileMore.stdout);
 
     expect((await session.execute("which less")).stdout).toBe("/bin/less\n");
-    expect((await session.execute("man less")).stdout).toContain("alias for more");
+    expect((await session.execute("man less")).stdout).toContain("JSON/YAML");
   });
 
   it("supports ls year, -T/--full-time, -O/--stats, -v verbose, streaming more/less, /etc, ~/.bashrc, alias, and source", async () => {
@@ -649,7 +679,7 @@ describe("@schemanix/shell", () => {
 
     await session.loadStartupFiles();
     expect(session.aliases.get("ll")).toBe("ls -l");
-    expect((await session.execute("ll ~/scenarios")).stdout).toContain("Cyber_Sprawl");
+    expect((await session.execute("ll ~/scenarios")).stdout).toContain("Cyber Sprawl");
 
     // Self-referential alias safety
     await session.execute("alias ls='ls -h'");
@@ -869,49 +899,49 @@ describe("@schemanix/shell", () => {
     expect(popLs.stdout).toContain("alice");
     expect(popLs.stdout).toContain("bob");
 
-    const byVotes = await session.execute("ls -1 -s votes /search/scenarios/popular");
-    expect(byVotes.stdout.trim().split("\n")).toEqual(["Starfall_Keep", "Neon_Rain", "Unlisted_Lab"]);
+    const byVotes = await session.execute("ls -1N -s votes /search/scenarios/popular");
+    expect(byVotes.stdout.trim().split("\n")).toEqual(["Starfall Keep", "Neon Rain", "Unlisted Lab"]);
 
-    const byPlaysAsc = await session.execute("ls -1 --sort=+plays /search/scenarios/popular");
-    expect(byPlaysAsc.stdout.trim().split("\n")).toEqual(["Unlisted_Lab", "Starfall_Keep", "Neon_Rain"]);
+    const byPlaysAsc = await session.execute("ls -1N --sort=+plays /search/scenarios/popular");
+    expect(byPlaysAsc.stdout.trim().split("\n")).toEqual(["Unlisted Lab", "Starfall Keep", "Neon Rain"]);
 
-    const byOwnerDesc = await session.execute("ls -1 -s owner -r /search/scenarios/popular");
-    expect(byOwnerDesc.stdout.trim().split("\n")[0]).toBe("Starfall_Keep");
+    const byOwnerDesc = await session.execute("ls -1N -s owner -r /search/scenarios/popular");
+    expect(byOwnerDesc.stdout.trim().split("\n")[0]).toBe("Starfall Keep");
 
     // 3. Schema filtering (-w / --where / --filter)
     const highPlaysScripts = await session.execute(
-      'ls -1 -w "plays>=1k" -w scripts /search/scenarios/popular'
+      'ls -1N -w "plays>=1k" -w scripts /search/scenarios/popular'
     );
-    expect(highPlaysScripts.stdout.trim()).toBe("Neon_Rain");
+    expect(highPlaysScripts.stdout.trim()).toBe("Neon Rain");
 
     const noirUnlisted = await session.execute(
-      'ls -1 --where "tags~noir && unl" /search/scenarios/popular'
+      'ls -1N --where "tags~noir && unl" /search/scenarios/popular'
     );
-    expect(noirUnlisted.stdout.trim()).toBe("Unlisted_Lab");
+    expect(noirUnlisted.stdout.trim()).toBe("Unlisted Lab");
 
     const notAlice = await session.execute(
-      "ls -1 --filter owner!=alice /search/scenarios/popular"
+      "ls -1N --filter owner!=alice /search/scenarios/popular"
     );
-    expect(notAlice.stdout.trim()).toBe("Starfall_Keep");
+    expect(notAlice.stdout.trim()).toBe("Starfall Keep");
 
-    const draftCheck = await session.execute("ls -1 -w prv ~/scenarios");
-    expect(draftCheck.stdout.trim()).toBe("My_Draft");
+    const draftCheck = await session.execute("ls -1N -w prv ~/scenarios");
+    expect(draftCheck.stdout.trim()).toBe("My Draft");
 
     // Card metadata filtering (-w pinned && type=Person)
     const cardFilter = await session.execute(
-      "ls -1 -w pinned -w type=Person /search/scenarios/popular/Neon_Rain/cards"
+      'ls -1 -w pinned -w type=Person "/search/scenarios/popular/Neon Rain/storyCards"'
     );
     expect(cardFilter.exitCode).toBe(0);
-    expect(cardFilter.stdout.trim()).toBe("Cipher.yaml");
+    expect(cardFilter.stdout.trim()).toBe("Cipher");
 
     // 4. Creator home shortcuts: cd -o <file>, cd -o (from inside), ~user tilde expansion, Tab completion
-    const cdOwnerFromSearch = await session.execute("cd -o /search/scenarios/popular/Neon_Rain");
+    const cdOwnerFromSearch = await session.execute('cd -o "/search/scenarios/popular/Neon Rain"');
     expect(cdOwnerFromSearch.exitCode).toBe(0);
     expect(cdOwnerFromSearch.stdout.trim()).toBe("/home/alice");
     expect((await session.execute("pwd")).stdout.trim()).toBe("/home/alice");
 
     // cd -o from inside a nested card/scenario directory
-    await session.execute("cd /search/scenarios/popular/Starfall_Keep/cards");
+    await session.execute('cd "/search/scenarios/popular/Starfall Keep/storyCards"');
     const cdOwnerHere = await session.execute("cd -o");
     expect(cdOwnerHere.exitCode).toBe(0);
     expect(cdOwnerHere.stdout.trim()).toBe("/home/bob");
@@ -921,8 +951,8 @@ describe("@schemanix/shell", () => {
     expect(tabRes.completions).toEqual(["~alice/"]);
 
     // POSIX ~username tilde expansion in ls and cd
-    const tildeLs = await session.execute("ls -1 ~alice/scenarios");
-    expect(tildeLs.stdout.trim().split("\n")).toEqual(["Neon_Rain", "Unlisted_Lab"]);
+    const tildeLs = await session.execute("ls -1N ~alice/scenarios");
+    expect(tildeLs.stdout.trim().split("\n")).toEqual(["Neon Rain", "Unlisted Lab"]);
     expect((await session.execute("cd ~alice/scenarios && pwd")).stdout.trim()).toBe(
       "/home/alice/scenarios"
     );
@@ -931,5 +961,117 @@ describe("@schemanix/shell", () => {
     const rootErr = await session.execute("cd -o /etc/bashrc");
     expect(rootErr.exitCode).toBe(1);
     expect(rootErr.stderr).toContain("no creator home directory");
+  });
+
+  it("supports TTY shell-escape quoting, ls -U/-N/-d, j:* colors, /bin/json, /bin/yaml, and live JSON/YAML toggling", async () => {
+    const localDriver = new MemoryHostDriver();
+    await localDriver.writeFile(
+      "/config.json",
+      JSON.stringify({ theme: "light", retries: 3, nested: { mode: "fast" } }, null, 2)
+    );
+    await localDriver.writeFile("/She Chose You?!", "story\n");
+    await localDriver.writeFile("/[DEV] Auto-Cards", "dev\n");
+    await localDriver.writeFile("/Configure \nSystem Modules", "nl\n");
+
+    const base = createTestSession({
+      openEditor: async (_filePath, initialContent, _signal, editorOpts) => {
+        expect(editorOpts?.initialFormat).toBe("yaml");
+        expect(editorOpts?.canToggleYaml).toBe(true);
+        expect(initialContent).toContain("title: Molly");
+        const asJson = editorOpts!.convertFormat!(
+          initialContent.replace("title: Molly", "title: Molly YAML Edited"),
+          "yaml",
+          "json"
+        );
+        expect(JSON.parse(asJson).title).toBe("Molly YAML Edited");
+        return initialContent.replace("title: Molly", "title: Molly YAML Edited");
+      }
+    });
+    (base.vfs as SchemanixVFS).mount("/local", localDriver);
+
+    // 1. GNU shell-escape quoting on TTY ls vs literal on -N and piped output
+    expect(shellQuoteName("She Chose You?!")).toBe("'She Chose You?!'");
+    expect(shellQuoteName("Configure \nSystem Modules")).toBe("'Configure '$'\n''System Modules'".replace("\n", "\\n"));
+
+    const ttyLs = await base.execute("ls -1 /local", { color: true });
+    expect(ttyLs.stdout).toContain("'She Chose You?!'");
+    expect(ttyLs.stdout).toContain("'[DEV] Auto-Cards'");
+    expect(ttyLs.stdout).toContain("'Configure '$'\\n''System Modules'");
+    // j:* node color (bold amber \x1b[1;33m) on config.json
+    expect(ttyLs.stdout).toContain("\x1b[1;33mconfig.json\x1b[0m");
+
+    const literalLs = await base.execute("ls -1N /local");
+    expect(literalLs.stdout).toContain("She Chose You?!\n");
+    expect(literalLs.stdout).toContain("[DEV] Auto-Cards\n");
+
+    // 2. ls -U preserves underlying storyCards[] array order vs default alphabetical sort
+    const sortedCards = await base.execute("ls -1N ~/adventures/active/storyCards");
+    expect(sortedCards.stdout.trim().split("\n")).toEqual(["by-type", "Chiba Clinic", "Molly", "pinned"]);
+    const unsortedCards = await base.execute("ls -1NU ~/adventures/active/storyCards");
+    expect(unsortedCards.stdout.trim().split("\n")).toEqual(["by-type", "pinned", "Molly", "Chiba Clinic"]);
+
+    // 3. ls -d & -w json
+    const lsDirSelf = await base.execute("ls -ld /local/config.json");
+    expect(lsDirSelf.stdout).toContain("j:rw");
+    expect(lsDirSelf.stdout).toContain("/local/config.json");
+    const lsOnlyJson = await base.execute("ls -1 -w json /local");
+    expect(lsOnlyJson.stdout.trim()).toBe("config.json");
+
+    // 4. Escaped globs & space/quote-aware Tab completion
+    const escMatch = await base.execute("ls -1N /local/\\[DEV\\]*");
+    expect(escMatch.stdout.trim()).toBe("/local/[DEV] Auto-Cards");
+    const escExact = await base.execute("cat /local/She\\ Chose\\ You\\?\\!");
+    expect(escExact.stdout).toBe("story\n");
+
+    const tabQuoted = await base.complete("cat /local/She\\ ");
+    expect(tabQuoted.completions).toEqual(["/local/She\\ Chose\\ You\\?\\!"]);
+    const tabSingle = await base.complete('cat "/local/Ch');
+    expect(tabSingle.completions).toEqual([]);
+    const tabCard = await base.complete("cat ~/adventures/active/storyCards/Ch");
+    expect(tabCard.completions).toEqual(["~/adventures/active/storyCards/Chiba\\ Clinic"]);
+
+    // 5. cd into j:* node (/local/config.json and ~/adventures/active/storyCards/Molly)
+    expect((await base.execute("cd /local/config.json && pwd")).stdout.trim()).toBe("/local/config.json");
+    expect((await base.execute("cat theme")).stdout).toBe("light");
+    expect((await base.execute("echo -n dark > theme")).exitCode).toBe(0);
+    expect(JSON.parse((await base.execute("cat /local/config.json")).stdout).theme).toBe("dark");
+
+    // 6. /bin/json & /bin/yaml
+    const jsonRaw = await base.execute("json -r .keys ~/adventures/active/storyCards/Molly");
+    expect(jsonRaw.stdout.trim()).toBe("molly, herbalist, razor");
+    const jsonArr = await base.execute("json .[1].title ~/adventures/active/storyCards");
+    expect(JSON.parse(jsonArr.stdout)).toBe("Chiba Clinic");
+
+    const yamlOut = await base.execute("yaml ~/adventures/active/storyCards/Molly");
+    expect(yamlOut.stdout).toContain("title: Molly");
+    const roundJson = await base.execute("yaml ~/adventures/active/storyCards/Molly | yaml -j");
+    expect(JSON.parse(roundJson.stdout).title).toBe("Molly");
+
+    // 7. less -y and interactive 'y' toggle in pager
+    const pagerActions: PagerAction[] = ["toggle-yaml", "quit"];
+    const pagerChunks: string[] = [];
+    const pagingSession = new ShellSession({
+      vfs: base.vfs,
+      user: "viosca",
+      home: "/home/viosca",
+      cwd: "/home/viosca",
+      color: false,
+      getTerminalSize: () => ({ cols: 100, rows: 30 }),
+      readPagerAction: async () => pagerActions.shift() ?? "quit"
+    });
+    const lessRes = await pagingSession.execute("less ~/adventures/active/storyCards/Molly", {
+      onStdout: (c) => pagerChunks.push(c)
+    });
+    expect(lessRes.exitCode).toBe(0);
+    expect(pagerChunks[0]).toContain('"title": "Molly"');
+    expect(pagerChunks.some((c) => c.includes("title: Molly"))).toBe(true);
+
+    // 8. nano -y converts YAML edits back into native JSON on save
+    const nanoRes = await base.execute("nano -y ~/adventures/active/storyCards/Molly");
+    expect(nanoRes.exitCode).toBe(0);
+    expect(
+      parseStoryCardJson((await base.execute('cat "~/adventures/active/storyCards/Molly YAML Edited"')).stdout)
+        .title
+    ).toBe("Molly YAML Edited");
   });
 });

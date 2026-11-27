@@ -6,25 +6,39 @@ export interface AidStoryCardLike {
   value?: string | null;
   description?: string | null;
   isPinned?: boolean | null;
+  isSpoiler?: boolean | null;
+  showInStoryCards?: boolean | null;
   useForCharacterCreation?: boolean | null;
+  factionName?: string | null;
   updatedAt?: string | null;
+  deletedAt?: string | null;
 }
 
 /**
- * Sanitizes a user-supplied title into a POSIX-safe filename segment.
+ * Sanitizes a user-supplied title into a POSIX-safe verbatim filename segment.
+ * Preserves spaces, brackets, quotes, and punctuation; maps `/` -> `∕` (`U+2215`)
+ * and strips NUL (`\0`).
  */
 export function sanitizeSegment(name: string | null | undefined, fallback = "Untitled"): string {
   if (!name || typeof name !== "string") return fallback;
-  let cleaned = name
-    .replace(/[^\p{L}\p{N}._-]+/gu, "_")
-    .replace(/_+/g, "_")
-    .replace(/^[._]+|[._]+$/g, "");
+  let cleaned = name.replace(/\0/g, "").replace(/\//g, "\u2215");
 
-  if (cleaned.length > 48) {
-    cleaned = cleaned.slice(0, 48).replace(/[._]+$/g, "");
+  if (cleaned.trim().length === 0) {
+    return fallback;
   }
 
-  return cleaned || fallback;
+  if (cleaned === "." || cleaned === "..") {
+    cleaned = `${cleaned}_item`;
+  }
+
+  return cleaned;
+}
+
+/**
+ * Reverses VFS `/` -> `∕` (`U+2215`) mapping when converting a segment back to a title.
+ */
+export function unsanitizeSegment(segment: string): string {
+  return segment.replace(/\u2215/g, "/");
 }
 
 export function formatEntityDirName(title: string | null | undefined, shortId: string): string {
@@ -55,10 +69,11 @@ export interface ContainerDirEntry<T extends AidContainerLike = AidContainerLike
 }
 
 const RESERVED_CONTAINER_NAMES = new Set([".", "..", "active", "trash", "by-tag"]);
+const RESERVED_CARD_NAMES = new Set([".", "..", "pinned", "by-type"]);
 
 /**
- * Deterministically maps adventures or scenarios to clean unique directory names
- * without `--shortId` suffixes (`Title`, `Title__2`, ...).
+ * Deterministically maps adventures or scenarios to verbatim unique directory names
+ * (`Title`, `Title__2`, ...).
  */
 export function buildContainerDirMap<T extends AidContainerLike>(
   items: ReadonlyArray<T>
@@ -87,8 +102,7 @@ export function buildContainerDirMap<T extends AidContainerLike>(
 }
 
 /**
- * Deterministically maps StoryCards to unique `<SanitizedTitle>.yaml` filenames,
- * disambiguating duplicate titles as `Title__2.yaml`, `Title__3.yaml`, etc.
+ * Deterministically maps StoryCards to verbatim extensionless filenames (`Title`, `Title__2`, ...).
  */
 export function buildCardFileMap<T extends AidStoryCardLike>(
   cards: ReadonlyArray<T>
@@ -97,14 +111,17 @@ export function buildCardFileMap<T extends AidStoryCardLike>(
   const result: CardFileEntry<T>[] = [];
 
   for (const card of cards) {
-    const base = sanitizeSegment(card.title, `Card_${card.id}`);
-    let candidate = `${base}.yaml`;
+    let base = sanitizeSegment(card.title, `Card_${card.id}`);
+    if (RESERVED_CARD_NAMES.has(base)) {
+      base = `${base}_card`;
+    }
+    let candidate = base;
     if (used.has(candidate)) {
       let counter = 2;
-      while (used.has(`${base}__${counter}.yaml`)) {
+      while (used.has(`${base}__${counter}`)) {
         counter++;
       }
-      candidate = `${base}__${counter}.yaml`;
+      candidate = `${base}__${counter}`;
     }
     used.add(candidate);
     result.push({ fileName: candidate, card });

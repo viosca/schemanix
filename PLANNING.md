@@ -20,6 +20,18 @@ Session 3: Rate Limiter, Cross-Adventure Copy & /local Host Sync
    │
    ▼
 Session 4: Xterm.js Scoped Browser Modal & AID-QoL-Tool Integration
+   │
+   ▼
+Session 4.5: Unix Toolkit, /home & /search Scopes & Emacs Readline (Completed)
+   │
+   ▼
+Session 5: Unified JSON-Tree VFS, Verbatim Titles & GraphQL-Native Schema (Completed)
+   │
+   ▼
+Session 5.5: Relative JSON-Tree Operations, Batch Refactor Tools & Live Modal UX
+   │
+   ▼
+Session 6: Localhost WebDAV Server & WinFsp/rclone Explorer Mount (Route A)
 ```
 
 ---
@@ -117,6 +129,115 @@ Session 4: Xterm.js Scoped Browser Modal & AID-QoL-Tool Integration
   - Wire Firebase token retrieval via `DevBridgeModule` / IndexedDB and dynamically bind `/adventures/active` to the current URL shortId.
   - Add Apollo cache sync / open-drawer overwrite warning when mutating the currently open adventure.
   - **Verification**: Full end-to-end browser test inside AI Dungeon.
+
+---
+
+### Session 4.5: Scope Redesign, Unix Toolkit & Emacs Readline (`[Done]`)
+*Goal: Align VFS root namespaces with API scopes and complete interactive shell ergonomics based on live AI Dungeon testing.*
+
+- [x] **Milestone 4.5.1: Scope Redesign (`/home`, `/search`, `/bin`, `/etc`, `~/trash`)**
+  - Restructured root `/` around `home/`, `search/`, `bin/`, `etc/`, and `local/`.
+  - Fixed `/scenarios` foreign-scenario leakage via `username` + `isCurrentUser: true`; added `autofs`-style public creator profiles at `/home/<creator>` and global lanes under `/search/scenarios/{popular,trending,newest,by-tag,query}` and `/search/by-id/<shortId>`.
+  - Fixed trash enumeration via `contentFilters: ["deleted"]` and exposed top-level `~/trash/{adventures,scenarios}`.
+  - Added single-file bind mounts in `@schemanix/core` backing `/etc` and persistent `~/.bashrc` (`localStorage` in Web, `~/.schemanix/storage.json` in CLI).
+- [x] **Milestone 4.5.2: `ls` Extensions, Shortcuts & Unix Utilities**
+  - Updated `ls` with multi-column TTY grid, always-on `owner`, 4-digit year + `-T`/`--full-time` (`YYYY-MM-DD-HH:MM:SS.TZ`), `-O`/`--stats` + `-v` verbose mode, `-s`/`--sort`, and `-w`/`--where` attribute filtering.
+  - Added `cd -o [path]` (jump to owner's `/home/<creator>`) and POSIX `~<user>` tilde expansion + `Tab` completion.
+  - Added `/bin`, `which`, `man`, `tree`, `find`, `stat`, `head`, `tail`, `wc`, `diff`, `hexdump`/`hd`, live-streaming `more`/`less`, `alias`/`unalias`/`source`, and GNU Emacs Readline (`Ctrl+P`, `Ctrl+N`, `Ctrl+R`, `Alt+B`/`F`/`D`, kill ring/`Ctrl+Y`).
+
+---
+
+## Cross-Cutting Contract: Unified JSON-Tree, Verbatim Titles & Bijective Renaming (Shell ↔ WebDAV ↔ Explorer)
+
+Sessions 5 and 6 share a single VFS architectural contract so shell navigation, raw binary inspection (`aid-modules` CSCP frames), and desktop file managers (`rclone` + WinFsp over localhost WebDAV) compose without impedance mismatches or duplicate/broken renames.
+
+### 1. Node Classes & `E2BIG` Boundary
+- **`d:dir` (Unbounded / Structural Namespace Directories):**
+  - Covers `/`, `/home`, `/search/...`, `~/adventures`, `~/scenarios`, `by-tag/`.
+  - Navigable via `cd` / `ls` (`ls /home/*` expands cached/visited creators only).
+  - Serialization (`cat /home`, `cat /search/scenarios/popular`) fails with POSIX **`E2BIG`** (*Result/collection too large*) rather than attempting multi-thousand-user array dumps; structural mount roots (`/`) return `EISDIR`.
+- **`j:*` (`j:rw`, `j:ro`, `j:pub`, `j:unl`, `j:prv` — Bounded JSON Object & Array Nodes):**
+  - Rendered with a distinct JSON-node ANSI color in interactive `ls` and `j:*` `modeTag` in `ls -l`.
+  - **Dual semantics (File + Tree):**
+    - `cd` / `ls` / `ls <node>/` traverses object keys or array elements (`0..N-1` or named records) uniformly via `@schemanix/core` kernel JSON-tree resolution across **all** mounts (AI Dungeon schema nodes, `profile`, `settings`, `gameState`, `storyCards`, individual cards, AND `*.json` files on `/local`).
+    - `cat` / `/bin/json` / `/bin/yaml` / `less` / `nano` serializes the node or subtree directly as native JSON (with `-y` / YAML view in tools).
+- **`f:rw` / `f:ro` (Scalar Primitive Leaves):**
+  - Represents `string`, `number`, `boolean`, `null` leaves (`.../keys`, `.../value`, `.../authorsNote`, `.../scripts/onInput`, `.../isPinned`).
+  - `cd` returns `ENOTDIR`.
+  - `readFile` / `cat` / `hexdump` / `wc` / `nano` / `>` read and write **raw unescaped bytes/text** (zero surrounding quotes, zero JSON escaping, zero YAML block-folding)—preserving bit-exact CSCP 16-VS/zero-width carrier frames inside `keys`.
+  - Writing to a typed leaf preserves existing scalar types (`"true"`/`"false"` ➔ boolean, numeric literals ➔ number on boolean/number leaves).
+
+### 2. GraphQL-Native Schema Projection (Eliminating Synthetic Extensions & `snake_case`)
+VFS paths map 1-to-1 to AI Dungeon's live GraphQL schema names:
+- **`/home/<user>` (`j:ro` / `j:rw`):** `cat /home/<user>` returns user profile JSON; children include `profile`, `settings` *(self)*, `adventures`, `scenarios`, `trash` *(self)*, `.bashrc` *(self)*.
+- **Adventure (`~/adventures/<Title>`, `j:*`):** `memory`, `authorsNote`, `instructions`, `storySummary`, `storyCardInstructions`, `storyCardStoryInformation`, `gameState` (`j:*` tree), `storyCards` (`j:*` ordered array), `scripts` (`attachedScripts`), `actionWindow`.
+- **Scenario (`~/scenarios/<Title>`, `j:*`):** `prompt`, `plotEssentials`, `authorsNote`, `instructions`, `storySummary`, `storyCardInstructions`, `storyCardStoryInformation`, `storyCards` (`j:*` ordered array), `scripts/{sharedLibrary,onInput,onModelContext,onOutput}`.
+- **Story Card (`.../storyCards/<Title>`, `j:*`):** Exact `StoryCard` GraphQL fields (`id`, `title`, `type`, `keys`, `value`, `description`, `isPinned`, `isSpoiler`, `showInStoryCards`, `useForCharacterCreation`, `factionName`, `updatedAt`), plus virtual `pinned/` and `by-type/` symlink views.
+
+### 3. Verbatim Titles & Shell Quoting (Removing `s/ /_/g`)
+- **Zero Underscore Mangling:** Preserve spaces, brackets, quotes, and punctuation in container and card titles (`[DEV] Auto-Cards Integration Testbed`, `She Chose You?!`, `Configure \nSystem Modules`). Map only VFS path-separator `/` ➔ `∕` (`U+2215`) and strip `\0`; disambiguate duplicate sibling titles deterministically (`Title__2`) via `InodeCache`.
+- **Shell Rendering & Parsing:**
+  - Interactive TTY `ls` applies GNU `shell-escape` quoting (`'She Chose You?!'`, `'Configure '$'\n''System Modules'`); piped `ls` and `ls -N` emit literal unquoted names (1-per-line when piped).
+  - Add **`ls -U`** (*unsorted / underlying array order*, revealing true `storyCards[]` index order).
+  - `Tab` completion escapes/quotes spaces and shell metacharacters cleanly; `UnbashParser` ignores backslash-escaped `\*`, `\?`, `\[` when detecting `hasUnquotedGlob`.
+
+### 4. Explorer (WebDAV / WinFsp) Projection & Bijective Renaming Contract
+Windows Explorer, WebDAV (`<D:collection/>`), and Windows NT (`FILE_ATTRIBUTE_DIRECTORY`) cannot represent one path as both a file and a folder simultaneously, and forbid `\/:*?"<>|`, control characters, and trailing dots/spaces in filenames. The OS bridge enforces four strict invariants:
+1. **Single-Kind OS Projection:** WebDAV projects containers (`home`, `adventures`, `scenarios`, `<Adventure>`, `<Scenario>`, `storyCards`, `scripts`) as folders, and leaf records as files (`<Card>.json`, `gameState.json`, `profile.json`, `settings.json`, plus `.js`/`.txt` extensions when `--os-extensions` is enabled—on by default for Explorer/VS Code ergonomics), with optional `--cards-as=dirs` or `.fields/` view.
+2. **Bijective Windows Character Codec (`encodeWinSegment` ↔ `decodeWinSegment`):** Applied **only at the WebDAV boundary** using reversible 1-to-1 fullwidth/symbol substitutes (`:` ↔ `：`, `?` ↔ `？`, `*` ↔ `＊`, `"` ↔ `＂`, `<` ↔ `＜`, `>` ↔ `＞`, `|` ↔ `｜`, `\` ↔ `＼`, `\n` ↔ `␊`, `\r` ↔ `␍`, trailing space ↔ `␠`, trailing `.` ↔ `．`) so Explorer `F2` renames round-trip losslessly back to exact ASCII titles in AI Dungeon.
+3. **Four-Way Atomic Rename Consistency:**
+   - **Shell `mv`:** Calls `vfs.rename()` ➔ single atomic `updateStoryCard` / `updateAdventureDetails` / `updateScenario` mutation preserving `id`/`shortId`.
+   - **Explorer `F2` (`MOVE`):** Decodes Windows segment, strips projected OS extension (e.g. `.json`), enforces `Overwrite: F` / `EEXIST` collision safety, and calls `vfs.rename()`.
+   - **Field/JSON `title` write (`> title` or editing `"title"` in JSON/YAML):** Mutates `title` on the backend and invalidates parent `readdir` cache so the sibling entry name updates cleanly.
+   - **Editor Safe-Save Swap (`PUT` temp + `MOVE`):** Writes matching temp patterns (`.Card.json.tmp`, `Card.json~`, `*.swp`, `~$*`) stay in an in-memory WebDAV staging buffer and commit as one atomic `vfs.writeFile` when `MOVE`d onto `Card.json`, preventing Story Card ID deletion/recreation.
+
+---
+
+### Session 5: Unified JSON-Tree VFS, Verbatim Titles & GraphQL-Native Schema (`[Done]`)
+*Goal: Erase the line between schema records and filesystem trees across every mount, keep titles/fields verbatim, and move YAML into user-space tools.*
+
+- [x] **Milestone 5.1: Kernel `E2BIG`, `j:*` Mode Tags & Universal JSON-Tree Lens (`@schemanix/core`)**
+  - Add POSIX `E2BIG` error class (`VFSError.e2big`) and distinct `j:*` `modeTag` conventions.
+  - Teach `SchemanixVFS` (`stat`, `lstat`, `readdir`, `readFile`, `writeFile`) to traverse into any `j:*` node or `*.json` file across all mounts (`/`, `/local`, `/etc`), returning raw unescaped leaf values and updating parent JSON atomically on leaf writes.
+- [x] **Milestone 5.2: Verbatim Titles, Shell Quoting & `ls -U` (`@schemanix/driver-aid` & `@schemanix/shell`)**
+  - Remove `s/ /_/g` mangling in `slug.ts` (preserving exact spaces/punctuation; `/` ➔ `∕`).
+  - Add GNU `shell-escape` quoting on TTY `ls` (`-N` for literal), distinct ANSI color for `j:*` nodes, `ls -U` for array order, quoted/escaped `Tab` completion, and escaped-glob fix in `UnbashParser`.
+- [x] **Milestone 5.3: GraphQL-Native Projection (`@schemanix/driver-aid`)**
+  - Replace `.yaml` / `.txt` / `snake_case` synthetic names with exact GraphQL field names (`memory`, `plotEssentials`, `authorsNote`, `storySummary`, `instructions`, `gameState`, `storyCards/<Title>`, `scripts/{sharedLibrary,onInput,onModelContext,onOutput}`, `/home/<user>` JSON).
+  - Throw `E2BIG` on bulk serialization attempts against unbounded collections (`/home`, `/search/...`).
+- [x] **Milestone 5.4: `/bin/json`, `/bin/yaml` & Switchable Editor/Pager Mode (`@schemanix/shell` & `@schemanix/web`)**
+  - Implement `/bin/json` (pretty JSON, `-r .path` raw extraction, array serialization on directories like `storyCards` in underlying order) and `/bin/yaml` (JSON ⇄ YAML conversion, `-j`).
+  - Add `-y` / `--yaml` flag and live **`JSON ⇄ YAML` toggle** (`Alt+Y` in `nano`/`edit` modal; `y` key in `less`/`more`), saving edits cleanly back as native JSON.
+
+---
+
+### Session 5.5: Relative JSON-Tree Operations, Batch Refactor Tools & Live Modal UX
+*Goal: Deepen `j:*` relative-path ergonomics, add rate-limited batch refactor & inspection utilities, and polish interactive pager/editor workflows before desktop WebDAV mounting.*
+
+- [ ] **Milestone 5.5.1 (5.5a): Relative `j:*` Operations & Batch Shell Utilities (`@schemanix/core` & `@schemanix/shell`)**
+  - Support self-cloning and self-renaming from inside a `j:*` working directory (`cp . ../'Clone Title'`, `mv . ../'New Title'` with automatic `$PWD` re-sync).
+  - Add multi-field atomic JSON mutation (`json -s .field=val -i .` / `patch`) so multiple fields on `.` or sibling cards commit in a single driver `writeFile`.
+  - Extend `/bin/json` path evaluation with array projection and filtering (`json '.[].title' ..`, `json 'select(.isPinned)' storyCards`).
+  - Add `pushd` / `popd` directory stack, recursive `diff -r` across `j:*` trees and mounts, rate-limited `sed -i` + `xargs`, and domain-neutral `/bin/zw` (`hd -u` Unicode / variation-selector carrier inspector).
+- [ ] **Milestone 5.5.2 (5.5b): Pager Search, Live Watch & Editor Diff Polish (`@schemanix/shell` & `@schemanix/web`)**
+  - Add `/pattern` regex search (`n` / `N` navigation + match highlighting) inside `less`/`more` alongside the `y` JSON ⇄ YAML toggle.
+  - Add `Alt+D` pre-save unified diff preview in the browser `nano`/`edit` modal before `Ctrl+S` commits.
+  - Add `watch` and `tail -f` with `AbortSignal` (`Ctrl+C`) and per-tick VFS path cache invalidation for live inspection of `actionWindow` and `gameState` during gameplay; bump userscript to `v0.5.0`.
+
+---
+
+### Session 6: Localhost WebDAV Server & WinFsp/`rclone` Explorer Mount (Route A)
+*Goal: Mount `SchemanixVFS` in Windows Explorer and desktop IDEs (VS Code, Notepad++) with zero native C++ binaries in the repository.*
+
+- [ ] **Milestone 6.1: Pure-TS WebDAV Protocol Server (`@schemanix/cli` / `@schemanix/webdav`)**
+  - Implement RFC 4918 WebDAV server over built-in `node:http` bound strictly to `127.0.0.1`.
+  - Support `OPTIONS`, `PROPFIND` (Depth `0`/`1`, XML multistatus), `GET`, `HEAD`, `PUT`, `MOVE` (`Overwrite` header + `vfs.rename`), `COPY`, `DELETE`, `MKCOL`, and in-memory `LOCK`/`UNLOCK`.
+- [ ] **Milestone 6.2: Explorer Shield, Bijective Codec & Atomic Safe-Save Buffer**
+  - Short-circuit Windows/macOS metadata probes (`desktop.ini`, `Thumbs.db`, `autorun.inf`, `Folder.jpg`, `.DS_Store`, `._*`) in memory with `404`.
+  - Apply the single-kind projection (`storyCards/<Card>.json`, `--os-extensions`, optional `--cards-as=dirs`), bijective Windows filename codec, symlink dereferencing, and in-memory temp-swap staging buffer for atomic editor saves.
+- [ ] **Milestone 6.3: `snx serve` & `snx mount [drive:]` CLI Commands (`@schemanix/cli`)**
+  - Add `snx serve [--port 8765] [--read-only] [--os-extensions]` for standalone WebDAV access.
+  - Add `snx mount [S:]` to start the loopback WebDAV server in-process and spawn `rclone mount` (`--vfs-cache-mode writes`, WinFsp backend) when `rclone` is available, unmounting cleanly on `Ctrl+C` (with `net use` / setup guidance fallback).
 
 ---
 

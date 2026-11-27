@@ -120,7 +120,7 @@ function mapWord(word: Word): ShellWord {
     segments.push({
       value: word.value,
       quoted: "none",
-      hasGlob: /[*?[\]]/.test(word.value)
+      hasGlob: false
     });
   }
 
@@ -132,6 +132,64 @@ function mapWord(word: Word): ShellWord {
     hasUnquotedGlob: segments.some((s) => s.quoted === "none" && s.hasGlob),
     segments
   };
+}
+
+/**
+ * Formats a filename using GNU shell-escape style quoting when it contains spaces,
+ * shell metacharacters, or control characters (e.g. `'She Chose You?!'`,
+ * `'Configure '$'\n''System Modules'`).
+ */
+export function shellQuoteName(name: string): string {
+  if (!name) return "''";
+  const needsQuoting =
+    name.startsWith("~") ||
+    name.startsWith("#") ||
+    /[\x00-\x20\x7f!"#$%&'()*;<=>?[\\\]^`{|}~]/.test(name);
+
+  if (!needsQuoting) {
+    return name;
+  }
+
+  if (!/[\x00-\x1f\x7f']/.test(name)) {
+    return `'${name}'`;
+  }
+
+  let out = "";
+  let i = 0;
+  while (i < name.length) {
+    const ch = name[i];
+    if (ch === "'") {
+      out += "\\'";
+      i++;
+      continue;
+    }
+    const code = name.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      let ctrl = "";
+      while (i < name.length) {
+        const c = name.charCodeAt(i);
+        if (c >= 0x20 && c !== 0x7f) break;
+        const chCtrl = name[i];
+        if (chCtrl === "\n") ctrl += "\\n";
+        else if (chCtrl === "\r") ctrl += "\\r";
+        else if (chCtrl === "\t") ctrl += "\\t";
+        else ctrl += `\\x${c.toString(16).padStart(2, "0")}`;
+        i++;
+      }
+      out += `$'${ctrl}'`;
+      continue;
+    }
+    let plain = "";
+    while (i < name.length) {
+      const c = name.charCodeAt(i);
+      if (name[i] === "'" || c < 0x20 || c === 0x7f) break;
+      plain += name[i];
+      i++;
+    }
+    out += `'${plain}'`;
+  }
+
+  return out;
 }
 
 function mapCommandNode(node: CommandNode): ShellCommand | null {

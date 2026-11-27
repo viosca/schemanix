@@ -5,14 +5,21 @@ import path from "node:path";
 import readline from "node:readline";
 import { SchemanixVFS } from "@schemanix/core";
 import { AidDriver } from "@schemanix/driver-aid";
-import { ShellSession, parsePosixFlags, type BatchProgressEvent, type KeyValuePersistence, type PagerAction } from "@schemanix/shell";
+import {
+  ShellSession,
+  parsePosixFlags,
+  type BatchProgressEvent,
+  type EditorOpenOptions,
+  type KeyValuePersistence,
+  type PagerAction
+} from "@schemanix/shell";
 import { createAidClient, loadCliEnv } from "./auth.js";
 import { NodeLocalFsDriver } from "./local-fs-driver.js";
 
 export * from "./auth.js";
 export * from "./local-fs-driver.js";
 
-export const CLI_VERSION = "0.1.0";
+export const CLI_VERSION = "0.4.0";
 
 export interface CliRunResult {
   exitCode: number;
@@ -33,7 +40,8 @@ export interface CreateCliSessionOptions {
   openEditor?: (
     filePath: string,
     initialContent: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: EditorOpenOptions
   ) => Promise<string | null>;
 }
 
@@ -252,12 +260,19 @@ async function openExternalOrInlineEditor(
   rl: readline.Interface,
   setModalBusy: (busy: boolean) => void,
   filePath: string,
-  initialContent: string
+  initialContent: string,
+  options?: EditorOpenOptions
 ): Promise<string | null> {
   const externalEditor = process.env.VISUAL || process.env.EDITOR;
   if (externalEditor) {
-    const safeName = path.basename(filePath).replace(/[^A-Za-z0-9._-]/g, "_");
-    const tmpFile = path.join(os.tmpdir(), `schemanix-edit-${Date.now()}-${safeName}`);
+    const baseSafe = path.basename(filePath).replace(/[^A-Za-z0-9._-]/g, "_");
+    const ext =
+      options?.initialFormat === "yaml" && !/\.ya?ml$/i.test(baseSafe)
+        ? ".yaml"
+        : options?.initialFormat === "json" && !/\.json$/i.test(baseSafe)
+          ? ".json"
+          : "";
+    const tmpFile = path.join(os.tmpdir(), `schemanix-edit-${Date.now()}-${baseSafe}${ext}`);
     fs.writeFileSync(tmpFile, initialContent, "utf8");
     setModalBusy(true);
     rl.pause();
@@ -368,6 +383,8 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
             finish("page");
           } else if (s === "b" || s === "B" || s === "k" || s === "K") {
             finish("back");
+          } else if (s === "y" || s === "Y") {
+            finish("toggle-yaml");
           } else if (s === "q" || s === "Q" || s.includes("\x03")) {
             finish("quit");
           }
@@ -401,14 +418,20 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
             resolveConfirm(/^y(es)?$/i.test(answer.trim()));
           });
         }),
-      openEditor: (filePath: string, initialContent: string) =>
+      openEditor: (
+        filePath: string,
+        initialContent: string,
+        _signal?: AbortSignal,
+        options?: EditorOpenOptions
+      ) =>
         openExternalOrInlineEditor(
           rl,
           (busy) => {
             isModalBusy = busy;
           },
           filePath,
-          initialContent
+          initialContent,
+          options
         )
     });
 

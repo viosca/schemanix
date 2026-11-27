@@ -11,13 +11,21 @@ import {
   type VFSEncoding,
   type VFSStat
 } from "@schemanix/core";
-import { AIDGraphQLClient } from "aid-connector/sdk";
-import { parseStoryCardYaml, serializeStoryCardYaml } from "./index.js";
+import {
+  AIDGraphQLClient,
+  type AidStoryCardLike as SdkStoryCardLike
+} from "aid-connector/sdk";
+import {
+  buildStoryCardJsonObject,
+  parseStoryCardJson,
+  serializeStoryCardJson
+} from "./index.js";
 import {
   buildCardFileMap,
   buildContainerDirMap,
   extractShortIdFromSegment,
   sanitizeSegment,
+  unsanitizeSegment,
   type AidStoryCardLike
 } from "./slug.js";
 
@@ -111,6 +119,8 @@ export interface AidAdventureDetail {
   state?: {
     instructions?: unknown;
     storySummary?: string | null;
+    storyCardInstructions?: string | null;
+    storyCardStoryInformation?: string | null;
   } | null;
   storyCards?: AidStoryCardLike[] | null;
   actionWindow?: AidAdventureAction[] | null;
@@ -130,6 +140,8 @@ export interface AidScenarioState {
   authorsNote?: string | null;
   instructions?: unknown;
   storySummary?: string | null;
+  storyCardInstructions?: string | null;
+  storyCardStoryInformation?: string | null;
   storyCards?: AidStoryCardLike[] | null;
   scripts?: {
     sharedLibrary?: string | null;
@@ -166,9 +178,38 @@ interface TimedEntry<T> {
 type NodeDisplayProps = Pick<VFSStat, "modeTag" | "owner" | "metric" | "metadata">;
 
 type VirtualNode =
-  | ({ kind: "dir"; entries: VFSDirEntry[]; mtime?: Date; entityId?: string } & NodeDisplayProps)
+  | ({
+      kind: "dir";
+      entries: VFSDirEntry[];
+      jsonContent?: string;
+      unbounded?: boolean;
+      mtime?: Date;
+      entityId?: string;
+    } & NodeDisplayProps)
   | ({ kind: "file"; content: string; mtime?: Date; entityId?: string } & NodeDisplayProps)
   | ({ kind: "symlink"; target: string; mtime?: Date; entityId?: string } & NodeDisplayProps);
+
+type AdventureScalarField =
+  | "title"
+  | "description"
+  | "memory"
+  | "authorsNote"
+  | "instructions"
+  | "storySummary"
+  | "storyCardInstructions"
+  | "storyCardStoryInformation"
+  | "thirdPerson";
+
+type ScenarioScalarField =
+  | "title"
+  | "description"
+  | "prompt"
+  | "plotEssentials"
+  | "authorsNote"
+  | "instructions"
+  | "storySummary"
+  | "storyCardInstructions"
+  | "storyCardStoryInformation";
 
 type ParsedTarget =
   | {
@@ -182,33 +223,93 @@ type ParsedTarget =
       kind: "card";
       contentType: "adventure" | "scenario";
       shortId: string;
-      section: "cards-root" | "pinned" | "by-type";
+      section: "storyCards-root" | "pinned" | "by-type";
       cardType?: string;
       fileName: string;
+      field?: string;
     }
   | {
-      kind: "context";
-      contentType: "adventure" | "scenario";
+      kind: "adventureScalar";
+      contentType: "adventure";
       shortId: string;
-      fileName: string;
+      field: AdventureScalarField;
     }
   | {
-      kind: "prompt";
+      kind: "scenarioScalar";
       contentType: "scenario";
       shortId: string;
+      field: ScenarioScalarField;
     }
   | {
       kind: "script";
       contentType: "scenario";
       shortId: string;
-      fileName: "sharedLibrary.js" | "onInput.js" | "onModelContext.js" | "onOutput.js";
+      fileName: "sharedLibrary" | "onInput" | "onModelContext" | "onOutput";
+    }
+  | {
+      kind: "scriptsJson";
+      contentType: "scenario";
+      shortId: string;
     }
   | {
       kind: "state";
       contentType: "adventure";
       shortId: string;
-      fileName: "gameState.json";
+      fileName: "gameState";
     };
+
+const ADVENTURE_SCALAR_FIELDS = new Set<AdventureScalarField>([
+  "title",
+  "description",
+  "memory",
+  "authorsNote",
+  "instructions",
+  "storySummary",
+  "storyCardInstructions",
+  "storyCardStoryInformation",
+  "thirdPerson"
+]);
+
+const SCENARIO_SCALAR_FIELDS = new Set<ScenarioScalarField>([
+  "title",
+  "description",
+  "prompt",
+  "plotEssentials",
+  "authorsNote",
+  "instructions",
+  "storySummary",
+  "storyCardInstructions",
+  "storyCardStoryInformation"
+]);
+
+const WRITABLE_CARD_FIELDS = new Set([
+  "title",
+  "type",
+  "keys",
+  "value",
+  "description",
+  "isPinned",
+  "isSpoiler",
+  "showInStoryCards",
+  "useForCharacterCreation",
+  "factionName"
+]);
+
+const BOOLEAN_CARD_FIELDS = new Set([
+  "isPinned",
+  "isSpoiler",
+  "showInStoryCards",
+  "useForCharacterCreation"
+]);
+
+const READONLY_CARD_FIELDS = new Set(["id", "updatedAt"]);
+
+const SCENARIO_SCRIPT_HOOKS = new Set([
+  "sharedLibrary",
+  "onInput",
+  "onModelContext",
+  "onOutput"
+]);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -242,12 +343,67 @@ function extractInstructionsText(raw: unknown, fallback?: string | null): string
   return fallback ?? "";
 }
 
-function stripYamlExt(fileName: string): string {
-  return fileName.replace(/\.(ya?ml)$/i, "");
+function parseBooleanText(raw: string, path: string): boolean {
+  const trimmed = raw.trim();
+  if (/^(true|1)$/i.test(trimmed)) return true;
+  if (/^(false|0)$/i.test(trimmed)) return false;
+  throw VFSError.einval(path, `EINVAL: expected boolean ('true'/'false') for '${path}'`);
 }
 
-function isYamlFileName(fileName: string): boolean {
-  return /\.(ya?ml)$/i.test(fileName);
+function findCardEntry<T extends AidStoryCardLike>(
+  entries: ReadonlyArray<{ fileName: string; card: T }>,
+  segment: string
+): { fileName: string; card: T } | undefined {
+  const byName = entries.find((item) => item.fileName === segment);
+  if (byName) return byName;
+  if (/^(?:0|[1-9]\d*)$/.test(segment)) {
+    const idx = Number(segment);
+    if (idx >= 0 && idx < entries.length) {
+      return entries[idx];
+    }
+  }
+  return undefined;
+}
+
+function getStoryCardFieldValue(
+  card: AidStoryCardLike,
+  field: string
+): { value: string; readOnly: boolean } | null {
+  switch (field) {
+    case "id":
+      return { value: String(card.id), readOnly: true };
+    case "updatedAt":
+      return { value: card.updatedAt ?? "", readOnly: true };
+    case "title":
+      return { value: card.title ?? "", readOnly: false };
+    case "type":
+      return { value: card.type ?? "Custom", readOnly: false };
+    case "keys":
+      return { value: card.keys ?? "", readOnly: false };
+    case "value":
+      return { value: card.value ?? "", readOnly: false };
+    case "description":
+      return { value: card.description ?? "", readOnly: false };
+    case "isPinned":
+      return { value: String(Boolean(card.isPinned)), readOnly: false };
+    case "isSpoiler":
+      return { value: String(Boolean(card.isSpoiler)), readOnly: false };
+    case "showInStoryCards":
+      return {
+        value: String(
+          card.showInStoryCards !== undefined && card.showInStoryCards !== null
+            ? Boolean(card.showInStoryCards)
+            : true
+        ),
+        readOnly: false
+      };
+    case "useForCharacterCreation":
+      return { value: String(Boolean(card.useForCharacterCreation)), readOnly: false };
+    case "factionName":
+      return { value: card.factionName ?? "", readOnly: false };
+    default:
+      return null;
+  }
 }
 
 function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -779,7 +935,7 @@ export class AidDriver implements SchemanixDriver {
     const mapped = buildContainerDirMap(items);
     return mapped.map(({ dirName, item }) => {
       const mtime = parseDate(item.deletedAt ?? item.editedAt ?? item.updatedAt ?? item.createdAt);
-      const modeTag = item.published ? (item.unlisted ? "d:unl" : "d:pub") : "d:prv";
+      const modeTag = item.published ? (item.unlisted ? "j:unl" : "j:pub") : "j:prv";
       const metric = isScenario
         ? { value: item.adventuresPlayed ?? 0, unit: "p" }
         : { value: item.actionCount ?? 0, unit: "a" };
@@ -821,7 +977,7 @@ export class AidDriver implements SchemanixDriver {
   ): NodeDisplayProps {
     const published = item?.published ?? publishedFlag ?? false;
     const unlisted = item?.unlisted ?? unlistedFlag ?? false;
-    const modeTag = published ? (unlisted ? "d:unl" : "d:pub") : "d:prv";
+    const modeTag = published ? (unlisted ? "j:unl" : "j:pub") : "j:prv";
     const metric = item
       ? {
           value: isScenario ? item.adventuresPlayed ?? 0 : item.actionCount ?? 0,
@@ -874,7 +1030,8 @@ export class AidDriver implements SchemanixDriver {
     owner?: string
   ): VirtualNode {
     const cardEntries = buildCardFileMap(cards);
-    const fileMode = readOnly ? "f:ro" : "f:rw";
+    const jsonMode = readOnly ? "j:ro" : "j:rw";
+    const scalarMode = readOnly ? "f:ro" : "f:rw";
 
     if (subSegments.length === 0) {
       const entries: VFSDirEntry[] = [
@@ -882,22 +1039,13 @@ export class AidDriver implements SchemanixDriver {
         { name: "pinned", type: "directory", size: 0, mtime: defaultMtime, modeTag: "d:dir", owner }
       ];
       for (const item of cardEntries) {
-        const yamlText = serializeStoryCardYaml({
-          id: item.card.id,
-          title: item.card.title ?? "",
-          type: item.card.type ?? "Custom",
-          keys: item.card.keys ?? "",
-          value: item.card.value ?? "",
-          description: item.card.description ?? undefined,
-          isPinned: Boolean(item.card.isPinned),
-          useForCharacterCreation: item.card.useForCharacterCreation ?? undefined
-        });
+        const jsonText = serializeStoryCardJson(item.card);
         entries.push({
           name: item.fileName,
           type: "file",
-          size: byteLength(yamlText),
+          size: byteLength(jsonText),
           mtime: parseDate(item.card.updatedAt ?? undefined),
-          modeTag: fileMode,
+          modeTag: jsonMode,
           owner,
           metadata: {
             id: String(item.card.id),
@@ -909,7 +1057,15 @@ export class AidDriver implements SchemanixDriver {
           entityId: String(item.card.id)
         });
       }
-      return { kind: "dir", entries, mtime: defaultMtime, modeTag: "d:dir", owner };
+      const collectionJson = toJsonText(cardEntries.map((item) => buildStoryCardJsonObject(item.card)));
+      return {
+        kind: "dir",
+        entries,
+        jsonContent: collectionJson,
+        mtime: defaultMtime,
+        modeTag: jsonMode,
+        owner
+      };
     }
 
     const head = subSegments[0];
@@ -921,6 +1077,7 @@ export class AidDriver implements SchemanixDriver {
           kind: "dir",
           mtime: defaultMtime,
           modeTag: "d:dir",
+          unbounded: true,
           owner,
           entries: pinned.map((item) => ({
             name: item.fileName,
@@ -932,9 +1089,9 @@ export class AidDriver implements SchemanixDriver {
           }))
         };
       }
+      const match = findCardEntry(pinned, subSegments[1]);
+      if (!match) throw VFSError.enoent(fullPath);
       if (subSegments.length === 2) {
-        const match = pinned.find((item) => item.fileName === subSegments[1]);
-        if (!match) throw VFSError.enoent(fullPath);
         return {
           kind: "symlink",
           target: `../${match.fileName}`,
@@ -944,7 +1101,14 @@ export class AidDriver implements SchemanixDriver {
           entityId: String(match.card.id)
         };
       }
-      throw VFSError.enoent(fullPath);
+      return this.resolveCardsNode(
+        cards,
+        [match.fileName, ...subSegments.slice(2)],
+        fullPath,
+        defaultMtime,
+        readOnly,
+        owner
+      );
     }
 
     if (head === "by-type") {
@@ -961,6 +1125,7 @@ export class AidDriver implements SchemanixDriver {
           kind: "dir",
           mtime: defaultMtime,
           modeTag: "d:dir",
+          unbounded: true,
           owner,
           entries: Array.from(byType.keys())
             .sort()
@@ -983,6 +1148,7 @@ export class AidDriver implements SchemanixDriver {
           kind: "dir",
           mtime: defaultMtime,
           modeTag: "d:dir",
+          unbounded: true,
           owner,
           entries: bucket.map((item) => ({
             name: item.fileName,
@@ -995,9 +1161,9 @@ export class AidDriver implements SchemanixDriver {
         };
       }
 
+      const match = findCardEntry(bucket, subSegments[2]);
+      if (!match) throw VFSError.enoent(fullPath);
       if (subSegments.length === 3) {
-        const match = bucket.find((item) => item.fileName === subSegments[2]);
-        if (!match) throw VFSError.enoent(fullPath);
         return {
           kind: "symlink",
           target: `../../${match.fileName}`,
@@ -1008,27 +1174,26 @@ export class AidDriver implements SchemanixDriver {
         };
       }
 
-      throw VFSError.enoent(fullPath);
+      return this.resolveCardsNode(
+        cards,
+        [match.fileName, ...subSegments.slice(3)],
+        fullPath,
+        defaultMtime,
+        readOnly,
+        owner
+      );
     }
 
+    const match = findCardEntry(cardEntries, head);
+    if (!match) throw VFSError.enoent(fullPath);
+
     if (subSegments.length === 1) {
-      const match = cardEntries.find((item) => item.fileName === head);
-      if (!match) throw VFSError.enoent(fullPath);
-      const yamlText = serializeStoryCardYaml({
-        id: match.card.id,
-        title: match.card.title ?? "",
-        type: match.card.type ?? "Custom",
-        keys: match.card.keys ?? "",
-        value: match.card.value ?? "",
-        description: match.card.description ?? undefined,
-        isPinned: Boolean(match.card.isPinned),
-        useForCharacterCreation: match.card.useForCharacterCreation ?? undefined
-      });
+      const jsonText = serializeStoryCardJson(match.card);
       return {
         kind: "file",
-        content: yamlText,
+        content: jsonText,
         mtime: parseDate(match.card.updatedAt ?? undefined),
-        modeTag: fileMode,
+        modeTag: jsonMode,
         owner,
         metadata: {
           id: String(match.card.id),
@@ -1037,6 +1202,19 @@ export class AidDriver implements SchemanixDriver {
           characterCreation: Boolean(match.card.useForCharacterCreation),
           keys: match.card.keys ?? ""
         },
+        entityId: String(match.card.id)
+      };
+    }
+
+    if (subSegments.length === 2) {
+      const fieldInfo = getStoryCardFieldValue(match.card, subSegments[1]);
+      if (!fieldInfo) throw VFSError.enoent(fullPath);
+      return {
+        kind: "file",
+        content: fieldInfo.value,
+        mtime: parseDate(match.card.updatedAt ?? undefined),
+        modeTag: fieldInfo.readOnly ? "f:ro" : scalarMode,
+        owner,
         entityId: String(match.card.id)
       };
     }
@@ -1059,7 +1237,8 @@ export class AidDriver implements SchemanixDriver {
     }
 
     const mtime = parseDate(adv.editedAt ?? adv.createdAt);
-    const ctxMode = readOnly ? "f:ro" : "f:rw";
+    const scalarMode = readOnly ? "f:ro" : "f:rw";
+    const jsonMode = readOnly ? "j:ro" : "j:rw";
     const owner = catalogItem?.user?.username ?? fallbackOwner;
     const metaProps = this.buildContainerNodeMeta(
       catalogItem,
@@ -1070,102 +1249,93 @@ export class AidDriver implements SchemanixDriver {
       owner
     );
 
+    const instructionsText = extractInstructionsText(adv.state?.instructions, adv.instructions);
+    const scalarFiles: Record<string, string> = {
+      title: adv.title ?? "",
+      description: adv.description ?? "",
+      memory: adv.memory ?? "",
+      authorsNote: adv.authorsNote ?? "",
+      instructions: instructionsText,
+      storySummary: adv.state?.storySummary ?? "",
+      storyCardInstructions: adv.state?.storyCardInstructions ?? "",
+      storyCardStoryInformation: adv.state?.storyCardStoryInformation ?? "",
+      thirdPerson: String(Boolean(adv.thirdPerson))
+    };
+
+    const gameStateText = toJsonText(adv.gameState ?? {});
+    const actionWindowText = toJsonText(adv.actionWindow ?? []);
+    const advCards = adv.storyCards ?? [];
+
     if (subSegments.length === 0) {
-      const historyText = this.formatActionHistory(adv.actionWindow ?? []);
+      const adventureJson = toJsonText({
+        id: adv.id,
+        publicId: adv.publicId ?? null,
+        shortId: adv.shortId,
+        scenarioId: adv.scenarioId ?? null,
+        title: adv.title ?? "",
+        description: adv.description ?? "",
+        memory: adv.memory ?? "",
+        authorsNote: adv.authorsNote ?? "",
+        instructions: instructionsText,
+        storySummary: adv.state?.storySummary ?? "",
+        storyCardInstructions: adv.state?.storyCardInstructions ?? "",
+        storyCardStoryInformation: adv.state?.storyCardStoryInformation ?? "",
+        thirdPerson: Boolean(adv.thirdPerson),
+        gameState: adv.gameState ?? {},
+        storyCards: advCards.map((c) => buildStoryCardJsonObject(c)),
+        actionWindow: adv.actionWindow ?? [],
+        createdAt: adv.createdAt ?? null,
+        editedAt: adv.editedAt ?? null,
+        deletedAt: adv.deletedAt ?? null,
+        tags: adv.tags ?? []
+      });
+
       return {
         kind: "dir",
         mtime,
         entityId: adv.shortId,
+        jsonContent: adventureJson,
         ...metaProps,
         entries: [
-          { name: "cards", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
-          { name: "context", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
-          { name: "history.log", type: "file", size: byteLength(historyText), mtime, modeTag: "f:ro", owner },
-          { name: "scripts", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
-          { name: "state", type: "directory", size: 0, mtime, modeTag: "d:dir", owner }
+          ...Object.entries(scalarFiles).map(([name, text]) => ({
+            name,
+            type: "file" as const,
+            size: byteLength(text),
+            mtime,
+            modeTag: scalarMode,
+            owner
+          })),
+          { name: "gameState", type: "file", size: byteLength(gameStateText), mtime, modeTag: jsonMode, owner },
+          { name: "storyCards", type: "directory", size: 0, mtime, modeTag: jsonMode, owner },
+          { name: "scripts", type: "file", size: 0, mtime, modeTag: "j:ro", owner },
+          { name: "actionWindow", type: "file", size: byteLength(actionWindowText), mtime, modeTag: "j:ro", owner }
         ]
       };
     }
 
     const section = subSegments[0];
-    if (section === "cards") {
-      return this.resolveCardsNode(adv.storyCards ?? [], subSegments.slice(1), fullPath, mtime, readOnly, owner);
+    if (section === "storyCards") {
+      return this.resolveCardsNode(advCards, subSegments.slice(1), fullPath, mtime, readOnly, owner);
     }
 
-    if (section === "context") {
-      const files: Record<string, string> = {
-        "memory.txt": adv.memory ?? "",
-        "authors_note.txt": adv.authorsNote ?? "",
-        "instructions.txt": extractInstructionsText(adv.state?.instructions, adv.instructions),
-        "story_summary.txt": adv.state?.storySummary ?? ""
-      };
+    if (section in scalarFiles) {
       if (subSegments.length === 1) {
-        return {
-          kind: "dir",
-          mtime,
-          modeTag: "d:dir",
-          owner,
-          entries: Object.entries(files).map(([name, text]) => ({
-            name,
-            type: "file",
-            size: byteLength(text),
-            mtime,
-            modeTag: ctxMode,
-            owner
-          }))
-        };
+        return { kind: "file", content: scalarFiles[section], mtime, modeTag: scalarMode, owner };
       }
-      if (subSegments.length === 2 && subSegments[1] in files) {
-        return { kind: "file", content: files[subSegments[1]], mtime, modeTag: ctxMode, owner };
-      }
-      throw VFSError.enoent(fullPath);
+      throw VFSError.enotdir(fullPath);
     }
 
-    if (section === "scripts") {
+    if (section === "gameState" && subSegments.length === 1) {
+      return { kind: "file", content: gameStateText, mtime, modeTag: jsonMode, owner };
+    }
+
+    if (section === "actionWindow" && subSegments.length === 1) {
+      return { kind: "file", content: actionWindowText, mtime, modeTag: "j:ro", owner };
+    }
+
+    if (section === "scripts" && subSegments.length === 1) {
       const scripts = await this.getAdventureScripts(adv.shortId, signal);
-      const jsonText = toJsonText(scripts);
-      if (subSegments.length === 1) {
-        return {
-          kind: "dir",
-          mtime,
-          modeTag: "d:dir",
-          owner,
-          entries: [
-            { name: "attached_scripts.json", type: "file", size: byteLength(jsonText), mtime, modeTag: "f:ro", owner }
-          ]
-        };
-      }
-      if (subSegments.length === 2 && subSegments[1] === "attached_scripts.json") {
-        return { kind: "file", content: jsonText, mtime, modeTag: "f:ro", owner };
-      }
-      throw VFSError.enoent(fullPath);
-    }
-
-    if (section === "state") {
-      const jsonText = toJsonText(adv.gameState ?? {});
-      if (subSegments.length === 1) {
-        return {
-          kind: "dir",
-          mtime,
-          modeTag: "d:dir",
-          owner,
-          entries: [{ name: "gameState.json", type: "file", size: byteLength(jsonText), mtime, modeTag: ctxMode, owner }]
-        };
-      }
-      if (subSegments.length === 2 && subSegments[1] === "gameState.json") {
-        return { kind: "file", content: jsonText, mtime, modeTag: ctxMode, owner };
-      }
-      throw VFSError.enoent(fullPath);
-    }
-
-    if (section === "history.log" && subSegments.length === 1) {
-      return {
-        kind: "file",
-        content: this.formatActionHistory(adv.actionWindow ?? []),
-        mtime,
-        modeTag: "f:ro",
-        owner
-      };
+      return { kind: "file", content: toJsonText(scripts), mtime, modeTag: "j:ro", owner };
     }
 
     throw VFSError.enoent(fullPath);
@@ -1188,8 +1358,8 @@ export class AidDriver implements SchemanixDriver {
 
     const mtime = parseDate(scn.updatedAt ?? scn.createdAt);
     const state = scn.state ?? {};
-    const promptText = state.prompt ?? "";
-    const fileMode = readOnly ? "f:ro" : "f:rw";
+    const scalarMode = readOnly ? "f:ro" : "f:rw";
+    const jsonMode = readOnly ? "j:ro" : "j:rw";
     const owner = scn.user?.username ?? catalogItem?.user?.username ?? fallbackOwner;
     const metaProps = this.buildContainerNodeMeta(
       catalogItem,
@@ -1200,99 +1370,109 @@ export class AidDriver implements SchemanixDriver {
       owner
     );
 
+    const instructionsText = extractInstructionsText(state.instructions);
+    const scalarFiles: Record<string, string> = {
+      title: scn.title ?? "",
+      description: scn.description ?? "",
+      prompt: state.prompt ?? "",
+      plotEssentials: state.plotEssentials ?? "",
+      authorsNote: state.authorsNote ?? "",
+      instructions: instructionsText,
+      storySummary: state.storySummary ?? "",
+      storyCardInstructions: state.storyCardInstructions ?? "",
+      storyCardStoryInformation: state.storyCardStoryInformation ?? ""
+    };
+
+    const scriptsObj = {
+      sharedLibrary: state.scripts?.sharedLibrary ?? "",
+      onInput: state.scripts?.onInput ?? "",
+      onModelContext: state.scripts?.onModelContext ?? "",
+      onOutput: state.scripts?.onOutput ?? ""
+    };
+    const scnCards = state.storyCards ?? [];
+
     if (subSegments.length === 0) {
+      const scenarioJson = toJsonText({
+        id: scn.id,
+        shortId: scn.shortId,
+        title: scn.title ?? "",
+        description: scn.description ?? "",
+        published: Boolean(scn.published),
+        unlisted: Boolean(scn.unlisted),
+        prompt: scalarFiles.prompt,
+        plotEssentials: scalarFiles.plotEssentials,
+        authorsNote: scalarFiles.authorsNote,
+        instructions: instructionsText,
+        storySummary: scalarFiles.storySummary,
+        storyCardInstructions: scalarFiles.storyCardInstructions,
+        storyCardStoryInformation: scalarFiles.storyCardStoryInformation,
+        storyCards: scnCards.map((c) => buildStoryCardJsonObject(c)),
+        scripts: scriptsObj,
+        createdAt: scn.createdAt ?? null,
+        updatedAt: scn.updatedAt ?? null,
+        tags: scn.tags ?? []
+      });
+
       return {
         kind: "dir",
         mtime,
         entityId: scn.shortId,
+        jsonContent: scenarioJson,
         ...metaProps,
         entries: [
-          { name: "cards", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
-          { name: "context", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
-          { name: "prompt.txt", type: "file", size: byteLength(promptText), mtime, modeTag: fileMode, owner },
-          { name: "scripts", type: "directory", size: 0, mtime, modeTag: "d:dir", owner }
+          ...Object.entries(scalarFiles).map(([name, text]) => ({
+            name,
+            type: "file" as const,
+            size: byteLength(text),
+            mtime,
+            modeTag: scalarMode,
+            owner
+          })),
+          { name: "storyCards", type: "directory", size: 0, mtime, modeTag: jsonMode, owner },
+          { name: "scripts", type: "directory", size: 0, mtime, modeTag: jsonMode, owner }
         ]
       };
     }
 
     const section = subSegments[0];
-    if (section === "prompt.txt" && subSegments.length === 1) {
-      return { kind: "file", content: promptText, mtime, modeTag: fileMode, owner };
-    }
-
-    if (section === "cards") {
-      return this.resolveCardsNode(state.storyCards ?? [], subSegments.slice(1), fullPath, mtime, readOnly, owner);
-    }
-
-    if (section === "context") {
-      const files: Record<string, string> = {
-        "plot_essentials.txt": state.plotEssentials ?? "",
-        "authors_note.txt": state.authorsNote ?? "",
-        "instructions.txt": extractInstructionsText(state.instructions),
-        "story_summary.txt": state.storySummary ?? ""
-      };
+    if (section in scalarFiles) {
       if (subSegments.length === 1) {
-        return {
-          kind: "dir",
-          mtime,
-          modeTag: "d:dir",
-          owner,
-          entries: Object.entries(files).map(([name, text]) => ({
-            name,
-            type: "file",
-            size: byteLength(text),
-            mtime,
-            modeTag: fileMode,
-            owner
-          }))
-        };
+        return { kind: "file", content: scalarFiles[section], mtime, modeTag: scalarMode, owner };
       }
-      if (subSegments.length === 2 && subSegments[1] in files) {
-        return { kind: "file", content: files[subSegments[1]], mtime, modeTag: fileMode, owner };
-      }
-      throw VFSError.enoent(fullPath);
+      throw VFSError.enotdir(fullPath);
+    }
+
+    if (section === "storyCards") {
+      return this.resolveCardsNode(scnCards, subSegments.slice(1), fullPath, mtime, readOnly, owner);
     }
 
     if (section === "scripts") {
-      const scripts = state.scripts ?? {};
-      const files: Record<string, string> = {
-        "sharedLibrary.js": scripts.sharedLibrary ?? "",
-        "onInput.js": scripts.onInput ?? "",
-        "onModelContext.js": scripts.onModelContext ?? "",
-        "onOutput.js": scripts.onOutput ?? ""
-      };
+      const scriptsJson = toJsonText(scriptsObj);
       if (subSegments.length === 1) {
         return {
           kind: "dir",
           mtime,
-          modeTag: "d:dir",
+          modeTag: jsonMode,
+          jsonContent: scriptsJson,
           owner,
-          entries: Object.entries(files).map(([name, text]) => ({
+          entries: Object.entries(scriptsObj).map(([name, text]) => ({
             name,
             type: "file",
             size: byteLength(text),
             mtime,
-            modeTag: fileMode,
+            modeTag: scalarMode,
             owner
           }))
         };
       }
-      if (subSegments.length === 2 && subSegments[1] in files) {
-        return { kind: "file", content: files[subSegments[1]], mtime, modeTag: fileMode, owner };
+      if (subSegments.length === 2 && subSegments[1] in scriptsObj) {
+        const hookName = subSegments[1] as keyof typeof scriptsObj;
+        return { kind: "file", content: scriptsObj[hookName], mtime, modeTag: scalarMode, owner };
       }
       throw VFSError.enoent(fullPath);
     }
 
     throw VFSError.enoent(fullPath);
-  }
-
-  private formatActionHistory(actions: ReadonlyArray<AidAdventureAction>): string {
-    if (actions.length === 0) return "";
-    return (
-      actions
-        .map((a, idx) => `[${idx + 1}] [${a.type ?? "action"}] ${a.text ?? ""}`)
-        .join("\n") + "\n"
-    );
   }
 
   private async resolveNode(
@@ -1329,6 +1509,7 @@ export class AidDriver implements SchemanixDriver {
         return {
           kind: "dir",
           modeTag: "d:dir",
+          unbounded: true,
           owner: "root",
           entries: Array.from(names)
             .sort((a, b) => a.localeCompare(b))
@@ -1361,24 +1542,26 @@ export class AidDriver implements SchemanixDriver {
           return {
             kind: "dir",
             mtime,
-            modeTag: "d:dir",
+            modeTag: "j:rw",
+            jsonContent: profileText,
             owner: currentUsername,
+            entityId: user?.id,
             entries: [
               { name: "adventures", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
-              { name: "profile.json", type: "file", size: byteLength(profileText), mtime, modeTag: "f:ro", owner: currentUsername },
+              { name: "profile", type: "file", size: byteLength(profileText), mtime, modeTag: "j:ro", owner: currentUsername },
               { name: "scenarios", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
-              { name: "settings.json", type: "file", size: byteLength(settingsText), mtime, modeTag: "f:ro", owner: currentUsername },
+              { name: "settings", type: "file", size: byteLength(settingsText), mtime, modeTag: "j:ro", owner: currentUsername },
               { name: "trash", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername }
             ]
           };
         }
 
         const area = segments[2];
-        if (area === "profile.json" && segments.length === 3) {
-          return { kind: "file", content: profileText, mtime, modeTag: "f:ro", owner: currentUsername, entityId: user?.id };
+        if (area === "profile" && segments.length === 3) {
+          return { kind: "file", content: profileText, mtime, modeTag: "j:ro", owner: currentUsername, entityId: user?.id };
         }
-        if (area === "settings.json" && segments.length === 3) {
-          return { kind: "file", content: settingsText, mtime, modeTag: "f:ro", owner: currentUsername, entityId: user?.id };
+        if (area === "settings" && segments.length === 3) {
+          return { kind: "file", content: settingsText, mtime, modeTag: "j:ro", owner: currentUsername, entityId: user?.id };
         }
         if (area === "trash") {
           if (segments.length === 3) {
@@ -1386,6 +1569,7 @@ export class AidDriver implements SchemanixDriver {
               kind: "dir",
               mtime,
               modeTag: "d:dir",
+              unbounded: true,
               owner: currentUsername,
               entries: [
                 { name: "adventures", type: "symlink", target: "../adventures/trash", modeTag: "link", owner: currentUsername },
@@ -1423,7 +1607,7 @@ export class AidDriver implements SchemanixDriver {
             entries.push({ name: "by-tag", type: "directory", size: 0, modeTag: "d:dir", owner: currentUsername });
             entries.push({ name: "trash", type: "directory", size: 0, modeTag: "d:dir", owner: currentUsername });
             entries.push(...this.buildContainerEntries(liveItems, currentUsername, isScenario));
-            return { kind: "dir", modeTag: "d:dir", owner: currentUsername, entries };
+            return { kind: "dir", modeTag: "d:dir", unbounded: true, owner: currentUsername, entries };
           }
 
           const sub = segments[3];
@@ -1444,6 +1628,7 @@ export class AidDriver implements SchemanixDriver {
               return {
                 kind: "dir",
                 modeTag: "d:dir",
+                unbounded: true,
                 owner: currentUsername,
                 entries: this.buildContainerEntries(trashItems, currentUsername, isScenario)
               };
@@ -1484,6 +1669,7 @@ export class AidDriver implements SchemanixDriver {
               return {
                 kind: "dir",
                 modeTag: "d:dir",
+                unbounded: true,
                 owner: currentUsername,
                 entries: Array.from(byTag.keys())
                   .sort()
@@ -1497,6 +1683,7 @@ export class AidDriver implements SchemanixDriver {
               return {
                 kind: "dir",
                 modeTag: "d:dir",
+                unbounded: true,
                 owner: currentUsername,
                 entries: tagMapped.map(({ dirName, item }) => ({
                   name: dirName,
@@ -1589,19 +1776,21 @@ export class AidDriver implements SchemanixDriver {
         return {
           kind: "dir",
           mtime: userMtime,
-          modeTag: "d:dir",
+          modeTag: "j:ro",
+          jsonContent: profileText,
           owner: canonicalUser,
+          entityId: pubUser.id,
           entries: [
             { name: "adventures", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir", owner: canonicalUser },
-            { name: "profile.json", type: "file", size: byteLength(profileText), mtime: userMtime, modeTag: "f:ro", owner: canonicalUser },
+            { name: "profile", type: "file", size: byteLength(profileText), mtime: userMtime, modeTag: "j:ro", owner: canonicalUser },
             { name: "scenarios", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir", owner: canonicalUser }
           ]
         };
       }
 
       const area = segments[2];
-      if (area === "profile.json" && segments.length === 3) {
-        return { kind: "file", content: profileText, mtime: userMtime, modeTag: "f:ro", owner: canonicalUser, entityId: pubUser.id };
+      if (area === "profile" && segments.length === 3) {
+        return { kind: "file", content: profileText, mtime: userMtime, modeTag: "j:ro", owner: canonicalUser, entityId: pubUser.id };
       }
 
       if (area === "adventures" || area === "scenarios") {
@@ -1615,6 +1804,7 @@ export class AidDriver implements SchemanixDriver {
           return {
             kind: "dir",
             modeTag: "d:dir",
+            unbounded: true,
             owner: canonicalUser,
             entries: this.buildContainerEntries(items, canonicalUser, isScenario)
           };
@@ -1658,6 +1848,7 @@ export class AidDriver implements SchemanixDriver {
         return {
           kind: "dir",
           modeTag: "d:dir",
+          unbounded: true,
           owner: "root",
           entries: [
             { name: "by-id", type: "directory", size: 0, modeTag: "d:dir", owner: "root" },
@@ -1668,7 +1859,7 @@ export class AidDriver implements SchemanixDriver {
 
       if (segments[1] === "by-id") {
         if (segments.length === 2) {
-          return { kind: "dir", modeTag: "d:dir", owner: "root", entries: [] };
+          return { kind: "dir", modeTag: "d:dir", unbounded: true, owner: "root", entries: [] };
         }
         const targetId = segments[2];
         const rest = segments.slice(3);
@@ -1717,6 +1908,7 @@ export class AidDriver implements SchemanixDriver {
           return {
             kind: "dir",
             modeTag: "d:dir",
+            unbounded: true,
             owner: "root",
             entries: [
               { name: "by-tag", type: "directory", size: 0, modeTag: "d:dir", owner: "root" },
@@ -1740,6 +1932,7 @@ export class AidDriver implements SchemanixDriver {
             return {
               kind: "dir",
               modeTag: "d:dir",
+              unbounded: true,
               owner: "root",
               entries: Array.from(this.visitedSearchTags)
                 .sort()
@@ -1759,6 +1952,7 @@ export class AidDriver implements SchemanixDriver {
             return {
               kind: "dir",
               modeTag: "d:dir",
+              unbounded: true,
               owner: "root",
               entries: Array.from(this.visitedSearchQueries)
                 .sort()
@@ -1779,6 +1973,7 @@ export class AidDriver implements SchemanixDriver {
           return {
             kind: "dir",
             modeTag: "d:dir",
+            unbounded: true,
             owner: "root",
             entries: this.buildContainerEntries(items, "unknown", true)
           };
@@ -1843,7 +2038,7 @@ export class AidDriver implements SchemanixDriver {
       throw VFSError.enotsup("mutate trash root", rawPath);
     }
     if (area !== "adventures" && area !== "scenarios") {
-      if (area === "profile.json" || area === "settings.json") {
+      if (area === "profile" || area === "settings") {
         throw VFSError.erofs(rawPath);
       }
       throw VFSError.enotsup("mutate", rawPath);
@@ -1884,73 +2079,101 @@ export class AidDriver implements SchemanixDriver {
 
     const section = rest[0];
 
-    if (section === "history.log" && contentType === "adventure") {
+    if (contentType === "adventure" && (section === "actionWindow" || section === "scripts")) {
       throw VFSError.erofs(rawPath);
     }
 
-    if (section === "cards") {
+    if (section === "storyCards") {
       if (rest.length === 2 && rest[1] !== "pinned" && rest[1] !== "by-type") {
         return {
           kind: "card",
           contentType,
           shortId,
-          section: "cards-root",
+          section: "storyCards-root",
           fileName: rest[1]
         };
       }
-      if (rest.length === 3 && rest[1] === "pinned") {
+      if (rest.length === 3 && rest[1] !== "pinned" && rest[1] !== "by-type") {
+        return {
+          kind: "card",
+          contentType,
+          shortId,
+          section: "storyCards-root",
+          fileName: rest[1],
+          field: rest[2]
+        };
+      }
+      if ((rest.length === 3 || rest.length === 4) && rest[1] === "pinned") {
         return {
           kind: "card",
           contentType,
           shortId,
           section: "pinned",
-          fileName: rest[2]
+          fileName: rest[2],
+          field: rest.length === 4 ? rest[3] : undefined
         };
       }
-      if (rest.length === 4 && rest[1] === "by-type") {
+      if ((rest.length === 4 || rest.length === 5) && rest[1] === "by-type") {
         return {
           kind: "card",
           contentType,
           shortId,
           section: "by-type",
           cardType: rest[2],
-          fileName: rest[3]
+          fileName: rest[3],
+          field: rest.length === 5 ? rest[4] : undefined
         };
       }
-      throw VFSError.enotsup("mutate cards path", rawPath);
+      throw VFSError.enotsup("mutate storyCards path", rawPath);
     }
 
-    if (section === "context" && rest.length === 2) {
-      return { kind: "context", contentType, shortId, fileName: rest[1] };
+    if (contentType === "adventure") {
+      if (rest.length === 1 && ADVENTURE_SCALAR_FIELDS.has(section as AdventureScalarField)) {
+        return {
+          kind: "adventureScalar",
+          contentType: "adventure",
+          shortId,
+          field: section as AdventureScalarField
+        };
+      }
+      if (rest.length === 1 && section === "gameState") {
+        return {
+          kind: "state",
+          contentType: "adventure",
+          shortId,
+          fileName: "gameState"
+        };
+      }
+      throw VFSError.enotsup("write", rawPath);
     }
 
-    if (contentType === "scenario" && section === "prompt.txt" && rest.length === 1) {
-      return { kind: "prompt", contentType: "scenario", shortId };
+    if (rest.length === 1 && SCENARIO_SCALAR_FIELDS.has(section as ScenarioScalarField)) {
+      return {
+        kind: "scenarioScalar",
+        contentType: "scenario",
+        shortId,
+        field: section as ScenarioScalarField
+      };
+    }
+
+    if (section === "scripts" && rest.length === 1) {
+      return {
+        kind: "scriptsJson",
+        contentType: "scenario",
+        shortId
+      };
     }
 
     if (
-      contentType === "scenario" &&
       section === "scripts" &&
       rest.length === 2 &&
-      (rest[1] === "sharedLibrary.js" ||
-        rest[1] === "onInput.js" ||
-        rest[1] === "onModelContext.js" ||
-        rest[1] === "onOutput.js")
+      SCENARIO_SCRIPT_HOOKS.has(rest[1])
     ) {
       return {
         kind: "script",
         contentType: "scenario",
         shortId,
-        fileName: rest[1]
-      };
-    }
-
-    if (contentType === "adventure" && section === "state" && rest.length === 2 && rest[1] === "gameState.json") {
-      return {
-        kind: "state",
-        contentType: "adventure",
-        shortId,
-        fileName: "gameState.json"
+        fileName: rest[1] as "sharedLibrary" | "onInput" | "onModelContext" | "onOutput"
       };
     }
 
@@ -1990,7 +2213,13 @@ export class AidDriver implements SchemanixDriver {
       metadata: node.metadata
     };
     if (node.kind === "dir") {
-      return { type: "directory", size: 0, mtime, entityId: node.entityId, ...extra };
+      return {
+        type: "directory",
+        size: node.jsonContent !== undefined ? byteLength(node.jsonContent) : 0,
+        mtime,
+        entityId: node.entityId,
+        ...extra
+      };
     }
     if (node.kind === "symlink") {
       return {
@@ -2036,6 +2265,12 @@ export class AidDriver implements SchemanixDriver {
   ): Promise<string | Uint8Array> {
     const node = await this.resolveNode(path, true, signal);
     if (node.kind === "dir") {
+      if (node.jsonContent !== undefined) {
+        return encoding === "binary" ? textEncoder.encode(node.jsonContent) : node.jsonContent;
+      }
+      if (node.unbounded) {
+        throw VFSError.e2big(path);
+      }
       throw VFSError.eisdir(path);
     }
     if (node.kind !== "file") {
@@ -2064,32 +2299,84 @@ export class AidDriver implements SchemanixDriver {
     const target = await this.parseMutableTarget(path, signal);
 
     if (target.kind === "card") {
-      if (!isYamlFileName(target.fileName)) {
-        throw VFSError.einval(path, `EINVAL: Story Card filename must end with .yaml or .yml ('${path}')`);
-      }
-
       const cards = await this.getContainerCards(target.contentType, target.shortId, path, signal);
       const cardEntries = buildCardFileMap(cards);
-      const existing = cardEntries.find((e) => e.fileName === target.fileName);
-      const stem = stripYamlExt(target.fileName);
+      const existing = findCardEntry(cardEntries, target.fileName);
+
+      if (target.field) {
+        if (!existing) throw VFSError.enoent(path);
+        if (READONLY_CARD_FIELDS.has(target.field)) {
+          throw VFSError.erofs(path);
+        }
+        if (!WRITABLE_CARD_FIELDS.has(target.field)) {
+          throw VFSError.enoent(path);
+        }
+
+        const updates: Record<string, unknown> = { contentType: target.contentType };
+        if (BOOLEAN_CARD_FIELDS.has(target.field)) {
+          updates[target.field] = parseBooleanText(text, path);
+        } else {
+          updates[target.field] = text;
+        }
+
+        const res = await this.sdk.updateStoryCard(
+          target.shortId,
+          existing.card as SdkStoryCardLike,
+          updates,
+          signal
+        );
+
+        const authoritativeCard: AidStoryCardLike = res?.storyCard
+          ? {
+              ...existing.card,
+              ...res.storyCard,
+              ...(target.field === "isSpoiler" ||
+              target.field === "showInStoryCards" ||
+              target.field === "factionName"
+                ? { [target.field]: updates[target.field] }
+                : {})
+            }
+          : {
+              ...existing.card,
+              [target.field]: updates[target.field]
+            };
+
+        if (
+          !this.applyCachedCardUpdate(target.contentType, target.shortId, (list) =>
+            list.map((c) => (c.id === existing.card.id ? authoritativeCard : c))
+          )
+        ) {
+          this.invalidateContainer(target.contentType, target.shortId);
+        }
+        this.emitMutation(target.contentType, target.shortId, "card", "write", path);
+        return;
+      }
+
+      const rawTitleFromSegment = unsanitizeSegment(target.fileName);
       const inferredType = target.section === "by-type" ? target.cardType : undefined;
       const inferredPinned = target.section === "pinned" ? true : undefined;
 
-      const parsed =
-        text.trim() === ""
-          ? {
-              title: existing?.card.title ?? stem,
-              type: inferredType ?? existing?.card.type ?? "Custom",
-              keys: existing?.card.keys ?? stem.toLowerCase(),
-              value: "",
-              description: existing?.card.description ?? "",
-              isPinned: inferredPinned ?? Boolean(existing?.card.isPinned),
-              useForCharacterCreation: Boolean(existing?.card.useForCharacterCreation)
-            }
-          : parseStoryCardYaml(text);
+      let parsed;
+      if (text.trim() === "") {
+        parsed = {
+          title: existing?.card.title ?? rawTitleFromSegment,
+          type: inferredType ?? existing?.card.type ?? "Custom",
+          keys: existing?.card.keys ?? rawTitleFromSegment.toLowerCase(),
+          value: "",
+          description: existing?.card.description ?? "",
+          isPinned: inferredPinned ?? Boolean(existing?.card.isPinned),
+          useForCharacterCreation: Boolean(existing?.card.useForCharacterCreation)
+        };
+      } else {
+        try {
+          parsed = parseStoryCardJson(text);
+        } catch (err) {
+          throw VFSError.einval(path, err instanceof Error ? err.message : String(err));
+        }
+      }
 
       if (existing) {
-        const nextTitle = parsed.title || existing.card.title || stem;
+        const nextTitle = parsed.title || existing.card.title || rawTitleFromSegment;
         const nextType = inferredType ?? (parsed.type || existing.card.type || "Custom");
         const nextDescription = parsed.description ?? existing.card.description ?? "";
         const nextPinned = inferredPinned ?? (parsed.isPinned ?? Boolean(existing.card.isPinned));
@@ -2098,7 +2385,7 @@ export class AidDriver implements SchemanixDriver {
 
         const res = await this.sdk.updateStoryCard(
           target.shortId,
-          existing.card,
+          existing.card as SdkStoryCardLike,
           {
             contentType: target.contentType,
             title: nextTitle,
@@ -2134,9 +2421,9 @@ export class AidDriver implements SchemanixDriver {
         }
       } else {
         const resolvedNewTitle =
-          parsed.id && sanitizeSegment(parsed.title) !== sanitizeSegment(stem)
-            ? stem
-            : parsed.title || stem;
+          parsed.id && sanitizeSegment(parsed.title) !== target.fileName
+            ? rawTitleFromSegment
+            : parsed.title || rawTitleFromSegment;
         const res = await this.sdk.createStoryCard(
           {
             shortId: target.shortId,
@@ -2172,52 +2459,71 @@ export class AidDriver implements SchemanixDriver {
     }
 
     if (target.contentType === "adventure") {
-      if (target.kind === "context") {
-        if (target.fileName === "memory.txt") {
-          await this.sdk.updateAdventurePlot({ shortId: target.shortId, memory: text }, signal);
-          this.invalidateAdventure(target.shortId);
-          this.emitMutation("adventure", target.shortId, "context", "write", path);
-          return;
-        }
-        if (target.fileName === "authors_note.txt") {
-          await this.sdk.updateAdventurePlot({ shortId: target.shortId, authorsNote: text }, signal);
-          this.invalidateAdventure(target.shortId);
-          this.emitMutation("adventure", target.shortId, "context", "write", path);
-          return;
-        }
-        if (target.fileName === "instructions.txt") {
-          const adv = await this.getAdventure(target.shortId, signal);
-          const existingInst =
-            adv?.state?.instructions && typeof adv.state.instructions === "object"
-              ? (adv.state.instructions as Record<string, unknown>)
-              : {};
-          await this.sdk.updateAdventureState(
-            {
-              shortId: target.shortId,
-              state: {
-                instructions: {
-                  ...existingInst,
-                  type: "custom",
-                  custom: text
+      if (target.kind === "adventureScalar") {
+        switch (target.field) {
+          case "title":
+            await this.sdk.updateAdventureDetails({ shortId: target.shortId, title: text }, signal);
+            this.invalidateAdventure(target.shortId);
+            this.invalidateCatalog("adventure");
+            this.emitMutation("adventure", target.shortId, "container", "write", path);
+            return;
+          case "description":
+            await this.sdk.updateAdventureDetails({ shortId: target.shortId, description: text }, signal);
+            this.invalidateAdventure(target.shortId);
+            this.invalidateCatalog("adventure");
+            this.emitMutation("adventure", target.shortId, "context", "write", path);
+            return;
+          case "memory":
+            await this.sdk.updateAdventurePlot({ shortId: target.shortId, memory: text }, signal);
+            this.invalidateAdventure(target.shortId);
+            this.emitMutation("adventure", target.shortId, "context", "write", path);
+            return;
+          case "authorsNote":
+            await this.sdk.updateAdventurePlot({ shortId: target.shortId, authorsNote: text }, signal);
+            this.invalidateAdventure(target.shortId);
+            this.emitMutation("adventure", target.shortId, "context", "write", path);
+            return;
+          case "thirdPerson": {
+            const thirdPerson = parseBooleanText(text, path);
+            await this.sdk.updateAdventurePlot({ shortId: target.shortId, thirdPerson }, signal);
+            this.invalidateAdventure(target.shortId);
+            this.emitMutation("adventure", target.shortId, "context", "write", path);
+            return;
+          }
+          case "instructions": {
+            const adv = await this.getAdventure(target.shortId, signal);
+            const existingInst =
+              adv?.state?.instructions && typeof adv.state.instructions === "object"
+                ? (adv.state.instructions as Record<string, unknown>)
+                : {};
+            await this.sdk.updateAdventureState(
+              {
+                shortId: target.shortId,
+                state: {
+                  instructions: {
+                    ...existingInst,
+                    type: "custom",
+                    custom: text
+                  }
                 }
-              }
-            },
-            signal
-          );
-          this.invalidateAdventure(target.shortId);
-          this.emitMutation("adventure", target.shortId, "context", "write", path);
-          return;
+              },
+              signal
+            );
+            this.invalidateAdventure(target.shortId);
+            this.emitMutation("adventure", target.shortId, "context", "write", path);
+            return;
+          }
+          case "storySummary":
+          case "storyCardInstructions":
+          case "storyCardStoryInformation":
+            await this.sdk.updateAdventureState(
+              { shortId: target.shortId, state: { [target.field]: text } },
+              signal
+            );
+            this.invalidateAdventure(target.shortId);
+            this.emitMutation("adventure", target.shortId, "context", "write", path);
+            return;
         }
-        if (target.fileName === "story_summary.txt") {
-          await this.sdk.updateAdventureState(
-            { shortId: target.shortId, state: { storySummary: text } },
-            signal
-          );
-          this.invalidateAdventure(target.shortId);
-          this.emitMutation("adventure", target.shortId, "context", "write", path);
-          return;
-        }
-        throw VFSError.enotsup("writeFile", path);
       }
 
       if (target.kind === "state") {
@@ -2231,7 +2537,7 @@ export class AidDriver implements SchemanixDriver {
         } catch (err) {
           throw VFSError.einval(
             path,
-            `EINVAL: Invalid JSON for gameState.json: ${err instanceof Error ? err.message : String(err)}`
+            `EINVAL: Invalid JSON for gameState: ${err instanceof Error ? err.message : String(err)}`
           );
         }
         await this.sdk.updateAdventureState({ shortId: target.shortId, state: parsedJson }, signal);
@@ -2244,51 +2550,108 @@ export class AidDriver implements SchemanixDriver {
     }
 
     // Scenario draft mutations (always viewPublished: false)
-    if (target.kind === "prompt") {
-      await this.sdk.updateScenario({ shortId: target.shortId, prompt: text }, signal);
-      this.invalidateScenario(target.shortId);
-      this.emitMutation("scenario", target.shortId, "prompt", "write", path);
-      return;
+    if (target.kind === "scenarioScalar") {
+      switch (target.field) {
+        case "title":
+          await this.sdk.updateScenario({ shortId: target.shortId, title: text }, signal);
+          this.invalidateScenario(target.shortId);
+          this.invalidateCatalog("scenario");
+          this.emitMutation("scenario", target.shortId, "container", "write", path);
+          return;
+        case "description":
+          await this.sdk.updateScenario({ shortId: target.shortId, description: text }, signal);
+          this.invalidateScenario(target.shortId);
+          this.invalidateCatalog("scenario");
+          this.emitMutation("scenario", target.shortId, "context", "write", path);
+          return;
+        case "prompt":
+          await this.sdk.updateScenario({ shortId: target.shortId, prompt: text }, signal);
+          this.invalidateScenario(target.shortId);
+          this.emitMutation("scenario", target.shortId, "prompt", "write", path);
+          return;
+        case "plotEssentials":
+          await this.sdk.updateScenario({ shortId: target.shortId, memory: text }, signal);
+          this.invalidateScenario(target.shortId);
+          this.emitMutation("scenario", target.shortId, "context", "write", path);
+          return;
+        case "authorsNote":
+          await this.sdk.updateScenario({ shortId: target.shortId, authorsNote: text }, signal);
+          this.invalidateScenario(target.shortId);
+          this.emitMutation("scenario", target.shortId, "context", "write", path);
+          return;
+        case "instructions":
+          await this.sdk.updateScenario(
+            {
+              shortId: target.shortId,
+              instructions: text,
+              details: { instructions: { type: "scenario", scenario: text } }
+            },
+            signal
+          );
+          this.invalidateScenario(target.shortId);
+          this.emitMutation("scenario", target.shortId, "context", "write", path);
+          return;
+        case "storySummary":
+        case "storyCardInstructions":
+        case "storyCardStoryInformation":
+          await this.sdk.updateScenario(
+            {
+              shortId: target.shortId,
+              [target.field]: text,
+              details: { [target.field]: text }
+            },
+            signal
+          );
+          this.invalidateScenario(target.shortId);
+          this.emitMutation("scenario", target.shortId, "context", "write", path);
+          return;
+      }
     }
 
-    if (target.kind === "context") {
-      if (target.fileName === "plot_essentials.txt") {
-        await this.sdk.updateScenario({ shortId: target.shortId, memory: text }, signal);
-        this.invalidateScenario(target.shortId);
-        this.emitMutation("scenario", target.shortId, "context", "write", path);
-        return;
-      }
-      if (target.fileName === "authors_note.txt") {
-        await this.sdk.updateScenario({ shortId: target.shortId, authorsNote: text }, signal);
-        this.invalidateScenario(target.shortId);
-        this.emitMutation("scenario", target.shortId, "context", "write", path);
-        return;
-      }
-      if (target.fileName === "instructions.txt") {
-        await this.sdk.updateScenario(
-          {
-            shortId: target.shortId,
-            instructions: text,
-            details: { instructions: { type: "scenario", scenario: text } }
-          },
-          signal
+    if (target.kind === "scriptsJson") {
+      let parsedObj: Record<string, unknown>;
+      try {
+        const val = JSON.parse(text);
+        if (!val || typeof val !== "object" || Array.isArray(val)) {
+          throw new Error("Expected JSON object");
+        }
+        parsedObj = val as Record<string, unknown>;
+      } catch (err) {
+        throw VFSError.einval(
+          path,
+          `EINVAL: Invalid JSON for scripts: ${err instanceof Error ? err.message : String(err)}`
         );
-        this.invalidateScenario(target.shortId);
-        this.emitMutation("scenario", target.shortId, "context", "write", path);
-        return;
       }
-      throw VFSError.enotsup("writeFile", path);
+      const scn = await this.getScenario(target.shortId, false, signal);
+      if (!scn) throw VFSError.enoent(path);
+      const existing = scn.state?.scripts ?? {};
+      await this.sdk.updateScenarioScripts(
+        target.shortId,
+        {
+          sharedLibrary:
+            typeof parsedObj.sharedLibrary === "string"
+              ? parsedObj.sharedLibrary
+              : existing.sharedLibrary ?? "",
+          onInput:
+            typeof parsedObj.onInput === "string" ? parsedObj.onInput : existing.onInput ?? "",
+          onModelContext:
+            typeof parsedObj.onModelContext === "string"
+              ? parsedObj.onModelContext
+              : existing.onModelContext ?? "",
+          onOutput:
+            typeof parsedObj.onOutput === "string" ? parsedObj.onOutput : existing.onOutput ?? ""
+        },
+        signal
+      );
+      this.invalidateScenario(target.shortId);
+      this.emitMutation("scenario", target.shortId, "script", "write", path);
+      return;
     }
 
     if (target.kind === "script") {
       const scn = await this.getScenario(target.shortId, false, signal);
       if (!scn) throw VFSError.enoent(path);
       const existing = scn.state?.scripts ?? {};
-      const hookKey = target.fileName.replace(/\.js$/, "") as
-        | "sharedLibrary"
-        | "onInput"
-        | "onModelContext"
-        | "onOutput";
 
       await this.sdk.updateScenarioScripts(
         target.shortId,
@@ -2297,7 +2660,7 @@ export class AidDriver implements SchemanixDriver {
           onInput: existing.onInput ?? "",
           onModelContext: existing.onModelContext ?? "",
           onOutput: existing.onOutput ?? "",
-          [hookKey]: text
+          [target.fileName]: text
         },
         signal
       );
@@ -2314,14 +2677,14 @@ export class AidDriver implements SchemanixDriver {
     const newTarget = await this.parseMutableTarget(newPath, signal);
 
     if (oldTarget.kind === "card" && newTarget.kind === "card") {
+      if (oldTarget.field || newTarget.field) {
+        throw VFSError.enotsup("rename storyCard field", oldPath);
+      }
       if (
         oldTarget.contentType !== newTarget.contentType ||
         oldTarget.shortId !== newTarget.shortId
       ) {
         throw VFSError.enotsup("cross-container rename", oldPath);
-      }
-      if (!isYamlFileName(newTarget.fileName)) {
-        throw VFSError.einval(newPath, `EINVAL: Story Card filename must end with .yaml or .yml`);
       }
 
       const cards = await this.getContainerCards(
@@ -2331,24 +2694,29 @@ export class AidDriver implements SchemanixDriver {
         signal
       );
       const cardEntries = buildCardFileMap(cards);
-      const existing = cardEntries.find((e) => e.fileName === oldTarget.fileName);
+      const existing = findCardEntry(cardEntries, oldTarget.fileName);
       if (!existing) throw VFSError.enoent(oldPath);
 
       const updates: Record<string, unknown> = {
         contentType: oldTarget.contentType
       };
       if (newTarget.fileName !== oldTarget.fileName) {
-        updates.title = stripYamlExt(newTarget.fileName);
+        updates.title = unsanitizeSegment(newTarget.fileName);
       }
       if (newTarget.section === "by-type" && newTarget.cardType) {
         updates.type = newTarget.cardType;
       } else if (newTarget.section === "pinned") {
         updates.isPinned = true;
-      } else if (newTarget.section === "cards-root" && oldTarget.section === "pinned") {
+      } else if (newTarget.section === "storyCards-root" && oldTarget.section === "pinned") {
         updates.isPinned = false;
       }
 
-      const res = await this.sdk.updateStoryCard(oldTarget.shortId, existing.card, updates, signal);
+      const res = await this.sdk.updateStoryCard(
+        oldTarget.shortId,
+        existing.card as SdkStoryCardLike,
+        updates,
+        signal
+      );
       const updatedCard: AidStoryCardLike = res?.storyCard
         ? { ...existing.card, ...res.storyCard }
         : {
@@ -2391,7 +2759,7 @@ export class AidDriver implements SchemanixDriver {
         const dashIdx = newTarget.rawSegment.lastIndexOf("--");
         const rawTitle =
           dashIdx !== -1 ? newTarget.rawSegment.slice(0, dashIdx) : newTarget.rawSegment;
-        const newTitle = rawTitle || newTarget.rawSegment;
+        const newTitle = unsanitizeSegment(rawTitle || newTarget.rawSegment);
         if (oldTarget.contentType === "adventure") {
           await this.sdk.updateAdventureDetails(
             { shortId: oldTarget.shortId, title: newTitle },
@@ -2418,9 +2786,12 @@ export class AidDriver implements SchemanixDriver {
     const target = await this.parseMutableTarget(path, signal);
 
     if (target.kind === "card") {
+      if (target.field) {
+        throw VFSError.enotsup("unlink storyCard field", path);
+      }
       const cards = await this.getContainerCards(target.contentType, target.shortId, path, signal);
       const cardEntries = buildCardFileMap(cards);
-      const existing = cardEntries.find((e) => e.fileName === target.fileName);
+      const existing = findCardEntry(cardEntries, target.fileName);
       if (!existing) throw VFSError.enoent(path);
 
       if (target.section === "pinned") {

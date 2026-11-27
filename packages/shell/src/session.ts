@@ -1,5 +1,6 @@
 import {
   VFSError,
+  isJsonModeTag,
   normalizePath,
   resolvePath,
   type SchemanixDriver,
@@ -8,7 +9,7 @@ import {
 import { ShellBinDriver } from "./bin-driver.js";
 import { createDefaultBuiltins } from "./builtins.js";
 import { expandCommandWords, expandStringValue } from "./expand.js";
-import { defaultShellParser, type ShellCommand, type ShellParser } from "./index.js";
+import { defaultShellParser, shellQuoteName, type ShellCommand, type ShellParser } from "./index.js";
 import {
   DEFAULT_USER_BASHRC,
   ShellEtcDriver,
@@ -16,7 +17,13 @@ import {
   type KeyValuePersistence
 } from "./rc-driver.js";
 
-export type PagerAction = "page" | "line" | "back" | "quit";
+export type PagerAction = "page" | "line" | "back" | "toggle-yaml" | "quit";
+
+export interface EditorOpenOptions {
+  initialFormat?: "json" | "yaml" | "raw";
+  canToggleYaml?: boolean;
+  convertFormat?: (content: string, from: "json" | "yaml", to: "json" | "yaml") => string;
+}
 
 export interface BatchProgressEvent {
   operation: "cp" | "scp" | "export" | "import";
@@ -52,7 +59,8 @@ export interface ShellSessionOptions {
   openEditor?: (
     filePath: string,
     initialContent: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: EditorOpenOptions
   ) => Promise<string | null>;
 }
 
@@ -120,7 +128,8 @@ export class ShellSession {
   private readonly openEditorHook?: (
     filePath: string,
     initialContent: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: EditorOpenOptions
   ) => Promise<string | null>;
   private readonly builtins = createDefaultBuiltins();
 
@@ -296,10 +305,11 @@ export class ShellSession {
   async editFile(
     filePath: string,
     initialContent: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: EditorOpenOptions
   ): Promise<string | null> {
     if (!this.openEditorHook) return null;
-    return this.openEditorHook(filePath, initialContent, signal);
+    return this.openEditorHook(filePath, initialContent, signal, options);
   }
 
   private expandCommandAlias(cmd: ShellCommand): ShellCommand {
@@ -603,20 +613,21 @@ export class ShellSession {
   }
 
   /**
-   * Computes path completions for the trailing token of an interactive command line.
+   * Computes quote- and escape-aware path completions for the trailing token of an interactive command line.
    */
   async complete(linePrefix: string, signal?: AbortSignal): Promise<TabCompletionResult> {
-    const match = linePrefix.match(/(?:^|\s)([^\s]*)$/);
-    const token = match ? match[1] : "";
-    const slashIdx = token.lastIndexOf("/");
+    const parsedToken = extractCompletionToken(linePrefix);
+    const { token, quoteMode, cmdName } = parsedToken;
+    const unescapedToken = unescapeCompletionToken(token, quoteMode);
+    const slashIdx = unescapedToken.lastIndexOf("/");
 
-    if (slashIdx === -1 && token.startsWith("~") && token !== "~") {
+    if (slashIdx === -1 && unescapedToken.startsWith("~") && unescapedToken !== "~" && quoteMode === "none") {
       try {
         const homeEntries = await this.vfs.readdir("/home", signal);
-        const prefix = token.slice(1);
+        const prefix = unescapedToken.slice(1);
         const completions = homeEntries
           .filter((e) => e.type === "directory" && e.name.startsWith(prefix))
-          .map((e) => `~${e.name}/`)
+          .map((e) => `~${escapeBackslashSegment(e.name)}/`)
           .sort();
         return { completions, token };
       } catch {
@@ -624,17 +635,22 @@ export class ShellSession {
       }
     }
 
-    let dirPrefix = "";
-    let basePrefix = token;
+    let logicalDirPrefix = "";
+    let logicalBasePrefix = unescapedToken;
     if (slashIdx !== -1) {
-      dirPrefix = token.slice(0, slashIdx + 1);
-      basePrefix = token.slice(slashIdx + 1);
+      logicalDirPrefix = unescapedToken.slice(0, slashIdx + 1);
+      logicalBasePrefix = unescapedToken.slice(slashIdx + 1);
     }
 
-    const targetDir = dirPrefix
+    const rawDirPrefix = sliceRawDirPrefix(token, quoteMode);
+    const targetDir = logicalDirPrefix
       ? resolvePath(
           this.cwd,
-          dirPrefix === "/" ? "/" : dirPrefix === "~/" ? "~" : dirPrefix.slice(0, -1),
+          logicalDirPrefix === "/"
+            ? "/"
+            : logicalDirPrefix === "~/"
+              ? "~"
+              : logicalDirPrefix.slice(0, -1),
           this.env.HOME
         )
       : this.cwd;
@@ -644,19 +660,27 @@ export class ShellSession {
       const completions: string[] = [];
 
       for (const entry of entries) {
-        if (!basePrefix.startsWith(".") && entry.name.startsWith(".")) continue;
-        if (!entry.name.startsWith(basePrefix)) continue;
+        if (!logicalBasePrefix.startsWith(".") && entry.name.startsWith(".")) continue;
+        if (!entry.name.startsWith(logicalBasePrefix)) continue;
 
-        let isDir = entry.type === "directory";
+        let isNavigable =
+          entry.type === "directory" || (cmdName === "cd" && isJsonModeTag(entry.modeTag));
         if (entry.type === "symlink") {
           try {
-            const st = await this.vfs.stat(`${targetDir === "/" ? "" : targetDir}/${entry.name}`, signal);
-            isDir = st.type === "directory";
+            const st = await this.vfs.stat(
+              `${targetDir === "/" ? "" : targetDir}/${entry.name}`,
+              signal
+            );
+            isNavigable =
+              st.type === "directory" || (cmdName === "cd" && isJsonModeTag(st.modeTag));
           } catch {
-            isDir = false;
+            isNavigable = false;
           }
         }
-        completions.push(`${dirPrefix}${entry.name}${isDir ? "/" : ""}`);
+        const suffix = isNavigable ? "/" : "";
+        completions.push(
+          formatCompletedToken(rawDirPrefix, logicalDirPrefix, entry.name, suffix, quoteMode)
+        );
       }
 
       completions.sort();
@@ -665,4 +689,158 @@ export class ShellSession {
       return { completions: [], token };
     }
   }
+}
+
+function extractCompletionToken(linePrefix: string): {
+  token: string;
+  quoteMode: "none" | "single" | "double";
+  cmdName: string;
+} {
+  let tokenStart = 0;
+  let quoteMode: "none" | "single" | "double" = "none";
+  let inSpace = true;
+  let firstTokenEnd = -1;
+
+  for (let i = 0; i < linePrefix.length; i++) {
+    const ch = linePrefix[i];
+    if (quoteMode === "single") {
+      if (ch === "'") quoteMode = "none";
+      continue;
+    }
+    if (quoteMode === "double") {
+      if (ch === "\\" && i + 1 < linePrefix.length) {
+        i++;
+        continue;
+      }
+      if (ch === '"') quoteMode = "none";
+      continue;
+    }
+    if (ch === "\\" && i + 1 < linePrefix.length) {
+      if (inSpace) {
+        tokenStart = i;
+        inSpace = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      if (inSpace) {
+        tokenStart = i;
+        inSpace = false;
+      }
+      quoteMode = ch === "'" ? "single" : "double";
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (!inSpace && firstTokenEnd === -1) {
+        firstTokenEnd = i;
+      }
+      inSpace = true;
+      tokenStart = i + 1;
+      continue;
+    }
+    if (inSpace) {
+      tokenStart = i;
+      inSpace = false;
+    }
+  }
+
+  const token = inSpace ? "" : linePrefix.slice(tokenStart);
+  const firstWordRaw =
+    firstTokenEnd === -1 ? linePrefix.trim() : linePrefix.slice(0, firstTokenEnd).trim();
+  const cmdName = firstWordRaw.replace(/^['"]|['"]$/g, "");
+  return { token, quoteMode, cmdName };
+}
+
+function unescapeCompletionToken(token: string, quoteMode: "none" | "single" | "double"): string {
+  if (quoteMode === "single") {
+    return token.startsWith("'") ? token.slice(1) : token;
+  }
+  if (quoteMode === "double") {
+    const body = token.startsWith('"') ? token.slice(1) : token;
+    return body.replace(/\\(["$`\\])/g, "$1");
+  }
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < token.length; i++) {
+    const ch = token[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else out += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < token.length) {
+        out += token[++i];
+      } else if (ch === '"') {
+        inDouble = false;
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "\\" && i + 1 < token.length) {
+      out += token[++i];
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function sliceRawDirPrefix(token: string, quoteMode: "none" | "single" | "double"): string {
+  if (quoteMode !== "none") return "";
+  let lastSlash = -1;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < token.length; i++) {
+    const ch = token[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < token.length) i++;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === "/") lastSlash = i;
+  }
+  return lastSlash === -1 ? "" : token.slice(0, lastSlash + 1);
+}
+
+function escapeBackslashSegment(name: string): string {
+  if (/[\x00-\x1f\x7f]/.test(name)) {
+    return shellQuoteName(name);
+  }
+  return name.replace(/[ \t!"#$%&'()*;<=>?[\\\]^`{|}~]/g, "\\$&");
+}
+
+function formatCompletedToken(
+  rawDirPrefix: string,
+  logicalDirPrefix: string,
+  entryName: string,
+  suffix: string,
+  quoteMode: "none" | "single" | "double"
+): string {
+  if (quoteMode === "single") {
+    const full = `${logicalDirPrefix}${entryName}`;
+    return `'${full.replace(/'/g, "'\\''")}'${suffix}`;
+  }
+  if (quoteMode === "double") {
+    const full = `${logicalDirPrefix}${entryName}`;
+    return `"${full.replace(/(["$`\\])/g, "\\$1")}"${suffix}`;
+  }
+  return `${rawDirPrefix}${escapeBackslashSegment(entryName)}${suffix}`;
 }

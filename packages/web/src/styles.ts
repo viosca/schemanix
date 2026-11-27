@@ -168,6 +168,18 @@ ${root} .schemanix-editor-bar {
   color: #d2a8ff;
 }
 
+${root} .schemanix-editor-status {
+  padding: 4px 10px;
+  background: rgba(248, 81, 73, 0.14);
+  border-bottom: 1px solid rgba(248, 81, 73, 0.45);
+  color: #ffa198;
+  font-size: 11px;
+}
+
+${root} .schemanix-editor-status.schemanix-hidden {
+  display: none !important;
+}
+
 ${root} .schemanix-editor-textarea {
   flex: 1 1 auto;
   width: 100%;

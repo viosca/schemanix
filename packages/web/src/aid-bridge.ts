@@ -5,7 +5,7 @@ import { BrowserAidAuth } from "aid-connector/browser-auth";
 import { BrowserLocalFsDriver } from "./local-fs-driver.js";
 import { SchemanixModalHost } from "./modal.js";
 import { XtermReadlineController } from "./readline.js";
-import { resolveWebConfig } from "./index.js";
+import { SCHEMANIX_WEB_VERSION, resolveWebConfig } from "./index.js";
 
 export interface AidUrlContext {
   adventureShortId?: string;
@@ -52,6 +52,7 @@ export interface WebSchemanixAppOptions {
 }
 
 export interface WebSchemanixApp {
+  readonly version: string;
   readonly vfs: SchemanixVFS;
   readonly aidDriver: AidDriver;
   readonly localDriver: BrowserLocalFsDriver;
@@ -311,8 +312,8 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
     getTerminalSize: () => readline.getDimensions(),
     readPagerAction: (promptText, signal) => readline.readPagerKey(promptText, signal),
     confirm: (promptText, signal) => readline.confirmPrompt(promptText, signal),
-    openEditor: (filePath, initialContent, signal) =>
-      modal.openEditor(filePath, initialContent, signal)
+    openEditor: (filePath, initialContent, signal, options) =>
+      modal.openEditor(filePath, initialContent, signal, options)
   });
 
   const triggerUploadDialog = async (targetDir = "/local"): Promise<number> => {
@@ -377,7 +378,7 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
 
   readline = new XtermReadlineController({
     session,
-    greeting: `Schemanix VFS Shell (${cfg.hotkey} to toggle) — type 'help' for commands.`,
+    greeting: `Schemanix VFS Shell v${SCHEMANIX_WEB_VERSION} (${cfg.hotkey} to toggle) — type 'help' for commands.`,
     onExitRequest: () => modal.close()
   });
 
@@ -399,6 +400,7 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
     readline,
     hotkey: cfg.hotkey,
     trapKeyboardEvents: cfg.trapKeyboardEvents,
+    title: `Schemanix VFS Shell v${SCHEMANIX_WEB_VERSION}`,
     initialBadge: formatBadge(currentContext),
     onBeforeOpen: async () => {
       refreshActiveContext();
@@ -461,6 +463,7 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
   }
 
   return {
+    version: SCHEMANIX_WEB_VERSION,
     vfs,
     aidDriver,
     localDriver,

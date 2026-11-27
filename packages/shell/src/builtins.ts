@@ -1,18 +1,124 @@
+import yaml from "js-yaml";
 import {
   VFSError,
   basename,
   dirname,
+  isJsonModeTag,
   joinPath,
   normalizePath,
   resolvePath,
   splitPath,
   type SchemanixFileSystem,
-  type VFSDirEntry,
-  type VFSStat
+  type VFSDirEntry
 } from "@schemanix/core";
 import { COMMAND_MANUALS } from "./bin-driver.js";
-import { matchGlob, parsePosixFlags } from "./index.js";
+import { matchGlob, parsePosixFlags, shellQuoteName } from "./index.js";
 import type { BatchProgressEvent, ShellCommandContext, ShellCommandHandler } from "./session.js";
+
+function getYamlEngine(): typeof yaml {
+  const globalYaml = (globalThis as { jsyaml?: typeof yaml }).jsyaml;
+  return globalYaml ?? yaml;
+}
+
+function tryParseJsonStructure(text: string): { ok: true; value: unknown } | { ok: false } {
+  const trimmed = text.trim();
+  if (!trimmed || (!trimmed.startsWith("{") && !trimmed.startsWith("["))) {
+    return { ok: false };
+  }
+  try {
+    const val = JSON.parse(trimmed);
+    if (val !== null && typeof val === "object") {
+      return { ok: true, value: val };
+    }
+  } catch {
+    // Not valid JSON
+  }
+  return { ok: false };
+}
+
+function parseJsonOrYaml(text: string, preferred: "json" | "yaml"): unknown {
+  if (preferred === "json") {
+    return JSON.parse(text);
+  }
+  const parsed = getYamlEngine().load(text);
+  return parsed === undefined ? null : parsed;
+}
+
+function convertJsonYaml(content: string, from: "json" | "yaml", to: "json" | "yaml"): string {
+  if (from === to) return content;
+  if (content.trim() === "") return "";
+  const val = parseJsonOrYaml(content, from);
+  if (to === "yaml") {
+    return getYamlEngine().dump(val, { lineWidth: 100, noRefs: true });
+  }
+  return JSON.stringify(val, null, 2) + "\n";
+}
+
+function tokenizeJsonPath(query: string): Array<string | number> {
+  const trimmed = query.trim();
+  if (!trimmed || trimmed === ".") return [];
+  let src = trimmed.startsWith(".") ? trimmed.slice(1) : trimmed;
+  const tokens: Array<string | number> = [];
+  let i = 0;
+  while (i < src.length) {
+    if (src[i] === ".") {
+      i++;
+      continue;
+    }
+    if (src[i] === "[") {
+      const close = src.indexOf("]", i + 1);
+      if (close === -1) {
+        throw new Error(`Invalid JSON path: unclosed '[' in '${query}'`);
+      }
+      const inner = src.slice(i + 1, close).trim();
+      if (
+        (inner.startsWith('"') && inner.endsWith('"')) ||
+        (inner.startsWith("'") && inner.endsWith("'"))
+      ) {
+        tokens.push(inner.slice(1, -1));
+      } else if (/^(?:0|[1-9]\d*)$/.test(inner)) {
+        tokens.push(Number(inner));
+      } else {
+        tokens.push(inner);
+      }
+      i = close + 1;
+      continue;
+    }
+    let end = i;
+    while (end < src.length && src[end] !== "." && src[end] !== "[") {
+      end++;
+    }
+    const seg = src.slice(i, end);
+    if (seg) {
+      tokens.push(/^(?:0|[1-9]\d*)$/.test(seg) ? Number(seg) : seg);
+    }
+    i = end;
+  }
+  return tokens;
+}
+
+function evaluateJsonPath(root: unknown, query: string): unknown {
+  const tokens = tokenizeJsonPath(query);
+  let cur: unknown = root;
+  for (const tok of tokens) {
+    if (cur === null || cur === undefined) return null;
+    if (Array.isArray(cur)) {
+      if (typeof tok === "number" && tok >= 0 && tok < cur.length) {
+        cur = cur[tok];
+      } else {
+        return null;
+      }
+    } else if (typeof cur === "object") {
+      const key = String(tok);
+      cur = Object.prototype.hasOwnProperty.call(cur, key)
+        ? (cur as Record<string, unknown>)[key]
+        : null;
+    } else {
+      return null;
+    }
+  }
+  return cur;
+}
 
 function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-9;]*m/g, "");
@@ -88,11 +194,12 @@ function formatDate(date?: Date, fullTime = false, tzEnv?: string): string {
   return `${mon} ${day} ${year} ${hh}:${mm}`;
 }
 
-function colorizeName(entry: VFSDirEntry, useColor: boolean): string {
-  if (!useColor) return entry.name;
-  if (entry.type === "directory") return `\x1b[1;34m${entry.name}\x1b[0m`;
-  if (entry.type === "symlink") return `\x1b[36m${entry.name}\x1b[0m`;
-  return entry.name;
+function colorizeName(entry: VFSDirEntry, useColor: boolean, displayName = entry.name): string {
+  if (!useColor) return displayName;
+  if (entry.type === "symlink") return `\x1b[36m${displayName}\x1b[0m`;
+  if (isJsonModeTag(entry.modeTag)) return `\x1b[1;33m${displayName}\x1b[0m`;
+  if (entry.type === "directory") return `\x1b[1;34m${displayName}\x1b[0m`;
+  return displayName;
 }
 
 function formatModeTag(entry: VFSDirEntry): string {
@@ -257,11 +364,12 @@ function formatLongEntries(
     verbose: boolean;
     rawStats: string;
     isPiped: boolean;
+    literal: boolean;
     tzEnv?: string;
   }
 ): string {
   if (entries.length === 0) return "";
-  const { showInode, human, useColor, fullTime, verbose, rawStats, isPiped, tzEnv } = options;
+  const { showInode, human, useColor, fullTime, verbose, rawStats, isPiped, literal, tzEnv } = options;
   const includeId = showInode || entries.some((e) => Boolean(e.entityId));
   const includeOwner = true;
   const extraCols = resolveStatColumns(entries, verbose, rawStats, includeOwner);
@@ -323,7 +431,8 @@ function formatLongEntries(
       );
     }
     parts.push(dates[idx].padEnd(maxDateWidth, " "));
-    const display = colorizeName(entry, useColor);
+    const quotedName = !isPiped && !literal ? shellQuoteName(entry.name) : entry.name;
+    const display = colorizeName(entry, useColor, quotedName);
     const linkSuffix = entry.type === "symlink" && entry.target ? ` -> ${entry.target}` : "";
     parts.push(`${display}${linkSuffix}`);
     lines.push(parts.join("  "));
@@ -450,17 +559,19 @@ function evalBooleanShorthand(entry: VFSDirEntry, token: string): { matched: boo
   switch (f) {
     case "pub":
     case "published":
-      return { matched: md?.published === true || tag === "d:pub", valid: true };
+      return { matched: md?.published === true || tag === "d:pub" || tag === "j:pub", valid: true };
     case "prv":
     case "private":
     case "draft":
       return {
-        matched: (md?.published === false && !md?.unlisted) || tag === "d:prv",
+        matched: (md?.published === false && !md?.unlisted) || tag === "d:prv" || tag === "j:prv",
         valid: true
       };
     case "unl":
     case "unlisted":
-      return { matched: md?.unlisted === true || tag === "d:unl", valid: true };
+      return { matched: md?.unlisted === true || tag === "d:unl" || tag === "j:unl", valid: true };
+    case "json":
+      return { matched: isJsonModeTag(entry.modeTag), valid: true };
     case "scripts":
     case "usesscripts":
       return { matched: md?.usesScripts === true, valid: true };
@@ -664,6 +775,7 @@ function sortDirEntries(
   const byTime = Boolean(flags.time);
   const bySize = Boolean(flags.size);
   const reverse = Boolean(flags.reverse);
+  const unsorted = Boolean(flags.unsorted);
 
   let explicitDir: "asc" | "desc" | null = null;
   let sortField = rawSort;
@@ -678,6 +790,12 @@ function sortDirEntries(
   if (!sortField) {
     if (bySize) sortField = "size";
     else if (byTime) sortField = "time";
+  }
+
+  if (unsorted && !sortField) {
+    const out = [...entries];
+    if (reverse) out.reverse();
+    return out;
   }
 
   const sorted = [...entries].sort((a, b) => {
@@ -725,9 +843,31 @@ async function listTarget(
   const human = Boolean(flags["human-readable"]);
   const onePerLine = Boolean(flags.one);
   const showInode = Boolean(flags.inode);
+  const literal = Boolean(flags.literal);
+  const dirSelf = Boolean(flags.directory);
   const tzEnv = ctx.session.env.TZ;
 
-  if (targetStat.type !== "directory") {
+  const canTraverse =
+    !dirSelf && (targetStat.type === "directory" || isJsonModeTag(targetStat.modeTag));
+
+  let rawEntries: VFSDirEntry[] | null = null;
+  if (canTraverse) {
+    try {
+      rawEntries = await session.vfs.readdir(resolved, signal);
+    } catch (err) {
+      if (
+        targetStat.type !== "directory" &&
+        err instanceof VFSError &&
+        (err.code === "ENOTDIR" || err.code === "EINVAL")
+      ) {
+        rawEntries = null;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  if (rawEntries === null) {
     const entry: VFSDirEntry = {
       name: targetArg ?? resolved,
       type: linkStat.type,
@@ -752,14 +892,15 @@ async function listTarget(
         verbose,
         rawStats,
         isPiped: ctx.isPiped,
+        literal,
         tzEnv
       });
     }
-    const label = colorizeName(entry, useColor);
+    const quotedName = !ctx.isPiped && !literal ? shellQuoteName(entry.name) : entry.name;
+    const label = colorizeName(entry, useColor, quotedName);
     return showInode && entry.entityId ? `${entry.entityId} ${label}\n` : `${label}\n`;
   }
 
-  const rawEntries = await session.vfs.readdir(resolved, signal);
   const filtered = rawEntries.filter((e) => {
     if (!showAll && e.name.startsWith(".")) return false;
     return predicates.every((fn) => fn(e));
@@ -790,13 +931,15 @@ async function listTarget(
         verbose,
         rawStats,
         isPiped: ctx.isPiped,
+        literal,
         tzEnv
       })
     );
   }
 
   const formattedItems = entries.map((e) => {
-    const label = colorizeName(e, useColor);
+    const quotedName = !ctx.isPiped && !literal ? shellQuoteName(e.name) : e.name;
+    const label = colorizeName(e, useColor, quotedName);
     return showInode && e.entityId ? `${e.entityId} ${label}` : label;
   });
 
@@ -823,12 +966,19 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
   });
 
   map.set("cd", async (args, ctx) => {
+    const verifyTraversable = async (targetPath: string, displayPath: string): Promise<void> => {
+      const st = await ctx.session.vfs.stat(targetPath, ctx.signal);
+      if (st.type === "directory") return;
+      if (isJsonModeTag(st.modeTag)) {
+        await ctx.session.vfs.readdir(targetPath, ctx.signal);
+        return;
+      }
+      throw VFSError.enotdir(displayPath);
+    };
+
     if (args.length === 1 && args[0] === "-") {
       const backTarget = ctx.session.env.OLDPWD || ctx.session.cwd;
-      const st = await ctx.session.vfs.stat(backTarget, ctx.signal);
-      if (st.type !== "directory") {
-        throw VFSError.enotdir(backTarget);
-      }
+      await verifyTraversable(backTarget, backTarget);
       ctx.session.setCwd(backTarget);
       ctx.writeOut(`${backTarget}\n`);
       return 0;
@@ -859,10 +1009,7 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
         return 1;
       }
       const ownerHome = `/home/${owner}`;
-      const homeStat = await ctx.session.vfs.stat(ownerHome, ctx.signal);
-      if (homeStat.type !== "directory") {
-        throw VFSError.enotdir(ownerHome);
-      }
+      await verifyTraversable(ownerHome, ownerHome);
       ctx.session.setCwd(ownerHome);
       ctx.writeOut(`${ownerHome}\n`);
       return 0;
@@ -873,11 +1020,7 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
       ? resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME)
       : normalizePath(ctx.session.env.HOME || "/");
 
-    const st = await ctx.session.vfs.stat(target, ctx.signal);
-    if (st.type !== "directory") {
-      throw VFSError.enotdir(arg ?? target);
-    }
-
+    await verifyTraversable(target, arg ?? target);
     ctx.session.setCwd(target);
     return 0;
   });
@@ -894,6 +1037,9 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
       "reverse|r": false,
       "full-time|T": false,
       "verbose|v": false,
+      "literal|N": false,
+      "unsorted|U": false,
+      "directory|d": false,
       "stats|O=s": "",
       "sort|s=s": "",
       filter: {
@@ -1914,7 +2060,12 @@ async function executeCopyCommand(
   map.set("scp", (args, ctx) => executeCopyCommand("scp", args, ctx));
 
   const editHandler: ShellCommandHandler = async (args, ctx) => {
-    if (args.length !== 1) {
+    const parsed = parsePosixFlags(args, { "yaml|y": false });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`edit: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    if (parsed.operands.length !== 1) {
       ctx.writeErr("edit: expected a single file operand\n");
       return 1;
     }
@@ -1923,26 +2074,69 @@ async function executeCopyCommand(
       return 1;
     }
 
-    const arg = args[0];
+    const arg = parsed.operands[0];
     const resolved = resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME);
     let initial = "";
+    let isJsonNode = resolved.toLowerCase().endsWith(".json");
+
     try {
+      const st = await ctx.session.vfs.stat(resolved, ctx.signal);
+      if (isJsonModeTag(st.modeTag)) {
+        isJsonNode = true;
+      }
       const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
       initial = typeof raw === "string" ? raw : new TextDecoder().decode(raw);
+      if (!isJsonNode && tryParseJsonStructure(initial).ok) {
+        isJsonNode = true;
+      }
     } catch (err) {
       if (!(err instanceof VFSError && err.code === "ENOENT")) {
         ctx.writeErr(`edit: ${arg}: ${err instanceof Error ? err.message : String(err)}\n`);
         return 1;
       }
+      try {
+        const parentStat = await ctx.session.vfs.stat(dirname(resolved), ctx.signal);
+        if (isJsonModeTag(parentStat.modeTag)) {
+          isJsonNode = true;
+        }
+      } catch {
+        // Ignore missing parent check
+      }
     }
 
-    const updated = await ctx.session.editFile(resolved, initial, ctx.signal);
+    const wantsYaml = Boolean(parsed.flags.yaml) && isJsonNode;
+    let editorInitial = initial;
+    if (wantsYaml && initial.trim() !== "") {
+      try {
+        editorInitial = convertJsonYaml(initial, "json", "yaml");
+      } catch {
+        editorInitial = initial;
+      }
+    }
+
+    const updated = await ctx.session.editFile(resolved, editorInitial, ctx.signal, {
+      initialFormat: wantsYaml ? "yaml" : isJsonNode ? "json" : "raw",
+      canToggleYaml: isJsonNode,
+      convertFormat: convertJsonYaml
+    });
     if (updated === null) {
       ctx.writeOut("Edit cancelled.\n");
       return 0;
     }
 
-    await ctx.session.vfs.writeFile(resolved, updated, ctx.signal);
+    let contentToWrite = updated;
+    if (isJsonNode && updated.trim() !== "" && !tryParseJsonStructure(updated).ok) {
+      try {
+        contentToWrite = convertJsonYaml(updated, "yaml", "json");
+      } catch (err) {
+        ctx.writeErr(
+          `edit: ${arg}: invalid JSON/YAML: ${err instanceof Error ? err.message : String(err)}\n`
+        );
+        return 1;
+      }
+    }
+
+    await ctx.session.vfs.writeFile(resolved, contentToWrite, ctx.signal);
     ctx.writeOut(`[+] Saved ${arg}\n`);
     return 0;
   };
@@ -2473,7 +2667,13 @@ async function executeCopyCommand(
   const createPagerHandler =
     (cmdName: "more" | "less"): ShellCommandHandler =>
     async (args, ctx) => {
-      const targets = args.length > 0 ? args : ["-"];
+      const parsed = parsePosixFlags(args, { "yaml|y": false });
+      if (parsed.errors.length > 0) {
+        ctx.writeErr(`${cmdName}: ${parsed.errors.join("; ")}\n`);
+        return 2;
+      }
+
+      const targets = parsed.operands.length > 0 ? parsed.operands : ["-"];
       let fullText = "";
 
       for (const target of targets) {
@@ -2491,37 +2691,78 @@ async function executeCopyCommand(
         }
       }
 
+      const canToggleYaml = tryParseJsonStructure(fullText).ok;
+      let viewMode: "json" | "yaml" = canToggleYaml && Boolean(parsed.flags.yaml) ? "yaml" : "json";
+
+      const renderModeText = (): string => {
+        if (!canToggleYaml || viewMode === "json") return fullText;
+        try {
+          return convertJsonYaml(fullText, "json", "yaml");
+        } catch {
+          return fullText;
+        }
+      };
+
       if (ctx.isPiped || !ctx.session.canPage) {
-        ctx.writeOut(fullText);
+        ctx.writeOut(renderModeText());
         return 0;
       }
 
-      const lines = fullText.split(/\r?\n/);
-      const endedWithNewline = fullText.endsWith("\n");
-      if (endedWithNewline && lines[lines.length - 1] === "") {
-        lines.pop();
-      }
+      const splitRendered = (rendered: string): { lines: string[]; endedWithNewline: boolean } => {
+        const lines = rendered.split(/\r?\n/);
+        const endedWithNewline = rendered.endsWith("\n");
+        if (endedWithNewline && lines[lines.length - 1] === "") {
+          lines.pop();
+        }
+        return { lines, endedWithNewline };
+      };
 
+      let { lines, endedWithNewline } = splitRendered(renderModeText());
       const pageSize = Math.max(5, ctx.rows - 2);
       const labelTitle = cmdName === "less" ? "Less" : "More";
       let idx = 0;
       let remainingBudget = pageSize;
       let lastShownCount = 0;
 
-      while (idx < lines.length) {
-        const end = Math.min(lines.length, idx + remainingBudget);
-        const slice = lines.slice(idx, end);
-        lastShownCount = slice.length;
-        ctx.writeOut(slice.join("\n") + (end < lines.length || endedWithNewline ? "\n" : ""));
-        idx = end;
-        if (idx >= lines.length) break;
+      while (idx < lines.length || (cmdName === "less" && canToggleYaml && lines.length > 0)) {
+        if (idx < lines.length) {
+          const end = Math.min(lines.length, idx + remainingBudget);
+          const slice = lines.slice(idx, end);
+          lastShownCount = slice.length;
+          ctx.writeOut(slice.join("\n") + (end < lines.length || endedWithNewline ? "\n" : ""));
+          idx = end;
+        } else {
+          lastShownCount = 0;
+        }
 
-        const pct = Math.round((idx / lines.length) * 100);
-        const action = await ctx.session.pageStep(
-          `-- ${labelTitle} (${pct}%) -- [Space/Enter/b/q]`,
-          ctx.signal
-        );
+        const atEnd = idx >= lines.length;
+        if (atEnd && !(cmdName === "less" && canToggleYaml)) {
+          break;
+        }
+
+        const modeLabel = canToggleYaml ? ` [${viewMode.toUpperCase()}]` : "";
+        const toggleHint = canToggleYaml
+          ? `/y=${viewMode === "json" ? "YAML" : "JSON"}`
+          : "";
+        const promptLabel = atEnd
+          ? `-- ${labelTitle}${modeLabel} (END) -- [b${toggleHint}/q]`
+          : `-- ${labelTitle}${modeLabel} (${Math.round((idx / Math.max(1, lines.length)) * 100)}%) -- [Space/Enter/b${toggleHint}/q]`;
+
+        const action = await ctx.session.pageStep(promptLabel, ctx.signal);
         if (action === "quit" || action === null) break;
+        if (action === "toggle-yaml" && canToggleYaml) {
+          viewMode = viewMode === "json" ? "yaml" : "json";
+          ({ lines, endedWithNewline } = splitRendered(renderModeText()));
+          if (!ctx.session.clearScreen()) {
+            ctx.writeOut(`\n--- [${viewMode.toUpperCase()}] ---\n`);
+          }
+          idx = 0;
+          remainingBudget = pageSize;
+          continue;
+        }
+        if (atEnd && (action === "page" || action === "line")) {
+          break;
+        }
         if (action === "line") {
           remainingBudget = 1;
         } else if (action === "back") {
@@ -2537,6 +2778,111 @@ async function executeCopyCommand(
 
   map.set("more", createPagerHandler("more"));
   map.set("less", createPagerHandler("less"));
+
+  map.set("json", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {
+      "raw|r": false,
+      "compact|c": false
+    });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`json: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+
+    const rawMode = Boolean(parsed.flags.raw);
+    const compact = Boolean(parsed.flags.compact);
+
+    let pathQuery = ".";
+    let fileArgs = [...parsed.operands];
+    if (fileArgs.length > 0 && fileArgs[0].startsWith(".")) {
+      pathQuery = fileArgs[0];
+      fileArgs = fileArgs.slice(1);
+    }
+    const targets = fileArgs.length > 0 ? fileArgs : ["-"];
+
+    let exitCode = 0;
+    for (const target of targets) {
+      let text: string;
+      if (target === "-") {
+        text = ctx.stdin;
+      } else {
+        try {
+          const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
+          const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
+          text = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
+        } catch (err) {
+          ctx.writeErr(`json: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
+          exitCode = 1;
+          continue;
+        }
+      }
+
+      try {
+        const root = JSON.parse(text);
+        const val = evaluateJsonPath(root, pathQuery);
+        if (rawMode && (typeof val !== "object" || val === null)) {
+          const outStr = val === null ? "null" : String(val);
+          ctx.writeOut(outStr.endsWith("\n") ? outStr : `${outStr}\n`);
+        } else {
+          ctx.writeOut((compact ? JSON.stringify(val) : JSON.stringify(val, null, 2)) + "\n");
+        }
+      } catch (err) {
+        ctx.writeErr(
+          `json: ${target}: ${err instanceof Error ? err.message : String(err)}\n`
+        );
+        exitCode = 1;
+      }
+    }
+
+    return exitCode;
+  });
+
+  map.set("yaml", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, { "json|j": false });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`yaml: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+
+    const toJson = Boolean(parsed.flags.json);
+    const targets = parsed.operands.length > 0 ? parsed.operands : ["-"];
+    let exitCode = 0;
+
+    for (const target of targets) {
+      let text: string;
+      if (target === "-") {
+        text = ctx.stdin;
+      } else {
+        try {
+          const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
+          const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
+          text = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
+        } catch (err) {
+          ctx.writeErr(`yaml: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
+          exitCode = 1;
+          continue;
+        }
+      }
+
+      try {
+        if (toJson) {
+          ctx.writeOut(convertJsonYaml(text, "yaml", "json"));
+        } else {
+          const obj = tryParseJsonStructure(text).ok
+            ? JSON.parse(text)
+            : getYamlEngine().load(text);
+          ctx.writeOut(getYamlEngine().dump(obj, { lineWidth: 100, noRefs: true }));
+        }
+      } catch (err) {
+        ctx.writeErr(
+          `yaml: ${target}: ${err instanceof Error ? err.message : String(err)}\n`
+        );
+        exitCode = 1;
+      }
+    }
+
+    return exitCode;
+  });
 
   map.set("alias", async (args, ctx) => {
     if (args.length === 0) {
@@ -2627,7 +2973,7 @@ async function executeCopyCommand(
       "Navigation & Listing:",
       "  pwd                      Print current working directory",
       "  cd [-o] [dir|-|~|~u]   Change directory (-o jumps to owner's /home/<creator>)",
-      "  ls [-la1hitSrTv] [-O c]  List entries (-s field, -w expr, -v all stats)",
+      "  ls [-la1hitSrTvNUd] [-O c] List entries (-U array order, -N literal, -s/-w)",
       "  tree [-L n] [-da] [p...] Render directory tree",
       "  find [p...] [-name|-type] Search files and directories",
       "  stat <path...>           Inspect full node metadata and metrics",
@@ -2636,15 +2982,17 @@ async function executeCopyCommand(
       "",
       "Inspect, Pipeline & Paging:",
       "  cat [-n] [file...]       Print file contents or stdin",
+      "  json [-rc] [.path] [f]   Pretty-print or query JSON (-r raw scalar)",
+      "  yaml [-j] [file...]      Convert JSON <-> YAML (-j outputs JSON)",
       "  head / tail [-n N] [f]   Print first or last N lines",
       "  grep [-inrRvlc] pat [p]  Search text patterns",
       "  wc [-lwc] [file...]      Count lines, words, and bytes",
       "  diff [-u] <a...> <b>     Show line-by-line unified diff",
       "  hexdump / hd [-Cns] [f]  Canonical hex + ASCII dump (binary-safe)",
-      "  more / less [file...]    Paginate output interactively (Space/Enter/b/q)",
+      "  more / less [-y] [f...]  Paginate output (Space/Enter/b/y=YAML/q)",
       "",
       "Edit, Aliases & Archives:",
-      "  touch / mkdir [-p] / rmdir / cp [-rR] / scp [-rR] / mv / rm [-fi] / edit / nano",
+      "  touch / mkdir [-p] / rmdir / cp [-rR] / scp [-rR] / mv / rm [-fi] / edit [-y] / nano [-y]",
       "  alias / unalias / source / export / import / echo / env / history / clear / help"
     ];
     ctx.writeOut(lines.join("\n") + "\n");
