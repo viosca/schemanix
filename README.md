@@ -1,14 +1,8 @@
 # Schemanix 🌌
 
-**The Schema-Native Virtual Operating System & POSIX Filesystem**
+![Schemanix Hero Banner](assets/schemanix-banner.jpg)
 
-```
-   ____      __                                 _      
-  / __/_____/ /  ___ __ _  ___ _ ___  (_)__ __ (_)___ _
- _\ \ / __/ _ \ / -_)  ' \/ _ `/ / _ \/ / \ \ // / _ `/
-/___/ \__/_//_/ \__/_/_/_/\_,_/_/_//_/_/_/_\_\/_/\_, / 
-                                                 /___/  
-```
+**The Schema-Native Virtual Operating System & POSIX Filesystem**
 
 > *"In Unix, everything is a file. In Schemanix, every schema node is an operating system entity."*
 
