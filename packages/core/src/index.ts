@@ -142,6 +142,7 @@ export interface SchemanixFileSystem {
   rmdir(path: string, signal?: AbortSignal): Promise<void>;
   symlink(target: string, linkPath: string, signal?: AbortSignal): Promise<void>;
   readlink(linkPath: string, signal?: AbortSignal): Promise<string>;
+  invalidatePath?(path: string): void;
 }
 
 export interface DriverCapabilities {

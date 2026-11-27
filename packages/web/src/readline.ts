@@ -66,6 +66,8 @@ export class XtermReadlineController {
     buffer: string;
   } | null = null;
   private pendingPager: ((action: PagerAction) => void) | null = null;
+  private pendingPagerSearch: { query: string; promptText: string } | null = null;
+  private lastPagerPromptText = "";
   private tabInFlight = false;
   private promptShown = false;
 
@@ -134,6 +136,7 @@ export class XtermReadlineController {
           onAbort = undefined;
         }
         this.pendingPager = null;
+        this.pendingPagerSearch = null;
         this.terminal?.write("\r\x1b[2K");
         resolve(action);
       };
@@ -144,6 +147,8 @@ export class XtermReadlineController {
       }
 
       this.pendingPager = finish;
+      this.pendingPagerSearch = null;
+      this.lastPagerPromptText = promptText;
       this.terminal!.write(`\x1b[7m${promptText}\x1b[0m`);
     });
   }
@@ -366,24 +371,76 @@ export class XtermReadlineController {
     if (!data) return;
 
     if (this.pendingPager) {
-      if (data === "\r" || data === "\n" || data === "j" || data === "J" || data === "\x0e" || data.startsWith("\x1b[B")) {
+      let chunk = data;
+      if (!this.pendingPagerSearch && chunk.startsWith("/")) {
+        this.pendingPagerSearch = { query: "", promptText: this.lastPagerPromptText };
+        this.terminal?.write("\r\x1b[2K/");
+        chunk = chunk.slice(1);
+        if (!chunk) return;
+      }
+
+      if (this.pendingPagerSearch) {
+        for (let idx = 0; idx < chunk.length; idx++) {
+          if (!this.pendingPager || !this.pendingPagerSearch) break;
+          const ch = chunk[idx];
+          if (ch === "\r" || ch === "\n") {
+            const pattern = this.pendingPagerSearch.query;
+            this.pendingPagerSearch = null;
+            this.pendingPager({ type: "search", pattern });
+            break;
+          }
+          if (ch === "\x03") {
+            this.pendingPagerSearch = null;
+            this.pendingPager("quit");
+            break;
+          }
+          if (ch === "\x07" || (ch === "\x1b" && idx === chunk.length - 1)) {
+            const origPrompt = this.pendingPagerSearch.promptText;
+            this.pendingPagerSearch = null;
+            this.terminal?.write(`\r\x1b[2K\x1b[7m${origPrompt}\x1b[0m`);
+            break;
+          }
+          if (ch === "\x7f" || ch === "\b") {
+            if (this.pendingPagerSearch.query.length > 0) {
+              this.pendingPagerSearch.query = this.pendingPagerSearch.query.slice(0, -1);
+              this.terminal?.write(`\r\x1b[2K/${this.pendingPagerSearch.query}`);
+            } else {
+              const origPrompt = this.pendingPagerSearch.promptText;
+              this.pendingPagerSearch = null;
+              this.terminal?.write(`\r\x1b[2K\x1b[7m${origPrompt}\x1b[0m`);
+            }
+            continue;
+          }
+          if (ch >= " " && ch !== "\x7f") {
+            this.pendingPagerSearch.query += ch;
+            this.terminal?.write(`\r\x1b[2K/${this.pendingPagerSearch.query}`);
+          }
+        }
+        return;
+      }
+
+      if (chunk === "n") {
+        this.pendingPager("next-match");
+      } else if (chunk === "N") {
+        this.pendingPager("prev-match");
+      } else if (chunk === "\r" || chunk === "\n" || chunk === "j" || chunk === "J" || chunk === "\x0e" || chunk.startsWith("\x1b[B")) {
         this.pendingPager("line");
-      } else if (data === " " || data === "f" || data === "F" || data === "\x16" || data.startsWith("\x1b[6~")) {
+      } else if (chunk === " " || chunk === "f" || chunk === "F" || chunk === "\x16" || chunk.startsWith("\x1b[6~")) {
         this.pendingPager("page");
       } else if (
-        data === "b" ||
-        data === "B" ||
-        data === "k" ||
-        data === "K" ||
-        data === "\x10" ||
-        data === "\x1bv" ||
-        data.startsWith("\x1b[5~") ||
-        data.startsWith("\x1b[A")
+        chunk === "b" ||
+        chunk === "B" ||
+        chunk === "k" ||
+        chunk === "K" ||
+        chunk === "\x10" ||
+        chunk === "\x1bv" ||
+        chunk.startsWith("\x1b[5~") ||
+        chunk.startsWith("\x1b[A")
       ) {
         this.pendingPager("back");
-      } else if (data === "y" || data === "Y") {
+      } else if (chunk === "y" || chunk === "Y") {
         this.pendingPager("toggle-yaml");
-      } else if (data === "q" || data === "Q" || data.includes("\x03") || data.includes("\x07")) {
+      } else if (chunk === "q" || chunk === "Q" || chunk.includes("\x03") || chunk.includes("\x07")) {
         this.pendingPager("quit");
       }
       return;

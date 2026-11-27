@@ -138,6 +138,31 @@ export class InodeCache {
     }
   }
 
+  /**
+   * Invalidates cached symlink entries (and their cached stats/dirs) whose target points to `targetPath`.
+   */
+  invalidateSymlinksTo(targetPath: string): void {
+    const normTarget = normalizePath(targetPath);
+    const targetPrefix = normTarget === "/" ? "/" : `${normTarget}/`;
+    const matchedLinkPaths: string[] = [];
+
+    for (const [key, entry] of this.store.entries()) {
+      if (!key.startsWith("link:") || typeof entry.value !== "string") continue;
+      const linkPath = key.slice(5);
+      const rawTarget = entry.value;
+      const resolvedTarget = rawTarget.startsWith("/")
+        ? normalizePath(rawTarget)
+        : normalizePath(`${dirname(linkPath)}/${rawTarget}`);
+      if (resolvedTarget === normTarget || resolvedTarget.startsWith(targetPrefix)) {
+        matchedLinkPaths.push(linkPath);
+      }
+    }
+
+    for (const linkPath of matchedLinkPaths) {
+      this.invalidatePath(linkPath);
+    }
+  }
+
   clear(): void {
     this.store.clear();
     this.entityIds.clear();

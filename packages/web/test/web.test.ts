@@ -7,6 +7,7 @@ import {
   SCHEMANIX_WEB_VERSION,
   XtermReadlineController,
   buildScopedSchemanixCss,
+  computeUnifiedDiffLines,
   createBrowserAidAuth,
   createWebSchemanixApp,
   matchesHotkey,
@@ -97,7 +98,7 @@ function createMockDirectoryHandle(
 
 describe("@schemanix/web", () => {
   it("exports default hotkey, keyboard-trap defaults, and BrowserAidAuth", () => {
-    expect(SCHEMANIX_WEB_VERSION).toBe("0.4.0");
+    expect(SCHEMANIX_WEB_VERSION).toBe("0.5.0");
     expect(DEFAULT_TOGGLE_HOTKEY).toBe("Alt+Ctrl+`");
     const cfg = resolveWebConfig();
     expect(cfg.hotkey).toBe(DEFAULT_TOGGLE_HOTKEY);
@@ -344,7 +345,7 @@ describe("@schemanix/web", () => {
       false
     );
 
-    expect(app.version).toBe("0.4.0");
+    expect(app.version).toBe("0.5.0");
     expect(await app.vfs.readlink("/home/viosca/adventures/active")).toBe("/home/viosca/adventures/Alpha");
 
     // Mutate active adventure -> triggers Apollo refetch, bridge notice, and terminal warning
@@ -469,5 +470,80 @@ describe("@schemanix/web", () => {
     expect(readline.buffer).toBe("echo alpha beta");
     await readline.handleInput("!\r");
     expect(output).toContain("alpha beta!\r\n");
+  });
+
+  it("supports pager /pattern regex search (n/N/Esc) in XtermReadlineController and Alt+D unified diff lines", async () => {
+    const local = new BrowserLocalFsDriver();
+    const linesText = Array.from({ length: 12 }, (_, idx) =>
+      idx === 2 || idx === 9 ? `match-${idx + 1} dragon` : `plain-${idx + 1}`
+    ).join("\n") + "\n";
+    await local.writeFile("/story.txt", linesText);
+    const vfs = new SchemanixVFS();
+    vfs.mount("/", local);
+
+    let output = "";
+    const term: TerminalLike = {
+      cols: 80,
+      rows: 7, // pageSize = 5
+      write: (chunk) => {
+        output += chunk;
+      },
+      onData: () => ({ dispose: () => {} })
+    };
+
+    let readline!: XtermReadlineController;
+    const session = new ShellSession({
+      vfs,
+      color: true,
+      getTerminalSize: () => readline.getDimensions(),
+      readPagerAction: (prompt, signal) => readline.readPagerKey(prompt, signal)
+    });
+    readline = new XtermReadlineController({ session });
+    readline.attachTerminal(term, false);
+
+    // Interactive pager /pattern search, Esc cancel, /dragon Enter, n next-match, N prev-match, q quit
+    const runLess = readline.handleInput("less /story.txt\r");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(output).toContain("plain-1");
+
+    // Start search, type "bog", then cancel with Escape (stays at pager prompt)
+    await readline.handleInput("/");
+    await readline.handleInput("bog\x1b");
+    expect(output).toContain("/bog");
+
+    // Real search /dragon<Enter> -> jumps & highlights match 1/2, n -> 2/2, N -> 1/2, q -> quits
+    await readline.handleInput("/dragon\r");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(output).toContain("\x1b[1;30;43mdragon\x1b[0m");
+    expect(output).toContain("[1/2]");
+
+    await readline.handleInput("n");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(output).toContain("match-10");
+    expect(output).toContain("[2/2]");
+
+    await readline.handleInput("N");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(output).toContain("match-3");
+
+    await readline.handleInput("q");
+    await runLess;
+
+    // Alt+D pre-save unified diff line generator & scoped diff CSS
+    const noChange = computeUnifiedDiffLines("title: Molly\n", "title: Molly\n", "Molly [YAML]");
+    expect(noChange.some((l) => l.kind === "empty" && l.text === "(No changes)")).toBe(true);
+
+    const diffLines = computeUnifiedDiffLines(
+      "title: Molly\nkeys: old\n",
+      "title: Molly\nkeys: new\npinned: true\n",
+      "Molly [YAML]"
+    );
+    expect(diffLines.some((l) => l.kind === "del" && l.text === "-keys: old")).toBe(true);
+    expect(diffLines.some((l) => l.kind === "add" && l.text === "+keys: new")).toBe(true);
+    expect(diffLines.some((l) => l.kind === "add" && l.text === "+pinned: true")).toBe(true);
+
+    const css = buildScopedSchemanixCss();
+    expect(css).toContain(".schemanix-modal-root .schemanix-editor-diff");
+    expect(css).toContain(".schemanix-modal-root .schemanix-diff-add");
   });
 });

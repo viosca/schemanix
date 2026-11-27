@@ -19,7 +19,7 @@ import { NodeLocalFsDriver } from "./local-fs-driver.js";
 export * from "./auth.js";
 export * from "./local-fs-driver.js";
 
-export const CLI_VERSION = "0.4.0";
+export const CLI_VERSION = "0.5.0";
 
 export interface CliRunResult {
   exitCode: number;
@@ -375,9 +375,57 @@ export async function startInteractiveRepl(session: ShellSession): Promise<numbe
 
         const onAbort = () => finish("quit");
 
+        let searching = false;
+        let searchQuery = "";
+
         const onData = (buf: Buffer) => {
           const s = buf.toString("utf8");
-          if (s === "\r" || s === "\n" || s === "j" || s === "J") {
+          if (searching) {
+            for (let i = 0; i < s.length; i++) {
+              const ch = s[i];
+              if (ch === "\r" || ch === "\n") {
+                searching = false;
+                finish({ type: "search", pattern: searchQuery });
+                return;
+              }
+              if (ch === "\x03") {
+                searching = false;
+                finish("quit");
+                return;
+              }
+              if (ch === "\x07" || (ch === "\x1b" && i === s.length - 1)) {
+                searching = false;
+                searchQuery = "";
+                process.stdout.write(`\r\x1b[2K\x1b[7m${promptText}\x1b[0m`);
+                return;
+              }
+              if (ch === "\x7f" || ch === "\b") {
+                if (searchQuery.length > 0) {
+                  searchQuery = searchQuery.slice(0, -1);
+                  process.stdout.write(`\r\x1b[2K/${searchQuery}`);
+                } else {
+                  searching = false;
+                  process.stdout.write(`\r\x1b[2K\x1b[7m${promptText}\x1b[0m`);
+                }
+                continue;
+              }
+              if (ch >= " " && ch !== "\x7f") {
+                searchQuery += ch;
+                process.stdout.write(`\r\x1b[2K/${searchQuery}`);
+              }
+            }
+            return;
+          }
+
+          if (s === "/") {
+            searching = true;
+            searchQuery = "";
+            process.stdout.write("\r\x1b[2K/");
+          } else if (s === "n") {
+            finish("next-match");
+          } else if (s === "N") {
+            finish("prev-match");
+          } else if (s === "\r" || s === "\n" || s === "j" || s === "J") {
             finish("line");
           } else if (s === " " || s === "f" || s === "F") {
             finish("page");

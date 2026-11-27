@@ -16,6 +16,9 @@ import {
 export * from "./expand.js";
 export * from "./bin-driver.js";
 export * from "./rc-driver.js";
+export * from "./json-tools.js";
+export * from "./text-tools.js";
+export * from "./live-tools.js";
 export * from "./builtins.js";
 export * from "./session.js";
 

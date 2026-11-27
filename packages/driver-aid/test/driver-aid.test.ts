@@ -740,4 +740,41 @@ describe("@schemanix/driver-aid", () => {
     dynamicId = "";
     expect(driver.getActiveAdventureShortId()).toBe("EXPLICIT-ID");
   });
+
+  it("invalidates only the target adventure/scenario on AidDriver.invalidatePath", async () => {
+    const { transport, calls, adventures } = createStatefulMockTransport();
+    const driver = new AidDriver({ transport });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    // Populate both adventure and scenario caches
+    const awBefore = JSON.parse(
+      (await vfs.readFile("/home/Random_Variable/adventures/active/actionWindow", "utf-8")) as string
+    );
+    expect(awBefore).toHaveLength(2);
+    await vfs.readFile("/home/Random_Variable/scenarios/Fantasy Core/prompt", "utf-8");
+    expect(calls.filter((c) => c.operationName === "GetGameplayAdventure")).toHaveLength(1);
+    expect(calls.filter((c) => c.operationName === "GetScenarioDetails")).toHaveLength(1);
+
+    // Simulate gameplay appending an action & mutating gameState on backend
+    adventures.get("PPAY-feOMK7X").actionWindow.push({
+      id: "a3",
+      type: "do",
+      text: "You inspect the silver satchel."
+    });
+    adventures.get("PPAY-feOMK7X").gameState.turn = 8;
+
+    // Without invalidation, cache still serves old count; invalidating ONLY active/actionWindow refetches adventure
+    vfs.invalidatePath("/home/Random_Variable/adventures/active/actionWindow");
+    const awAfter = JSON.parse(
+      (await vfs.readFile("/home/Random_Variable/adventures/active/actionWindow", "utf-8")) as string
+    );
+    expect(awAfter).toHaveLength(3);
+    expect(awAfter[2].id).toBe("a3");
+    expect(calls.filter((c) => c.operationName === "GetGameplayAdventure")).toHaveLength(2);
+
+    // Scenario cache was NOT invalidated by targeting adventure actionWindow
+    await vfs.readFile("/home/Random_Variable/scenarios/Fantasy Core/prompt", "utf-8");
+    expect(calls.filter((c) => c.operationName === "GetScenarioDetails")).toHaveLength(1);
+  });
 });

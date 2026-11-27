@@ -17,7 +17,15 @@ import {
   type KeyValuePersistence
 } from "./rc-driver.js";
 
-export type PagerAction = "page" | "line" | "back" | "toggle-yaml" | "quit";
+export type PagerAction =
+  | "page"
+  | "line"
+  | "back"
+  | "toggle-yaml"
+  | "quit"
+  | "next-match"
+  | "prev-match"
+  | { type: "search"; pattern: string };
 
 export interface EditorOpenOptions {
   initialFormat?: "json" | "yaml" | "raw";
@@ -108,7 +116,8 @@ export class ShellSession {
   readonly env: Record<string, string>;
   readonly history: string[] = [];
   readonly aliases = new Map<string, string>();
-  private readonly parser: ShellParser;
+  readonly dirStack: string[] = [];
+  readonly parser: ShellParser;
   private readonly colorDefault: boolean;
   private readonly mountHomeRc: boolean;
   private readonly persistence?: KeyValuePersistence;
@@ -287,6 +296,114 @@ export class ShellSession {
     this.env.OLDPWD = this.cwd;
     this.cwd = norm;
     this.env.PWD = norm;
+  }
+
+  /**
+   * Re-syncs `$PWD` (and `OLDPWD` if affected) when the current directory or an ancestor is renamed.
+   */
+  syncMovedCwd(oldPath: string, newPath: string): void {
+    const normOld = normalizePath(oldPath);
+    const normNew = normalizePath(newPath);
+    const oldPrefix = normOld === "/" ? "/" : `${normOld}/`;
+
+    const rewriteIfMoved = (p: string): string | null => {
+      const normP = normalizePath(p);
+      if (normP === normOld) return normNew;
+      if (normP.startsWith(oldPrefix)) {
+        return `${normNew}${normP.slice(normOld.length)}`;
+      }
+      return null;
+    };
+
+    const nextCwd = rewriteIfMoved(this.cwd);
+    if (nextCwd !== null) {
+      this.cwd = nextCwd;
+      this.env.PWD = nextCwd;
+    }
+    if (this.env.OLDPWD) {
+      const nextOldPwd = rewriteIfMoved(this.env.OLDPWD);
+      if (nextOldPwd !== null) {
+        this.env.OLDPWD = nextOldPwd;
+      }
+    }
+  }
+
+  /**
+   * Executes a single command directly with pre-expanded arguments (used by `xargs`, `watch`, etc.).
+   */
+  async executeCommand(
+    name: string,
+    args: string[],
+    options: ShellExecOptions = {}
+  ): Promise<ShellExecResult> {
+    if (options.signal?.aborted) {
+      const msg = `${name}: aborted\n`;
+      options.onStderr?.(msg);
+      return { exitCode: 130, stdout: "", stderr: msg };
+    }
+
+    let targetName = name;
+    let combinedArgs = [...args];
+    const seen = new Set<string>();
+
+    while (this.aliases.has(targetName) && !seen.has(targetName)) {
+      seen.add(targetName);
+      const rawAlias = this.aliases.get(targetName);
+      if (!rawAlias) break;
+      try {
+        const parsed = this.parser.parse(rawAlias);
+        if (parsed.length !== 1 || parsed[0].pipelines.length !== 1) break;
+        const cmds = parsed[0].pipelines[0].commands;
+        if (cmds.length !== 1 || !cmds[0].name) break;
+        targetName = cmds[0].name;
+        combinedArgs = [...cmds[0].args, ...combinedArgs];
+      } catch {
+        break;
+      }
+    }
+
+    const handler = this.builtins.get(targetName);
+    if (!handler) {
+      const msg = `${targetName}: command not found\n`;
+      options.onStderr?.(msg);
+      return { exitCode: 127, stdout: "", stderr: msg };
+    }
+
+    let stdout = "";
+    let stderr = "";
+    const colorWanted = options.color ?? this.colorDefault;
+    const size = this.getTerminalSizeHook?.() ?? { cols: 80, rows: 24 };
+
+    try {
+      const exitCode = await handler(combinedArgs, {
+        session: this,
+        stdin: options.stdin ?? "",
+        signal: options.signal,
+        useColor: colorWanted,
+        isPiped: false,
+        columns: Math.max(20, size.cols || 80),
+        rows: Math.max(5, size.rows || 24),
+        writeOut: (t) => {
+          stdout += t;
+          options.onStdout?.(t);
+        },
+        writeErr: (t) => {
+          stderr += t;
+          options.onStderr?.(t);
+        }
+      });
+      return { exitCode, stdout, stderr };
+    } catch (err) {
+      if (options.signal?.aborted) {
+        const msg = `${targetName}: aborted\n`;
+        options.onStderr?.(msg);
+        return { exitCode: 130, stdout, stderr: `${stderr}${msg}` };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      const errOut = `${targetName}: ${msg}\n`;
+      options.onStderr?.(errOut);
+      return { exitCode: 1, stdout, stderr: `${stderr}${errOut}` };
+    }
   }
 
   clearScreen(): boolean {

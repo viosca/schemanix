@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   SchemanixVFS,
   VFSError,
@@ -1073,5 +1073,401 @@ describe("@schemanix/shell", () => {
       parseStoryCardJson((await base.execute('cat "~/adventures/active/storyCards/Molly YAML Edited"')).stdout)
         .title
     ).toBe("Molly YAML Edited");
+  });
+
+  it("supports relative j:* cp/mv with $PWD re-sync, atomic json -i -s & patch, json projections/select, pushd/popd, diff -r, sed -i, xargs, zw, and hd -u", async () => {
+    const opCalls: Array<{ op: string; vars: Record<string, unknown> }> = [];
+    const adv: any = {
+      id: "a1",
+      shortId: "ADV1",
+      title: "Night City",
+      memory: "Case works in Chiba City with silver cyberware.",
+      authorsNote: "Cyberpunk noir.",
+      gameState: { turn: 7, mood: "tense" },
+      state: { instructions: { type: "custom", custom: "Stay gritty." }, storySummary: "" },
+      storyCards: [
+        {
+          id: "c1",
+          title: "Molly",
+          type: "Person",
+          keys: "molly, herbalist, razor",
+          value: "Carries a silver satchel.",
+          description: "",
+          isPinned: true,
+          useForCharacterCreation: false
+        },
+        {
+          id: "c2",
+          title: "Chiba Clinic",
+          type: "Location",
+          keys: "clinic, chiba",
+          value: "A neon-lit back-alley clinic.",
+          description: "",
+          isPinned: false,
+          useForCharacterCreation: false
+        }
+      ],
+      actionWindow: [{ id: "act1", type: "story", text: "Rain falls over the sprawl." }]
+    };
+
+    const transport: GraphQLTransport = {
+      async request<T>(op: string, _q: string, vars: Record<string, unknown> = {}): Promise<T> {
+        opCalls.push({ op, vars });
+        if (op === "UserContextGetUser") {
+          return {
+            user: {
+              id: "u1",
+              username: "viosca",
+              continueAdventure: { shortId: "ADV1", title: "Night City" }
+            }
+          } as T;
+        }
+        if (op === "SearchMyContent") {
+          const input = (vars.input ?? {}) as { contentType?: string };
+          return {
+            search: {
+              items:
+                input.contentType === "adventure"
+                  ? [{ id: "a1", shortId: "ADV1", title: "Night City", editedAt: "2026-11-24T12:00:00Z" }]
+                  : []
+            }
+          } as T;
+        }
+        if (op === "GetGameplayAdventure") return { adventure: adv } as T;
+        if (op === "GetAdventureScripts") return { adventureScripts: [] } as T;
+        if (op === "CreateStoryCard") {
+          const input = vars.input as any;
+          const card = { ...input };
+          adv.storyCards.push(card);
+          return { createStoryCard: { code: "SUCCESS", success: true, storyCard: card } } as T;
+        }
+        if (op === "UpdateStoryCard") {
+          const input = vars.input as any;
+          const card = adv.storyCards.find((c: any) => String(c.id) === String(input.id));
+          if (!card) throw new Error("Card not found");
+          Object.assign(card, {
+            title: input.title,
+            type: input.type,
+            keys: input.keys,
+            value: input.value,
+            description: input.description,
+            isPinned: input.isPinned,
+            useForCharacterCreation: input.useForCharacterCreation
+          });
+          return { updateStoryCard: { code: "SUCCESS", success: true, storyCard: card } } as T;
+        }
+        if (op === "DeleteStoryCard") {
+          const input = vars.input as any;
+          adv.storyCards = adv.storyCards.filter((c: any) => String(c.id) !== String(input.id));
+          return { deleteStoryCard: { code: "SUCCESS", success: true } } as T;
+        }
+        throw new Error(`Unexpected op: ${op}`);
+      }
+    };
+
+    const localDriver = new MemoryHostDriver();
+    await localDriver.writeFile(
+      "/config.json",
+      JSON.stringify(
+        {
+          theme: "dark",
+          nested: { count: 1, mode: "fast", keep: true }
+        },
+        null,
+        2
+      ) + "\n"
+    );
+
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", new AidDriver({ transport }));
+    vfs.mount("/local", localDriver);
+    const session = new ShellSession({
+      vfs,
+      user: "viosca",
+      home: "/home/viosca",
+      cwd: "/home/viosca",
+      color: false
+    });
+
+    // 1. Self-cloning and self-renaming from inside a j:* working directory with $PWD re-sync
+    expect((await session.execute("cd ~/adventures/active/storyCards/Molly")).exitCode).toBe(0);
+    expect((await session.execute("cp . '../Molly Clone'")).exitCode).toBe(0);
+    const cloneCard = adv.storyCards.find((c: any) => c.title === "Molly Clone");
+    expect(cloneCard).toBeDefined();
+    expect(cloneCard.id).not.toBe("c1");
+    expect(cloneCard.keys).toBe("molly, herbalist, razor");
+
+    expect((await session.execute("mv . '../Molly Prime'")).exitCode).toBe(0);
+    expect(session.cwd).toBe("/home/viosca/adventures/active/storyCards/Molly Prime");
+    expect((await session.execute("pwd")).stdout.trim()).toBe(
+      "/home/viosca/adventures/active/storyCards/Molly Prime"
+    );
+    expect((await session.execute("cat id")).stdout).toBe("c1");
+
+    // Also test relative j:* self-clone/self-rename inside /local/config.json/nested
+    expect((await session.execute("pushd /local/config.json/nested")).exitCode).toBe(0);
+    expect((await session.execute("cp . ../nested_clone")).exitCode).toBe(0);
+    expect((await session.execute("mv . ../nested_v2")).exitCode).toBe(0);
+    expect(session.cwd).toBe("/local/config.json/nested_v2");
+    expect((await session.execute("cat count")).stdout).toBe("1");
+
+    // 2. pushd / popd / dirs directory stack
+    expect((await session.execute("dirs")).stdout.trim()).toBe(
+      "/local/config.json/nested_v2 ~/adventures/active/storyCards/Molly Prime"
+    );
+    expect((await session.execute("pushd")).exitCode).toBe(0); // swaps top 2
+    expect(session.cwd).toBe("/home/viosca/adventures/active/storyCards/Molly Prime");
+    expect((await session.execute("popd")).exitCode).toBe(0);
+    expect(session.cwd).toBe("/local/config.json/nested_v2");
+    expect((await session.execute("popd")).exitCode).toBe(1); // stack now empty
+
+    // 3. Multi-field atomic JSON mutation: json -i -s .path=val AND patch (single writeFile/UpdateStoryCard)
+    await session.execute('cd "~/adventures/active/storyCards/Molly Prime"');
+    opCalls.length = 0;
+    const jsonSetRes = await session.execute(
+      'json -s .keys="molly, razor, blade" -s .isPinned=false -s .value="Updated silver bio." -i .'
+    );
+    expect(jsonSetRes.exitCode).toBe(0);
+    expect(opCalls.filter((c) => c.op === "UpdateStoryCard")).toHaveLength(1);
+    const updatedMolly = adv.storyCards.find((c: any) => c.id === "c1");
+    expect(updatedMolly.keys).toBe("molly, razor, blade");
+    expect(updatedMolly.isPinned).toBe(false);
+    expect(updatedMolly.value).toBe("Updated silver bio.");
+
+    opCalls.length = 0;
+    const patchStdinRes = await session.execute(
+      'echo \'{"keys":"patched, keys","isPinned":true,"value":"Patched silver bio."}\' | patch .'
+    );
+    expect(patchStdinRes.exitCode).toBe(0);
+    expect(opCalls.filter((c) => c.op === "UpdateStoryCard")).toHaveLength(1);
+    expect(updatedMolly.isPinned).toBe(true);
+    expect(updatedMolly.keys).toBe("patched, keys");
+
+    // Inline JSON object merge on /local/config.json preserves untouched nested keys
+    const patchLocalRes = await session.execute(
+      'patch /local/config.json \'{"nested_v2":{"count":99}}\''
+    );
+    expect(patchLocalRes.exitCode).toBe(0);
+    const localAfterPatch = JSON.parse((await session.execute("cat /local/config.json")).stdout);
+    expect(localAfterPatch.nested_v2).toEqual({ count: 99, mode: "fast", keep: true });
+
+    // 4. /bin/json array projection and select() filtering
+    const projTitles = await session.execute("json '.[].title' ..");
+    expect(projTitles.exitCode).toBe(0);
+    expect(JSON.parse(projTitles.stdout)).toEqual(["Molly Prime", "Chiba Clinic", "Molly Clone"]);
+
+    const rawTitles = await session.execute("json -r '.[].title' ..");
+    expect(rawTitles.stdout.trim().split("\n")).toEqual(["Molly Prime", "Chiba Clinic", "Molly Clone"]);
+
+    await session.execute("cd ~/adventures/active");
+    const pinnedOnly = await session.execute("json 'select(.isPinned)' storyCards");
+    expect(pinnedOnly.exitCode).toBe(0);
+    expect(JSON.parse(pinnedOnly.stdout).map((c: any) => c.title)).toEqual([
+      "Molly Prime",
+      "Molly Clone"
+    ]);
+
+    const filteredProj = await session.execute(
+      'json \'.[] | select(.type == "Location" && .keys ~ "clinic") | .title\' storyCards'
+    );
+    expect(JSON.parse(filteredProj.stdout)).toEqual(["Chiba Clinic"]);
+
+    // 5. Recursive diff -r across j:* trees and mounts
+    await localDriver.writeFile("/molly_snap.json", await session.vfs.readFile("/home/viosca/adventures/active/storyCards/Molly Prime", "utf-8"));
+    const diffEqual = await session.execute(
+      'diff -r "~/adventures/active/storyCards/Molly Prime" /local/molly_snap.json'
+    );
+    expect(diffEqual.exitCode).toBe(0);
+
+    await session.execute('json -i -s .keys="changed, keys" /local/molly_snap.json');
+    const diffChanged = await session.execute(
+      'diff -r "~/adventures/active/storyCards/Molly Prime" /local/molly_snap.json'
+    );
+    expect(diffChanged.exitCode).toBe(1);
+    expect(diffChanged.stdout).toContain("-patched, keys");
+    expect(diffChanged.stdout).toContain("+changed, keys");
+
+    // 6. Rate-limited sed -i (skips unchanged files) and xargs with verbatim spaced titles
+    opCalls.length = 0;
+    const sedRes = await session.execute(
+      'sed -i "s/silver/platinum/g" "~/adventures/active/storyCards/Molly Prime/value" "~/adventures/active/storyCards/Chiba Clinic/value" "~/adventures/active/storyCards/Molly Clone/value"'
+    );
+    expect(sedRes.exitCode).toBe(0);
+    // Chiba Clinic had no "silver" -> only 2 UpdateStoryCard calls instead of 3
+    expect(opCalls.filter((c) => c.op === "UpdateStoryCard")).toHaveLength(2);
+    expect(updatedMolly.value).toBe("Patched platinum bio.");
+
+    const xargsRes = await session.execute(
+      'ls -1N -w json storyCards | xargs -I {} json -i -s .type=Character "storyCards/{}"'
+    );
+    expect(xargsRes.exitCode).toBe(0);
+    expect(adv.storyCards.every((c: any) => c.type === "Character")).toBe(true);
+
+    // 7. Domain-neutral /bin/zw and hd -u
+    const carrierStr = "molly\u200B\uFE00\uFE0F\u{E0100}end";
+    await localDriver.writeFile("/carrier.txt", carrierStr);
+    const hduRes = await session.execute("hd -u /local/carrier.txt");
+    expect(hduRes.exitCode).toBe(0);
+    expect(hduRes.stdout).toMatch(/U\+200B\s+\[ZWSP\] ZERO WIDTH SPACE/);
+    expect(hduRes.stdout).toMatch(/U\+FE00\s+\[VS1\] VARIATION SELECTOR-1/);
+    expect(hduRes.stdout).toMatch(/U\+E0100\s+\[VS17\] VARIATION SELECTOR-17/);
+
+    const zwRes = await session.execute("zw -x /local/carrier.txt");
+    expect(zwRes.exitCode).toBe(0);
+    expect(zwRes.stdout).toContain("4 invisible/carrier (VS:3, ZW:1");
+    expect(zwRes.stdout).toContain("VS indices (hex): 00 0f 10");
+    expect((await session.execute("zw -s /local/carrier.txt")).stdout).toBe("mollyend");
+    expect((await session.execute("zw -q /local/carrier.txt")).exitCode).toBe(0);
+    expect((await session.execute("echo plain | zw -q")).exitCode).toBe(1);
+  });
+
+  it("supports pager /pattern regex search (n/N + highlight), watch (default -n 3 & cache invalidation), and tail -f", async () => {
+    // 1. Pager regex search (/pattern, n, N, ANSI highlighting, and y toggle preservation)
+    const sampleDoc = {
+      alpha: "first needle line",
+      beta: "plain line 1",
+      gamma: "plain line 2",
+      delta: "plain line 3",
+      epsilon: "plain line 4",
+      zeta: "second NEEDLE line",
+      eta: "plain line 5",
+      theta: "plain line 6",
+      iota: "third needle line"
+    };
+    const local = new MemoryHostDriver();
+    await local.writeFile("/search.json", JSON.stringify(sampleDoc, null, 2) + "\n");
+    await local.writeFile("/live.log", "boot\n");
+    const actionWindow = [{ id: "a1", type: "story", text: "Start." }];
+    let currentTurn = 1;
+    let driverInvalidatedPaths: string[] = [];
+
+    const innerDriver: SchemanixDriver = {
+      id: "live-mem",
+      name: "Live Memory Driver",
+      capabilities: { readOnly: false, supportsRename: true, supportsMkdir: true },
+      async stat(p) {
+        if (p === "/actionWindow" || p === "/gameState" || p === "/other") {
+          return { type: "file", size: 10, mtime: new Date(0), modeTag: "j:rw" };
+        }
+        return local.stat(p);
+      },
+      async lstat(p) {
+        return this.stat(p);
+      },
+      async readdir(p) {
+        return local.readdir(p);
+      },
+      async readFile(p, enc) {
+        if (p === "/actionWindow") return JSON.stringify(actionWindow, null, 2) + "\n";
+        if (p === "/gameState") return JSON.stringify({ turn: currentTurn }, null, 2) + "\n";
+        if (p === "/other") return '{"ok":true}\n';
+        return local.readFile(p, enc);
+      },
+      writeFile: (p, c) => local.writeFile(p, c),
+      rename: (o, n) => local.rename(o, n),
+      unlink: (p) => local.unlink(p),
+      mkdir: (p) => local.mkdir(p),
+      rmdir: (p) => local.rmdir(p),
+      symlink: (t, l) => local.symlink(t, l),
+      readlink: (l) => local.readlink(l),
+      invalidatePath: (p) => {
+        driverInvalidatedPaths.push(p);
+      }
+    };
+
+    const vfs = new SchemanixVFS({ cacheTtlMs: 60_000, disableRateLimiting: true });
+    vfs.mount("/", innerDriver);
+
+    const pagerChunks: string[] = [];
+    const actions: PagerAction[] = [
+      { type: "search", pattern: "needle" },
+      "next-match",
+      "prev-match",
+      "toggle-yaml",
+      "next-match",
+      "quit"
+    ];
+    const pagingSession = new ShellSession({
+      vfs,
+      color: true,
+      getTerminalSize: () => ({ cols: 100, rows: 7 }), // pageSize = 5
+      readPagerAction: async () => actions.shift() ?? "quit"
+    });
+    const lessSearchRes = await pagingSession.execute("less -i /search.json", {
+      onStdout: (c) => pagerChunks.push(c)
+    });
+    expect(lessSearchRes.exitCode).toBe(0);
+    const allPaged = pagerChunks.join("");
+    // Active match highlight + second & first match jumps + YAML toggle
+    expect(allPaged).toContain("\x1b[1;30;43mneedle\x1b[0m");
+    expect(allPaged).toContain("\x1b[1;30;43mNEEDLE\x1b[0m");
+    expect(allPaged).toContain("zeta: second");
+
+    // 2. watch default -n 3 (3s) verified with fake timers + target-only cache invalidation
+    vi.useFakeTimers();
+    try {
+      const watchSession = new ShellSession({ vfs, color: false });
+      await vfs.stat("/other");
+      await vfs.stat("/gameState");
+      expect(vfs.cache.getStat("/other")).toBeDefined();
+      driverInvalidatedPaths = [];
+
+      const watchChunks: string[] = [];
+      const watchAbort = new AbortController();
+      const watchPromise = watchSession.execute("watch cat /gameState", {
+        signal: watchAbort.signal,
+        onStdout: (c) => watchChunks.push(c)
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(watchChunks.join("")).toContain("Every 3s: cat /gameState");
+      expect(watchChunks.join("")).toContain('"turn": 1');
+      expect(driverInvalidatedPaths).toEqual(["/gameState"]);
+      // Unrelated path remains cached!
+      expect(vfs.cache.getStat("/other")).toBeDefined();
+
+      // Before 3s elapses, no second tick has fired
+      await vi.advanceTimersByTimeAsync(2900);
+      expect(driverInvalidatedPaths).toEqual(["/gameState"]);
+
+      // At 3s, tick 2 fires with invalidated /gameState
+      currentTurn = 2;
+      await vi.advanceTimersByTimeAsync(200);
+      expect(driverInvalidatedPaths).toEqual(["/gameState", "/gameState"]);
+      expect(watchChunks.join("")).toContain('"turn": 2');
+
+      watchAbort.abort();
+      const watchRes = await watchPromise;
+      expect(watchRes.exitCode).toBe(130);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 3. tail -f on actionWindow JSON array (sliding window + target-only invalidation + AbortSignal)
+    vi.useFakeTimers();
+    try {
+      const tailSession = new ShellSession({ vfs, color: false });
+      driverInvalidatedPaths = [];
+      const tailChunks: string[] = [];
+      const tailAbort = new AbortController();
+      const tailPromise = tailSession.execute("tail -f -s 1 /actionWindow", {
+        signal: tailAbort.signal,
+        onStdout: (c) => tailChunks.push(c)
+      });
+
+      await vi.advanceTimersByTimeAsync(10);
+      expect(tailChunks.join("")).toContain("Start.");
+
+      actionWindow.push({ id: "a2", type: "do", text: "You draw your blade." });
+      await vi.advanceTimersByTimeAsync(1050);
+      expect(driverInvalidatedPaths).toEqual(["/actionWindow"]);
+      expect(tailChunks.join("")).toContain("You draw your blade.");
+
+      tailAbort.abort();
+      const tailRes = await tailPromise;
+      expect(tailRes.exitCode).toBe(130);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

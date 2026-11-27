@@ -194,6 +194,54 @@ ${root} .schemanix-editor-textarea {
   line-height: 1.5;
 }
 
+${root} .schemanix-editor-textarea.schemanix-hidden,
+${root} .schemanix-editor-diff.schemanix-hidden {
+  display: none !important;
+}
+
+${root} .schemanix-editor-diff {
+  flex: 1 1 auto;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  outline: none;
+  background: #0d1117;
+  color: #e6edf3;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+${root} .schemanix-diff-hdr {
+  color: #8b949e;
+  font-weight: 700;
+}
+
+${root} .schemanix-diff-hunk {
+  color: #79c0ff;
+}
+
+${root} .schemanix-diff-add {
+  background: rgba(46, 160, 67, 0.16);
+  color: #7ee787;
+}
+
+${root} .schemanix-diff-del {
+  background: rgba(248, 81, 73, 0.16);
+  color: #ffa198;
+}
+
+${root} .schemanix-diff-ctx {
+  color: #c9d1d9;
+}
+
+${root} .schemanix-diff-empty {
+  color: #8b949e;
+  font-style: italic;
+}
+
 /* Scoped @xterm/xterm base CSS */
 ${root} .xterm {
   cursor: text;

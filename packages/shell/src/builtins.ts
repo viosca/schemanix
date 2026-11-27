@@ -1,4 +1,3 @@
-import yaml from "js-yaml";
 import {
   VFSError,
   basename,
@@ -7,118 +6,31 @@ import {
   joinPath,
   normalizePath,
   resolvePath,
-  splitPath,
   type SchemanixFileSystem,
   type VFSDirEntry
 } from "@schemanix/core";
 import { COMMAND_MANUALS } from "./bin-driver.js";
 import { matchGlob, parsePosixFlags, shellQuoteName } from "./index.js";
-import type { BatchProgressEvent, ShellCommandContext, ShellCommandHandler } from "./session.js";
-
-function getYamlEngine(): typeof yaml {
-  const globalYaml = (globalThis as { jsyaml?: typeof yaml }).jsyaml;
-  return globalYaml ?? yaml;
-}
-
-function tryParseJsonStructure(text: string): { ok: true; value: unknown } | { ok: false } {
-  const trimmed = text.trim();
-  if (!trimmed || (!trimmed.startsWith("{") && !trimmed.startsWith("["))) {
-    return { ok: false };
-  }
-  try {
-    const val = JSON.parse(trimmed);
-    if (val !== null && typeof val === "object") {
-      return { ok: true, value: val };
-    }
-  } catch {
-    // Not valid JSON
-  }
-  return { ok: false };
-}
-
-function parseJsonOrYaml(text: string, preferred: "json" | "yaml"): unknown {
-  if (preferred === "json") {
-    return JSON.parse(text);
-  }
-  const parsed = getYamlEngine().load(text);
-  return parsed === undefined ? null : parsed;
-}
-
-function convertJsonYaml(content: string, from: "json" | "yaml", to: "json" | "yaml"): string {
-  if (from === to) return content;
-  if (content.trim() === "") return "";
-  const val = parseJsonOrYaml(content, from);
-  if (to === "yaml") {
-    return getYamlEngine().dump(val, { lineWidth: 100, noRefs: true });
-  }
-  return JSON.stringify(val, null, 2) + "\n";
-}
-
-function tokenizeJsonPath(query: string): Array<string | number> {
-  const trimmed = query.trim();
-  if (!trimmed || trimmed === ".") return [];
-  let src = trimmed.startsWith(".") ? trimmed.slice(1) : trimmed;
-  const tokens: Array<string | number> = [];
-  let i = 0;
-  while (i < src.length) {
-    if (src[i] === ".") {
-      i++;
-      continue;
-    }
-    if (src[i] === "[") {
-      const close = src.indexOf("]", i + 1);
-      if (close === -1) {
-        throw new Error(`Invalid JSON path: unclosed '[' in '${query}'`);
-      }
-      const inner = src.slice(i + 1, close).trim();
-      if (
-        (inner.startsWith('"') && inner.endsWith('"')) ||
-        (inner.startsWith("'") && inner.endsWith("'"))
-      ) {
-        tokens.push(inner.slice(1, -1));
-      } else if (/^(?:0|[1-9]\d*)$/.test(inner)) {
-        tokens.push(Number(inner));
-      } else {
-        tokens.push(inner);
-      }
-      i = close + 1;
-      continue;
-    }
-    let end = i;
-    while (end < src.length && src[end] !== "." && src[end] !== "[") {
-      end++;
-    }
-    const seg = src.slice(i, end);
-    if (seg) {
-      tokens.push(/^(?:0|[1-9]\d*)$/.test(seg) ? Number(seg) : seg);
-    }
-    i = end;
-  }
-  return tokens;
-}
-
-function evaluateJsonPath(root: unknown, query: string): unknown {
-  const tokens = tokenizeJsonPath(query);
-  let cur: unknown = root;
-  for (const tok of tokens) {
-    if (cur === null || cur === undefined) return null;
-    if (Array.isArray(cur)) {
-      if (typeof tok === "number" && tok >= 0 && tok < cur.length) {
-        cur = cur[tok];
-      } else {
-        return null;
-      }
-    } else if (typeof cur === "object") {
-      const key = String(tok);
-      cur = Object.prototype.hasOwnProperty.call(cur, key)
-        ? (cur as Record<string, unknown>)[key]
-        : null;
-    } else {
-      return null;
-    }
-  }
-  return cur;
-}
+import { createJsonHandler, createPatchHandler } from "./json-tools.js";
+import { createTailHandler, createWatchHandler } from "./live-tools.js";
+import type { ShellCommandContext, ShellCommandHandler } from "./session.js";
+import {
+  createDiffHandler,
+  createHexdumpHandler,
+  createSedHandler,
+  createXargsHandler,
+  createZwHandler
+} from "./text-tools.js";
+import {
+  type BatchFileJob,
+  batchTextDecoder,
+  convertJsonYaml,
+  ensureDirRecursive,
+  getYamlEngine,
+  runBatchFileJobs,
+  runBatchWriteJobs,
+  tryParseJsonStructure
+} from "./utils.js";
 
 function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-9;]*m/g, "");
@@ -1025,6 +937,118 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     return 0;
   });
 
+  const verifyTraversablePath = async (
+    ctx: ShellCommandContext,
+    targetPath: string,
+    displayPath: string
+  ): Promise<void> => {
+    const st = await ctx.session.vfs.stat(targetPath, ctx.signal);
+    if (st.type === "directory") return;
+    if (isJsonModeTag(st.modeTag)) {
+      await ctx.session.vfs.readdir(targetPath, ctx.signal);
+      return;
+    }
+    throw VFSError.enotdir(displayPath);
+  };
+
+  const formatDirStackLine = (ctx: ShellCommandContext): string => {
+    const home = ctx.session.env.HOME;
+    const fmt = (p: string): string => {
+      if (home && home !== "/") {
+        if (p === home) return "~";
+        if (p.startsWith(`${home}/`)) return `~${p.slice(home.length)}`;
+      }
+      return p;
+    };
+    return [ctx.session.cwd, ...ctx.session.dirStack].map(fmt).join(" ");
+  };
+
+  map.set("pushd", async (args, ctx) => {
+    if (args.length > 1) {
+      ctx.writeErr("pushd: too many arguments\n");
+      return 1;
+    }
+    if (args.length === 0) {
+      if (ctx.session.dirStack.length === 0) {
+        ctx.writeErr("pushd: no other directory\n");
+        return 1;
+      }
+      const next = ctx.session.dirStack[0];
+      try {
+        await verifyTraversablePath(ctx, next, next);
+      } catch (err) {
+        ctx.writeErr(`pushd: ${err instanceof Error ? err.message : String(err)}\n`);
+        return 1;
+      }
+      ctx.session.dirStack[0] = ctx.session.cwd;
+      ctx.session.setCwd(next);
+      ctx.writeOut(`${formatDirStackLine(ctx)}\n`);
+      return 0;
+    }
+
+    const arg = args[0];
+    const target = resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME);
+    try {
+      await verifyTraversablePath(ctx, target, arg);
+    } catch (err) {
+      ctx.writeErr(`pushd: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
+    ctx.session.dirStack.unshift(ctx.session.cwd);
+    ctx.session.setCwd(target);
+    ctx.writeOut(`${formatDirStackLine(ctx)}\n`);
+    return 0;
+  });
+
+  map.set("popd", async (args, ctx) => {
+    if (args.length > 0) {
+      ctx.writeErr("popd: too many arguments\n");
+      return 1;
+    }
+    if (ctx.session.dirStack.length === 0) {
+      ctx.writeErr("popd: directory stack empty\n");
+      return 1;
+    }
+    const next = ctx.session.dirStack.shift()!;
+    try {
+      await verifyTraversablePath(ctx, next, next);
+    } catch (err) {
+      ctx.session.dirStack.unshift(next);
+      ctx.writeErr(`popd: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
+    ctx.session.setCwd(next);
+    ctx.writeOut(`${formatDirStackLine(ctx)}\n`);
+    return 0;
+  });
+
+  map.set("dirs", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {
+      "clear|c": false,
+      "per-line|p": false,
+      "verbose|v": false
+    });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`dirs: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    if (parsed.flags.clear) {
+      ctx.session.dirStack.length = 0;
+      return 0;
+    }
+    const items = [ctx.session.cwd, ...ctx.session.dirStack];
+    if (parsed.flags.verbose) {
+      ctx.writeOut(items.map((p, idx) => ` ${idx}  ${p}`).join("\n") + "\n");
+      return 0;
+    }
+    if (parsed.flags["per-line"]) {
+      ctx.writeOut(items.join("\n") + "\n");
+      return 0;
+    }
+    ctx.writeOut(`${formatDirStackLine(ctx)}\n`);
+    return 0;
+  });
+
   map.set("ls", async (args, ctx) => {
     const parsed = parsePosixFlags(args, {
       "long|l": false,
@@ -1729,7 +1753,10 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     let destIsDir = false;
     try {
       const destStat = await ctx.session.vfs.stat(resolvedDest, ctx.signal);
-      destIsDir = destStat.type === "directory";
+      destIsDir =
+        destStat.type === "directory" ||
+        (isJsonModeTag(destStat.modeTag) &&
+          (destArg === "." || destArg === ".." || destArg.endsWith("/") || srcs.length > 1));
     } catch {
       destIsDir = false;
     }
@@ -1742,36 +1769,35 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     let exitCode = 0;
     for (const srcArg of srcs) {
       const resolvedSrc = resolvePath(ctx.session.cwd, srcArg, ctx.session.env.HOME);
-      const targetPath = destIsDir ? joinPath(resolvedDest, basename(resolvedSrc)) : resolvedSrc === resolvedDest ? resolvedDest : resolvedDest;
+      const targetPath = destIsDir ? joinPath(resolvedDest, basename(resolvedSrc)) : resolvedDest;
+      if (resolvedSrc === targetPath) {
+        continue;
+      }
       try {
-        await ctx.session.vfs.rename(resolvedSrc, targetPath, ctx.signal);
-      } catch (err) {
-        if (
-          err instanceof VFSError &&
-          err.code === "ENOTSUP" &&
-          /cross-(mount|container)/i.test(err.message)
-        ) {
-          const data = await ctx.session.vfs.readFile(resolvedSrc, "binary", ctx.signal);
-          await ctx.session.vfs.writeFile(targetPath, data, ctx.signal);
-          await ctx.session.vfs.unlink(resolvedSrc, ctx.signal);
-        } else {
-          ctx.writeErr(`mv: ${srcArg}: ${err instanceof Error ? err.message : String(err)}\n`);
-          exitCode = 1;
+        try {
+          await ctx.session.vfs.rename(resolvedSrc, targetPath, ctx.signal);
+        } catch (err) {
+          if (
+            err instanceof VFSError &&
+            err.code === "ENOTSUP" &&
+            /cross-(mount|container)/i.test(err.message)
+          ) {
+            const data = await ctx.session.vfs.readFile(resolvedSrc, "binary", ctx.signal);
+            await ctx.session.vfs.writeFile(targetPath, data, ctx.signal);
+            await ctx.session.vfs.unlink(resolvedSrc, ctx.signal);
+          } else {
+            throw err;
+          }
         }
+        ctx.session.syncMovedCwd(resolvedSrc, targetPath);
+      } catch (err) {
+        ctx.writeErr(`mv: ${srcArg}: ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
       }
     }
 
     return exitCode;
   });
-
-const BATCH_COPY_CONCURRENCY = 4;
-const batchTextDecoder = new TextDecoder();
-
-interface BatchFileJob {
-  srcPath: string;
-  dstPath: string;
-  relLabel?: string;
-}
 
 interface ExportFileEntry {
   absPath: string;
@@ -1792,39 +1818,6 @@ function sanitizeArchiveRelativePath(rel: string): string {
     throw VFSError.eacces(rel, `EACCES: unsafe archive entry path '${rel}'`);
   }
   return parts.join("/");
-}
-
-async function ensureDirRecursive(
-  vfs: SchemanixFileSystem,
-  targetDir: string,
-  signal?: AbortSignal
-): Promise<void> {
-  const norm = normalizePath(targetDir);
-  if (norm === "/") return;
-  const segments = splitPath(norm);
-  let cur = "/";
-  for (const seg of segments) {
-    if (signal?.aborted) throw VFSError.eintr(cur);
-    cur = joinPath(cur, seg);
-    try {
-      const st = await vfs.stat(cur, signal);
-      if (st.type !== "directory") {
-        throw VFSError.enotdir(cur);
-      }
-    } catch (err) {
-      if (err instanceof VFSError && err.code === "ENOENT") {
-        try {
-          await vfs.mkdir(cur, signal);
-        } catch (mkdirErr) {
-          if (!(mkdirErr instanceof VFSError && (mkdirErr.code === "EEXIST" || mkdirErr.code === "ENOTSUP"))) {
-            throw mkdirErr;
-          }
-        }
-      } else {
-        throw err;
-      }
-    }
-  }
 }
 
 async function collectExportFiles(
@@ -1854,79 +1847,6 @@ async function collectExportFiles(
   };
   await walk(srcPath, "");
   return out;
-}
-
-async function runWithWorkerPool<T>(
-  items: ReadonlyArray<T>,
-  concurrency: number,
-  worker: (item: T, index: number) => Promise<void>,
-  signal?: AbortSignal
-): Promise<void> {
-  if (items.length === 0) return;
-  let nextIdx = 0;
-  const workerCount = Math.min(Math.max(1, concurrency), items.length);
-
-  const runners = Array.from({ length: workerCount }, async () => {
-    while (true) {
-      if (signal?.aborted) {
-        throw VFSError.eintr("", "EINTR: operation aborted");
-      }
-      const current = nextIdx++;
-      if (current >= items.length) return;
-      await worker(items[current], current);
-    }
-  });
-
-  await Promise.all(runners);
-}
-
-async function runBatchFileJobs(
-  jobs: ReadonlyArray<BatchFileJob>,
-  operation: BatchProgressEvent["operation"],
-  ctx: ShellCommandContext
-): Promise<void> {
-  let completed = 0;
-  const total = jobs.length;
-  await runWithWorkerPool(
-    jobs,
-    BATCH_COPY_CONCURRENCY,
-    async (job) => {
-      const data = await ctx.session.vfs.readFile(job.srcPath, "binary", ctx.signal);
-      await ctx.session.vfs.writeFile(job.dstPath, data, ctx.signal);
-      completed++;
-      ctx.session.reportProgress({
-        operation,
-        completed,
-        total,
-        currentPath: job.dstPath
-      });
-    },
-    ctx.signal
-  );
-}
-
-async function runBatchWriteJobs(
-  jobs: ReadonlyArray<{ dstPath: string; content: string }>,
-  operation: BatchProgressEvent["operation"],
-  ctx: ShellCommandContext
-): Promise<void> {
-  let completed = 0;
-  const total = jobs.length;
-  await runWithWorkerPool(
-    jobs,
-    BATCH_COPY_CONCURRENCY,
-    async (job) => {
-      await ctx.session.vfs.writeFile(job.dstPath, job.content, ctx.signal);
-      completed++;
-      ctx.session.reportProgress({
-        operation,
-        completed,
-        total,
-        currentPath: job.dstPath
-      });
-    },
-    ctx.signal
-  );
 }
 
 async function executeCopyCommand(
@@ -1962,7 +1882,13 @@ async function executeCopyCommand(
   let destIsDir = rawDestArg.endsWith("/");
   try {
     const destStat = await ctx.session.vfs.stat(resolvedDest, ctx.signal);
-    destIsDir = destStat.type === "directory";
+    destIsDir =
+      destStat.type === "directory" ||
+      (isJsonModeTag(destStat.modeTag) &&
+        (normalizedDestArg === "." ||
+          normalizedDestArg === ".." ||
+          rawDestArg.endsWith("/") ||
+          srcs.length > 1));
   } catch {
     if (srcs.length > 1 || rawDestArg.endsWith("/")) {
       if (cmdName === "scp" || resolvedDest.startsWith("/local/")) {
@@ -2391,55 +2317,9 @@ async function executeCopyCommand(
     return exitCode;
   });
 
-  const headTailHandler = (isHead: boolean): ShellCommandHandler => async (args, ctx) => {
-    const normalizedArgs = args.flatMap((a) => (/^-\d+$/.test(a) ? ["-n", a.slice(1)] : [a]));
-    const parsed = parsePosixFlags(normalizedArgs, { "lines|n=s": "10" });
-    if (parsed.errors.length > 0) {
-      ctx.writeErr(`${isHead ? "head" : "tail"}: ${parsed.errors.join("; ")}\n`);
-      return 2;
-    }
-    const lineCount = Number.parseInt(String(parsed.flags.lines || "10"), 10);
-    if (!Number.isFinite(lineCount) || lineCount < 0) {
-      ctx.writeErr(`${isHead ? "head" : "tail"}: invalid line count\n`);
-      return 2;
-    }
-
-    const sliceText = (text: string): string => {
-      if (lineCount === 0) return "";
-      const hasTrailing = text.endsWith("\n");
-      const lines = text.split(/\r?\n/);
-      if (hasTrailing && lines[lines.length - 1] === "") lines.pop();
-      const picked = isHead ? lines.slice(0, lineCount) : lines.slice(-lineCount);
-      if (picked.length === 0) return "";
-      return picked.join("\n") + (hasTrailing || picked.length < lines.length ? "\n" : "");
-    };
-
-    const targets = parsed.operands.length > 0 ? parsed.operands : ["-"];
-    let exitCode = 0;
-    for (let idx = 0; idx < targets.length; idx++) {
-      const target = targets[idx];
-      if (targets.length > 1) {
-        ctx.writeOut(`${idx > 0 ? "\n" : ""}==> ${target} <==\n`);
-      }
-      if (target === "-") {
-        ctx.writeOut(sliceText(ctx.stdin));
-        continue;
-      }
-      try {
-        const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
-        const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
-        const str = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
-        ctx.writeOut(sliceText(str));
-      } catch (err) {
-        ctx.writeErr(`${isHead ? "head" : "tail"}: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
-        exitCode = 1;
-      }
-    }
-    return exitCode;
-  };
-
-  map.set("head", headTailHandler(true));
-  map.set("tail", headTailHandler(false));
+  map.set("head", createTailHandler(true));
+  map.set("tail", createTailHandler(false));
+  map.set("watch", createWatchHandler());
 
   map.set("wc", async (args, ctx) => {
     const parsed = parsePosixFlags(args, {
@@ -2502,172 +2382,22 @@ async function executeCopyCommand(
     return exitCode;
   });
 
-  map.set("diff", async (args, ctx) => {
-    const parsed = parsePosixFlags(args, { "unified|u": false });
-    if (parsed.errors.length > 0) {
-      ctx.writeErr(`diff: ${parsed.errors.join("; ")}\n`);
-      return 2;
-    }
-    if (parsed.operands.length !== 2) {
-      ctx.writeErr("diff: usage: diff [-u] <file1> <file2>\n");
-      return 2;
-    }
-    const [aArg, bArg] = parsed.operands;
-    try {
-      const readStr = async (arg: string): Promise<string> => {
-        if (arg === "-") return ctx.stdin;
-        const resolved = resolvePath(ctx.session.cwd, arg, ctx.session.env.HOME);
-        const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
-        return typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
-      };
-      const [aText, bText] = await Promise.all([readStr(aArg), readStr(bArg)]);
-      if (aText === bText) return 0;
+  map.set("diff", createDiffHandler());
+  map.set("sed", createSedHandler());
+  map.set("xargs", createXargsHandler());
 
-      const splitLines = (s: string): string[] => {
-        const lines = s.split(/\r?\n/);
-        if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-        return lines;
-      };
-      const aLines = splitLines(aText);
-      const bLines = splitLines(bText);
-
-      // Compute Myers/DP LCS operations
-      const m = aLines.length;
-      const n = bLines.length;
-      const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
-      for (let r = m - 1; r >= 0; r--) {
-        for (let c = n - 1; c >= 0; c--) {
-          dp[r][c] = aLines[r] === bLines[c] ? dp[r + 1][c + 1] + 1 : Math.max(dp[r + 1][c], dp[r][c + 1]);
-        }
-      }
-      const ops: Array<{ type: " " | "-" | "+"; line: string }> = [];
-      let r = 0;
-      let c = 0;
-      while (r < m && c < n) {
-        if (aLines[r] === bLines[c]) {
-          ops.push({ type: " ", line: aLines[r] });
-          r++;
-          c++;
-        } else if (dp[r + 1][c] >= dp[r][c + 1]) {
-          ops.push({ type: "-", line: aLines[r] });
-          r++;
-        } else {
-          ops.push({ type: "+", line: bLines[c] });
-          c++;
-        }
-      }
-      while (r < m) ops.push({ type: "-", line: aLines[r++] });
-      while (c < n) ops.push({ type: "+", line: bLines[c++] });
-
-      ctx.writeOut(`--- ${aArg}\n+++ ${bArg}\n`);
-      ctx.writeOut(`@@ -1,${m} +1,${n} @@\n`);
-      for (const op of ops) {
-        const prefix = op.type;
-        const rendered = `${prefix}${op.line}`;
-        if (ctx.useColor && op.type === "-") ctx.writeOut(`\x1b[31m${rendered}\x1b[0m\n`);
-        else if (ctx.useColor && op.type === "+") ctx.writeOut(`\x1b[32m${rendered}\x1b[0m\n`);
-        else ctx.writeOut(`${rendered}\n`);
-      }
-      return 1;
-    } catch (err) {
-      ctx.writeErr(`diff: ${err instanceof Error ? err.message : String(err)}\n`);
-      return 2;
-    }
-  });
-
-  const hexdumpHandler: ShellCommandHandler = async (args, ctx) => {
-    const parsed = parsePosixFlags(args, {
-      "canonical|C": false,
-      "length|n=s": "",
-      "skip|s=s": ""
-    });
-    if (parsed.errors.length > 0) {
-      ctx.writeErr(`hexdump: ${parsed.errors.join("; ")}\n`);
-      return 2;
-    }
-
-    const parseNum = (raw: string): number | null => {
-      if (!raw) return null;
-      const n = raw.startsWith("0x") || raw.startsWith("0X")
-        ? Number.parseInt(raw.slice(2), 16)
-        : Number.parseInt(raw, 10);
-      return Number.isFinite(n) && n >= 0 ? n : Number.NaN;
-    };
-
-    const skipParsed = parseNum(String(parsed.flags.skip || ""));
-    const lenParsed = parseNum(String(parsed.flags.length || ""));
-    if (Number.isNaN(skipParsed) || Number.isNaN(lenParsed)) {
-      ctx.writeErr("hexdump: invalid offset or length\n");
-      return 2;
-    }
-
-    const skip = skipParsed ?? 0;
-    const maxLen = lenParsed ?? Infinity;
-    const targets = parsed.operands.length > 0 ? parsed.operands : ["-"];
-    const chunks: Uint8Array[] = [];
-    const enc = new TextEncoder();
-
-    for (const target of targets) {
-      if (target === "-") {
-        chunks.push(enc.encode(ctx.stdin));
-        continue;
-      }
-      try {
-        const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
-        const raw = await ctx.session.vfs.readFile(resolved, "binary", ctx.signal);
-        chunks.push(typeof raw === "string" ? enc.encode(raw) : raw);
-      } catch (err) {
-        ctx.writeErr(`hexdump: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
-        return 1;
-      }
-    }
-
-    const totalLen = chunks.reduce((sum, c) => sum + c.byteLength, 0);
-    const combined = new Uint8Array(totalLen);
-    let offset = 0;
-    for (const c of chunks) {
-      combined.set(c, offset);
-      offset += c.byteLength;
-    }
-
-    const start = Math.min(skip, combined.byteLength);
-    const end = maxLen === Infinity ? combined.byteLength : Math.min(combined.byteLength, start + maxLen);
-
-    for (let pos = start; pos < end; pos += 16) {
-      const rowEnd = Math.min(pos + 16, end);
-      const addr = pos.toString(16).padStart(8, "0");
-      const hexLeft: string[] = [];
-      const hexRight: string[] = [];
-      let ascii = "";
-
-      for (let j = 0; j < 16; j++) {
-        const idx = pos + j;
-        if (idx < rowEnd) {
-          const byte = combined[idx];
-          const hex = byte.toString(16).padStart(2, "0");
-          if (j < 8) hexLeft.push(hex);
-          else hexRight.push(hex);
-          ascii += byte >= 0x20 && byte <= 0x7e ? String.fromCharCode(byte) : ".";
-        } else {
-          if (j < 8) hexLeft.push("  ");
-          else hexRight.push("  ");
-        }
-      }
-
-      ctx.writeOut(`${addr}  ${hexLeft.join(" ")}  ${hexRight.join(" ")}  |${ascii}|\n`);
-    }
-
-    ctx.writeOut(`${end.toString(16).padStart(8, "0")}\n`);
-    return 0;
-  };
-
+  const hexdumpHandler = createHexdumpHandler();
   map.set("hexdump", hexdumpHandler);
   map.set("hd", hexdumpHandler);
+  map.set("zw", createZwHandler());
 
   const createPagerHandler =
     (cmdName: "more" | "less"): ShellCommandHandler =>
     async (args, ctx) => {
-      const parsed = parsePosixFlags(args, { "yaml|y": false });
+      const parsed = parsePosixFlags(args, {
+        "yaml|y": false,
+        "ignore-case|i": false
+      });
       if (parsed.errors.length > 0) {
         ctx.writeErr(`${cmdName}: ${parsed.errors.join("; ")}\n`);
         return 2;
@@ -2720,56 +2450,154 @@ async function executeCopyCommand(
       let { lines, endedWithNewline } = splitRendered(renderModeText());
       const pageSize = Math.max(5, ctx.rows - 2);
       const labelTitle = cmdName === "less" ? "Less" : "More";
+      const searchIgnoreCase = Boolean(parsed.flags["ignore-case"]);
+      let searchRegex: RegExp | null = null;
+      let lastSearchPattern = "";
+      let matchLines: number[] = [];
+      let activeMatchCursor = -1;
+      let statusNotice = "";
+
+      const recomputeMatches = (): void => {
+        matchLines = [];
+        activeMatchCursor = -1;
+        if (!searchRegex) return;
+        const testRe = new RegExp(searchRegex.source, searchRegex.flags.replace(/g/g, ""));
+        for (let i = 0; i < lines.length; i++) {
+          if (testRe.test(lines[i])) {
+            matchLines.push(i);
+          }
+        }
+      };
+
+      const highlightLine = (line: string, lineIdx: number): string => {
+        if (!searchRegex || !ctx.useColor) return line;
+        const hiFlags = searchRegex.flags.includes("g")
+          ? searchRegex.flags
+          : `${searchRegex.flags}g`;
+        const hiRe = new RegExp(searchRegex.source, hiFlags);
+        const isActive = activeMatchCursor >= 0 && matchLines[activeMatchCursor] === lineIdx;
+        const ansi = isActive ? "\x1b[1;30;43m" : "\x1b[30;47m";
+        return line.replace(hiRe, (m) => (m ? `${ansi}${m}\x1b[0m` : m));
+      };
+
       let idx = 0;
+      let viewStart = 0;
       let remainingBudget = pageSize;
       let lastShownCount = 0;
+      let shouldRender = true;
 
-      while (idx < lines.length || (cmdName === "less" && canToggleYaml && lines.length > 0)) {
-        if (idx < lines.length) {
-          const end = Math.min(lines.length, idx + remainingBudget);
-          const slice = lines.slice(idx, end);
-          lastShownCount = slice.length;
-          ctx.writeOut(slice.join("\n") + (end < lines.length || endedWithNewline ? "\n" : ""));
-          idx = end;
-        } else {
-          lastShownCount = 0;
+      while (true) {
+        if (shouldRender) {
+          if (idx < lines.length) {
+            const end = Math.min(lines.length, idx + remainingBudget);
+            const slice = lines.slice(idx, end).map((line, off) => highlightLine(line, idx + off));
+            lastShownCount = slice.length;
+            viewStart = Math.max(0, end - pageSize);
+            ctx.writeOut(slice.join("\n") + (end < lines.length || endedWithNewline ? "\n" : ""));
+            idx = end;
+          } else {
+            lastShownCount = 0;
+          }
         }
+        shouldRender = false;
 
         const atEnd = idx >= lines.length;
-        if (atEnd && !(cmdName === "less" && canToggleYaml)) {
+        if (atEnd && !(cmdName === "less" && (canToggleYaml || searchRegex !== null))) {
           break;
         }
 
         const modeLabel = canToggleYaml ? ` [${viewMode.toUpperCase()}]` : "";
-        const toggleHint = canToggleYaml
-          ? `/y=${viewMode === "json" ? "YAML" : "JSON"}`
-          : "";
+        const matchBadge =
+          searchRegex && matchLines.length > 0 && activeMatchCursor >= 0
+            ? ` [${activeMatchCursor + 1}/${matchLines.length}]`
+            : "";
+        const toggleHint = canToggleYaml ? `/y=${viewMode === "json" ? "YAML" : "JSON"}` : "";
+        const searchHint = searchRegex ? "//n/N" : "//";
+        const noticePrefix = statusNotice ? `${statusNotice} | ` : "";
         const promptLabel = atEnd
-          ? `-- ${labelTitle}${modeLabel} (END) -- [b${toggleHint}/q]`
-          : `-- ${labelTitle}${modeLabel} (${Math.round((idx / Math.max(1, lines.length)) * 100)}%) -- [Space/Enter/b${toggleHint}/q]`;
+          ? `-- ${noticePrefix}${labelTitle}${modeLabel}${matchBadge} (END) -- [b${toggleHint}${searchHint}/q]`
+          : `-- ${noticePrefix}${labelTitle}${modeLabel}${matchBadge} (${Math.round((idx / Math.max(1, lines.length)) * 100)}%) -- [Space/Enter/b${toggleHint}${searchHint}/q]`;
+        statusNotice = "";
 
         const action = await ctx.session.pageStep(promptLabel, ctx.signal);
         if (action === "quit" || action === null) break;
+
         if (action === "toggle-yaml" && canToggleYaml) {
           viewMode = viewMode === "json" ? "yaml" : "json";
           ({ lines, endedWithNewline } = splitRendered(renderModeText()));
+          recomputeMatches();
+          if (matchLines.length > 0) activeMatchCursor = 0;
           if (!ctx.session.clearScreen()) {
             ctx.writeOut(`\n--- [${viewMode.toUpperCase()}] ---\n`);
           }
           idx = 0;
           remainingBudget = pageSize;
+          shouldRender = true;
           continue;
         }
+
+        if (typeof action === "object" && action.type === "search") {
+          const pat = action.pattern || lastSearchPattern;
+          if (!pat) {
+            statusNotice = "No previous pattern";
+            continue;
+          }
+          try {
+            searchRegex = new RegExp(pat, searchIgnoreCase ? "gi" : "g");
+            lastSearchPattern = pat;
+          } catch (err) {
+            statusNotice = `Invalid regex: ${err instanceof Error ? err.message : String(err)}`;
+            continue;
+          }
+          recomputeMatches();
+          if (matchLines.length === 0) {
+            statusNotice = `Pattern not found: ${pat}`;
+            continue;
+          }
+          const firstAfter = matchLines.findIndex((ln) => ln >= viewStart);
+          activeMatchCursor = firstAfter !== -1 ? firstAfter : 0;
+          const jumpLine = matchLines[activeMatchCursor];
+          if (!ctx.session.clearScreen()) {
+            ctx.writeOut(`\n--- [match ${activeMatchCursor + 1}/${matchLines.length}: /${pat}/] ---\n`);
+          }
+          idx = Math.max(0, jumpLine - Math.min(2, Math.floor(pageSize / 4)));
+          remainingBudget = pageSize;
+          shouldRender = true;
+          continue;
+        }
+
+        if (action === "next-match" || action === "prev-match") {
+          if (!searchRegex || matchLines.length === 0) {
+            statusNotice = searchRegex ? "Pattern not found" : "No previous search";
+            continue;
+          }
+          activeMatchCursor =
+            action === "next-match"
+              ? (activeMatchCursor + 1) % matchLines.length
+              : (activeMatchCursor - 1 + matchLines.length) % matchLines.length;
+          const jumpLine = matchLines[activeMatchCursor];
+          if (!ctx.session.clearScreen()) {
+            ctx.writeOut(`\n--- [match ${activeMatchCursor + 1}/${matchLines.length}] ---\n`);
+          }
+          idx = Math.max(0, jumpLine - Math.min(2, Math.floor(pageSize / 4)));
+          remainingBudget = pageSize;
+          shouldRender = true;
+          continue;
+        }
+
         if (atEnd && (action === "page" || action === "line")) {
           break;
         }
         if (action === "line") {
           remainingBudget = 1;
+          shouldRender = true;
         } else if (action === "back") {
           idx = Math.max(0, idx - lastShownCount - pageSize);
           remainingBudget = pageSize;
+          shouldRender = true;
         } else {
           remainingBudget = pageSize;
+          shouldRender = true;
         }
       }
 
@@ -2779,63 +2607,8 @@ async function executeCopyCommand(
   map.set("more", createPagerHandler("more"));
   map.set("less", createPagerHandler("less"));
 
-  map.set("json", async (args, ctx) => {
-    const parsed = parsePosixFlags(args, {
-      "raw|r": false,
-      "compact|c": false
-    });
-    if (parsed.errors.length > 0) {
-      ctx.writeErr(`json: ${parsed.errors.join("; ")}\n`);
-      return 2;
-    }
-
-    const rawMode = Boolean(parsed.flags.raw);
-    const compact = Boolean(parsed.flags.compact);
-
-    let pathQuery = ".";
-    let fileArgs = [...parsed.operands];
-    if (fileArgs.length > 0 && fileArgs[0].startsWith(".")) {
-      pathQuery = fileArgs[0];
-      fileArgs = fileArgs.slice(1);
-    }
-    const targets = fileArgs.length > 0 ? fileArgs : ["-"];
-
-    let exitCode = 0;
-    for (const target of targets) {
-      let text: string;
-      if (target === "-") {
-        text = ctx.stdin;
-      } else {
-        try {
-          const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
-          const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
-          text = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
-        } catch (err) {
-          ctx.writeErr(`json: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
-          exitCode = 1;
-          continue;
-        }
-      }
-
-      try {
-        const root = JSON.parse(text);
-        const val = evaluateJsonPath(root, pathQuery);
-        if (rawMode && (typeof val !== "object" || val === null)) {
-          const outStr = val === null ? "null" : String(val);
-          ctx.writeOut(outStr.endsWith("\n") ? outStr : `${outStr}\n`);
-        } else {
-          ctx.writeOut((compact ? JSON.stringify(val) : JSON.stringify(val, null, 2)) + "\n");
-        }
-      } catch (err) {
-        ctx.writeErr(
-          `json: ${target}: ${err instanceof Error ? err.message : String(err)}\n`
-        );
-        exitCode = 1;
-      }
-    }
-
-    return exitCode;
-  });
+  map.set("json", createJsonHandler());
+  map.set("patch", createPatchHandler());
 
   map.set("yaml", async (args, ctx) => {
     const parsed = parsePosixFlags(args, { "json|j": false });
@@ -2973,6 +2746,7 @@ async function executeCopyCommand(
       "Navigation & Listing:",
       "  pwd                      Print current working directory",
       "  cd [-o] [dir|-|~|~u]   Change directory (-o jumps to owner's /home/<creator>)",
+      "  pushd / popd / dirs      Manage directory stack",
       "  ls [-la1hitSrTvNUd] [-O c] List entries (-U array order, -N literal, -s/-w)",
       "  tree [-L n] [-da] [p...] Render directory tree",
       "  find [p...] [-name|-type] Search files and directories",
@@ -2980,16 +2754,21 @@ async function executeCopyCommand(
       "  which <cmd...>           Locate commands in $PATH (/bin)",
       "  man <cmd>                Show manual page for a command",
       "",
-      "Inspect, Pipeline & Paging:",
+      "Inspect, Pipeline & Live Watch:",
       "  cat [-n] [file...]       Print file contents or stdin",
-      "  json [-rc] [.path] [f]   Pretty-print or query JSON (-r raw scalar)",
+      "  json [-rcis] [q] [f...]  Query, project/filter, or atomically update JSON (-i -s)",
+      "  patch [-fn] [f...] [obj] Deep-merge JSON updates in one writeFile",
       "  yaml [-j] [file...]      Convert JSON <-> YAML (-j outputs JSON)",
-      "  head / tail [-n N] [f]   Print first or last N lines",
+      "  head / tail [-nf] [-s N] Print first/last lines or follow live updates (-f)",
+      "  watch [-n S] [-td] <cmd> Run command periodically (default 3s) with cache invalidation",
       "  grep [-inrRvlc] pat [p]  Search text patterns",
+      "  sed [-inE] [-e s] [f...] Stream edit with rate-limited in-place updates",
+      "  xargs [-I r] [-nP] <cmd> Build and execute commands from stdin",
       "  wc [-lwc] [file...]      Count lines, words, and bytes",
-      "  diff [-u] <a...> <b>     Show line-by-line unified diff",
-      "  hexdump / hd [-Cns] [f]  Canonical hex + ASCII dump (binary-safe)",
-      "  more / less [-y] [f...]  Paginate output (Space/Enter/b/y=YAML/q)",
+      "  diff [-urq] <p1> <p2>    Show unified diff (supports recursive -r on j:* trees)",
+      "  hexdump / hd [-Cuns] [f] Hex + ASCII or Unicode code-point (-u) dump",
+      "  zw [-dsqx] [file...]     Inspect or strip invisible/zero-width/VS Unicode carriers",
+      "  more / less [-yi] [f...] Paginate output (Space/b/y=YAML/\/pat/n/N/q)",
       "",
       "Edit, Aliases & Archives:",
       "  touch / mkdir [-p] / rmdir / cp [-rR] / scp [-rR] / mv / rm [-fi] / edit [-y] / nano [-y]",

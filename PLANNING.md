@@ -211,15 +211,15 @@ Windows Explorer, WebDAV (`<D:collection/>`), and Windows NT (`FILE_ATTRIBUTE_DI
 
 ---
 
-### Session 5.5: Relative JSON-Tree Operations, Batch Refactor Tools & Live Modal UX
+### Session 5.5: Relative JSON-Tree Operations, Batch Refactor Tools & Live Modal UX (`[Done]`)
 *Goal: Deepen `j:*` relative-path ergonomics, add rate-limited batch refactor & inspection utilities, and polish interactive pager/editor workflows before desktop WebDAV mounting.*
 
-- [ ] **Milestone 5.5.1 (5.5a): Relative `j:*` Operations & Batch Shell Utilities (`@schemanix/core` & `@schemanix/shell`)**
+- [x] **Milestone 5.5.1 (5.5a): Relative `j:*` Operations & Batch Shell Utilities (`@schemanix/core` & `@schemanix/shell`)**
   - Support self-cloning and self-renaming from inside a `j:*` working directory (`cp . ../'Clone Title'`, `mv . ../'New Title'` with automatic `$PWD` re-sync).
   - Add multi-field atomic JSON mutation (`json -s .field=val -i .` / `patch`) so multiple fields on `.` or sibling cards commit in a single driver `writeFile`.
   - Extend `/bin/json` path evaluation with array projection and filtering (`json '.[].title' ..`, `json 'select(.isPinned)' storyCards`).
   - Add `pushd` / `popd` directory stack, recursive `diff -r` across `j:*` trees and mounts, rate-limited `sed -i` + `xargs`, and domain-neutral `/bin/zw` (`hd -u` Unicode / variation-selector carrier inspector).
-- [ ] **Milestone 5.5.2 (5.5b): Pager Search, Live Watch & Editor Diff Polish (`@schemanix/shell` & `@schemanix/web`)**
+- [x] **Milestone 5.5.2 (5.5b): Pager Search, Live Watch & Editor Diff Polish (`@schemanix/shell` & `@schemanix/web`)**
   - Add `/pattern` regex search (`n` / `N` navigation + match highlighting) inside `less`/`more` alongside the `y` JSON ⇄ YAML toggle.
   - Add `Alt+D` pre-save unified diff preview in the browser `nano`/`edit` modal before `Ctrl+S` commits.
   - Add `watch` and `tail -f` with `AbortSignal` (`Ctrl+C`) and per-tick VFS path cache invalidation for live inspection of `actionWindow` and `gameState` during gameplay; bump userscript to `v0.5.0`.

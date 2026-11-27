@@ -7,7 +7,7 @@ export * from "./readline.js";
 export * from "./modal.js";
 export * from "./aid-bridge.js";
 
-export const SCHEMANIX_WEB_VERSION = "0.4.0";
+export const SCHEMANIX_WEB_VERSION = "0.5.0";
 export const DEFAULT_TOGGLE_HOTKEY = "Alt+Ctrl+`";
 
 export interface SchemanixWebConfig {

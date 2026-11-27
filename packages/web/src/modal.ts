@@ -1,4 +1,4 @@
-import type { EditorOpenOptions } from "@schemanix/shell";
+import { computeDiffOps, type EditorOpenOptions } from "@schemanix/shell";
 import { DEFAULT_TOGGLE_HOTKEY } from "./index.js";
 import type { XtermReadlineController } from "./readline.js";
 import {
@@ -6,6 +6,41 @@ import {
   SCHEMANIX_MODAL_ROOT_CLASS,
   buildScopedSchemanixCss
 } from "./styles.js";
+
+export interface EditorDiffLine {
+  kind: "hdr" | "hunk" | "add" | "del" | "ctx" | "empty";
+  text: string;
+}
+
+/**
+ * Computes structured unified diff lines for the modal `Alt+D` pre-save preview.
+ */
+export function computeUnifiedDiffLines(
+  before: string,
+  after: string,
+  label = "file"
+): EditorDiffLine[] {
+  if (before === after) {
+    return [
+      { kind: "hdr", text: `--- a/${label}` },
+      { kind: "hdr", text: `+++ b/${label}` },
+      { kind: "empty", text: "(No changes)" }
+    ];
+  }
+  const { aCount, bCount, ops } = computeDiffOps(before, after);
+  const lines: EditorDiffLine[] = [
+    { kind: "hdr", text: `--- a/${label}` },
+    { kind: "hdr", text: `+++ b/${label}` },
+    { kind: "hunk", text: `@@ -1,${aCount} +1,${bCount} @@` }
+  ];
+  for (const op of ops) {
+    lines.push({
+      kind: op.type === "-" ? "del" : op.type === "+" ? "add" : "ctx",
+      text: `${op.type}${op.line}`
+    });
+  }
+  return lines;
+}
 
 export interface ParsedHotkey {
   alt: boolean;
@@ -110,10 +145,15 @@ export class SchemanixModalHost {
   private terminalHostEl: HTMLElement | null = null;
   private editorOverlayEl: HTMLElement | null = null;
   private editorPathEl: HTMLElement | null = null;
+  private editorDiffBtnEl: HTMLButtonElement | null = null;
   private editorFmtBtnEl: HTMLButtonElement | null = null;
   private editorStatusEl: HTMLElement | null = null;
   private editorTextareaEl: HTMLTextAreaElement | null = null;
+  private editorDiffEl: HTMLElement | null = null;
   private activeEditorFormat: "json" | "yaml" | "raw" = "raw";
+  private originalEditorFormat: "json" | "yaml" | "raw" = "raw";
+  private originalEditorContent = "";
+  private diffPreviewOpen = false;
   private activeEditorPath = "";
   private activeEditorOptions: EditorOpenOptions | undefined;
   private resizeObserver: ResizeObserver | null = null;
@@ -252,9 +292,11 @@ export class SchemanixModalHost {
     this.terminalHostEl = null;
     this.editorOverlayEl = null;
     this.editorPathEl = null;
+    this.editorDiffBtnEl = null;
     this.editorFmtBtnEl = null;
     this.editorStatusEl = null;
     this.editorTextareaEl = null;
+    this.editorDiffEl = null;
     this.mountingPromise = null;
     this.visible = false;
   }
@@ -398,6 +440,11 @@ export class SchemanixModalHost {
       const editorBtns = document.createElement("div");
       editorBtns.className = "schemanix-controls";
 
+      const diffBtn = document.createElement("button");
+      diffBtn.type = "button";
+      diffBtn.className = "schemanix-btn";
+      diffBtn.textContent = "Diff (Alt+D)";
+
       const fmtToggleBtn = document.createElement("button");
       fmtToggleBtn.type = "button";
       fmtToggleBtn.className = "schemanix-btn schemanix-hidden";
@@ -413,7 +460,7 @@ export class SchemanixModalHost {
       cancelBtn.className = "schemanix-btn schemanix-btn-close";
       cancelBtn.textContent = "Cancel (Esc)";
 
-      editorBtns.append(fmtToggleBtn, saveBtn, cancelBtn);
+      editorBtns.append(diffBtn, fmtToggleBtn, saveBtn, cancelBtn);
       editorBar.append(editorPath, editorBtns);
 
       const editorStatus = document.createElement("div");
@@ -423,6 +470,13 @@ export class SchemanixModalHost {
       editorTextarea.className = "schemanix-editor-textarea";
       editorTextarea.spellcheck = false;
 
+      const editorDiff = document.createElement("pre");
+      editorDiff.className = "schemanix-editor-diff schemanix-hidden";
+      editorDiff.tabIndex = 0;
+
+      diffBtn.addEventListener("click", () => {
+        this.toggleDiffPreview();
+      });
       fmtToggleBtn.addEventListener("click", () => {
         this.toggleEditorFormat();
       });
@@ -435,10 +489,18 @@ export class SchemanixModalHost {
       editorTextarea.addEventListener("input", () => {
         this.setEditorError(null);
       });
-      editorTextarea.addEventListener("keydown", (e) => {
+      editorOverlay.addEventListener("keydown", (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
           e.preventDefault();
           this.commitEditorSave();
+        } else if (
+          e.altKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          (e.key.toLowerCase() === "d" || e.code === "KeyD")
+        ) {
+          e.preventDefault();
+          this.toggleDiffPreview();
         } else if (
           e.altKey &&
           !e.ctrlKey &&
@@ -447,15 +509,22 @@ export class SchemanixModalHost {
         ) {
           if (this.activeEditorOptions?.canToggleYaml && this.activeEditorOptions.convertFormat) {
             e.preventDefault();
+            if (this.diffPreviewOpen) {
+              this.setDiffPreview(false);
+            }
             this.toggleEditorFormat();
           }
         } else if (e.key === "Escape") {
           e.preventDefault();
-          this.closeEditorOverlay(null);
+          if (this.diffPreviewOpen) {
+            this.setDiffPreview(false);
+          } else {
+            this.closeEditorOverlay(null);
+          }
         }
       });
 
-      editorOverlay.append(editorBar, editorStatus, editorTextarea);
+      editorOverlay.append(editorBar, editorStatus, editorTextarea, editorDiff);
       body.append(termHost, editorOverlay, resizeGrip);
       root.append(header, body);
       document.body.appendChild(root);
@@ -492,9 +561,11 @@ export class SchemanixModalHost {
       this.terminalHostEl = termHost;
       this.editorOverlayEl = editorOverlay;
       this.editorPathEl = editorPath;
+      this.editorDiffBtnEl = diffBtn;
       this.editorFmtBtnEl = fmtToggleBtn;
       this.editorStatusEl = editorStatus;
       this.editorTextareaEl = editorTextarea;
+      this.editorDiffEl = editorDiff;
       this.xtermInstance = terminal;
       this.fitAddon = fitAddon;
 
@@ -649,13 +720,83 @@ export class SchemanixModalHost {
     }
   }
 
+  get isDiffPreviewOpen(): boolean {
+    return this.diffPreviewOpen;
+  }
+
+  private getBeforeContentInActiveFormat(): string {
+    if (
+      this.originalEditorFormat !== this.activeEditorFormat &&
+      (this.originalEditorFormat === "json" || this.originalEditorFormat === "yaml") &&
+      (this.activeEditorFormat === "json" || this.activeEditorFormat === "yaml") &&
+      this.activeEditorOptions?.convertFormat
+    ) {
+      try {
+        return this.activeEditorOptions.convertFormat(
+          this.originalEditorContent,
+          this.originalEditorFormat,
+          this.activeEditorFormat
+        );
+      } catch {
+        return this.originalEditorContent;
+      }
+    }
+    return this.originalEditorContent;
+  }
+
+  getDiffPreviewLines(): EditorDiffLine[] {
+    if (!this.editorTextareaEl) return [];
+    const before = this.getBeforeContentInActiveFormat();
+    const after = this.editorTextareaEl.value;
+    const fmtSuffix =
+      this.activeEditorOptions?.canToggleYaml && this.activeEditorFormat !== "raw"
+        ? ` [${this.activeEditorFormat.toUpperCase()}]`
+        : "";
+    return computeUnifiedDiffLines(before, after, `${this.activeEditorPath}${fmtSuffix}`);
+  }
+
+  private setDiffPreview(open: boolean): void {
+    if (!this.editorTextareaEl || !this.editorDiffEl) return;
+    this.diffPreviewOpen = open;
+    if (open) {
+      const diffLines = this.getDiffPreviewLines();
+      this.editorDiffEl.replaceChildren();
+      for (const line of diffLines) {
+        const row = document.createElement("div");
+        row.className = `schemanix-diff-${line.kind}`;
+        row.textContent = line.text;
+        this.editorDiffEl.appendChild(row);
+      }
+      this.editorTextareaEl.classList.add("schemanix-hidden");
+      this.editorDiffEl.classList.remove("schemanix-hidden");
+      this.editorDiffEl.focus();
+    } else {
+      this.editorDiffEl.classList.add("schemanix-hidden");
+      this.editorTextareaEl.classList.remove("schemanix-hidden");
+      this.editorTextareaEl.focus();
+    }
+    this.updateEditorChrome();
+  }
+
+  toggleDiffPreview(): boolean {
+    if (!this.pendingEditorResolve || !this.editorTextareaEl || !this.editorDiffEl) {
+      return false;
+    }
+    this.setDiffPreview(!this.diffPreviewOpen);
+    return true;
+  }
+
   private updateEditorChrome(): void {
     if (this.editorPathEl) {
       const modeTag =
         this.activeEditorOptions?.canToggleYaml && this.activeEditorFormat !== "raw"
           ? ` [${this.activeEditorFormat.toUpperCase()}]`
           : "";
-      this.editorPathEl.textContent = `Editing${modeTag}: ${this.activeEditorPath}`;
+      const diffTag = this.diffPreviewOpen ? " [DIFF]" : "";
+      this.editorPathEl.textContent = `Editing${modeTag}${diffTag}: ${this.activeEditorPath}`;
+    }
+    if (this.editorDiffBtnEl) {
+      this.editorDiffBtnEl.textContent = this.diffPreviewOpen ? "Edit (Alt+D)" : "Diff (Alt+D)";
     }
     if (this.editorFmtBtnEl) {
       const showToggle = Boolean(
@@ -724,7 +865,17 @@ export class SchemanixModalHost {
     this.pendingEditorResolve = null;
     this.activeEditorOptions = undefined;
     this.activeEditorFormat = "raw";
+    this.originalEditorFormat = "raw";
+    this.originalEditorContent = "";
+    this.diffPreviewOpen = false;
     this.setEditorError(null);
+    if (this.editorDiffEl) {
+      this.editorDiffEl.classList.add("schemanix-hidden");
+      this.editorDiffEl.replaceChildren();
+    }
+    if (this.editorTextareaEl) {
+      this.editorTextareaEl.classList.remove("schemanix-hidden");
+    }
     if (this.editorOverlayEl) {
       this.editorOverlayEl.classList.add("schemanix-hidden");
     }
@@ -763,6 +914,13 @@ export class SchemanixModalHost {
       this.activeEditorPath = filePath;
       this.activeEditorOptions = options;
       this.activeEditorFormat = options?.initialFormat ?? "raw";
+      this.originalEditorFormat = this.activeEditorFormat;
+      this.originalEditorContent = initialContent;
+      this.diffPreviewOpen = false;
+      if (this.editorDiffEl) {
+        this.editorDiffEl.classList.add("schemanix-hidden");
+      }
+      this.editorTextareaEl!.classList.remove("schemanix-hidden");
       this.setEditorError(null);
       this.updateEditorChrome();
       this.editorTextareaEl!.value = initialContent;

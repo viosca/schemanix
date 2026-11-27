@@ -448,4 +448,42 @@ describe("@schemanix/core", () => {
       code: "EROFS"
     });
   });
+
+  it("invalidates only the target VFS path (including symlink-resolved alias & driver hook) in invalidatePath", async () => {
+    const driverInvalidated: string[] = [];
+    const rootDriver = new MemoryMockDriver("root");
+    rootDriver.addFile("/adventures/adv1/actionWindow", '[{"id":"a1"}]');
+    rootDriver.addFile("/adventures/adv1/memory", "Stay sharp.");
+    rootDriver.addFile("/unrelated/other.txt", "keep cached");
+    rootDriver.addSymlink("/adventures/active", "/adventures/adv1");
+    (rootDriver as SchemanixDriver).invalidatePath = (p: string) => {
+      driverInvalidated.push(p);
+    };
+
+    const vfs = new SchemanixVFS({ cacheTtlMs: 60_000, disableRateLimiting: true });
+    vfs.mount("/", rootDriver);
+
+    await vfs.stat("/adventures/active/actionWindow");
+    await vfs.stat("/adventures/adv1/actionWindow");
+    await vfs.stat("/unrelated/other.txt");
+    expect(vfs.cache.getStat("/adventures/active/actionWindow")).toBeDefined();
+    expect(vfs.cache.getStat("/adventures/adv1/actionWindow")).toBeDefined();
+    expect(vfs.cache.getStat("/unrelated/other.txt")).toBeDefined();
+
+    // Target path invalidation drops only target + its symlink-resolved target and notifies driver
+    vfs.invalidatePath("/adventures/active/actionWindow");
+    expect(vfs.cache.getStat("/adventures/active/actionWindow")).toBeUndefined();
+    expect(vfs.cache.getStat("/adventures/adv1/actionWindow")).toBeUndefined();
+    expect(vfs.cache.getStat("/unrelated/other.txt")).toBeDefined();
+    expect(driverInvalidated).toEqual([
+      "/adventures/active/actionWindow",
+      "/adventures/adv1/actionWindow"
+    ]);
+
+    // Renaming a symlink target clears cached symlinks pointing to it
+    await vfs.readlink("/adventures/active");
+    expect(vfs.cache.getLink("/adventures/active")).toBe("/adventures/adv1");
+    await vfs.rename("/adventures/adv1", "/adventures/adv1_renamed");
+    expect(vfs.cache.getLink("/adventures/active")).toBeUndefined();
+  });
 });

@@ -1,6 +1,6 @@
 {
   "name": "@schemanix/driver-aid",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "AI Dungeon GraphQL schema driver and Story Card YAML serializer for Schemanix",
   "type": "module",
   "main": "./dist/index.js",

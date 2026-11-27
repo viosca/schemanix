@@ -269,6 +269,50 @@ export class SchemanixVFS implements SchemanixFileSystem {
     return [...this.mounts];
   }
 
+  private resolveCachedSymlinkPrefix(virtualPath: string): string | null {
+    const segments = splitPath(virtualPath);
+    let current = "";
+    for (let i = 0; i < segments.length; i++) {
+      current = `${current}/${segments[i]}`;
+      const cachedTarget = this.cache.getLink(current);
+      if (cachedTarget !== undefined) {
+        const base = cachedTarget.startsWith("/")
+          ? normalizePath(cachedTarget)
+          : joinPath(dirname(current), cachedTarget);
+        const rest = segments.slice(i + 1);
+        return rest.length > 0 ? joinPath(base, ...rest) : base;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Invalidates cached metadata for `path` (and its mounted driver entry, if supported)
+   * without clearing unrelated cached VFS paths.
+   */
+  invalidatePath(path: string): void {
+    const norm = normalizePath(path);
+    const aliasTarget = this.resolveCachedSymlinkPrefix(norm);
+    this.cache.invalidatePath(norm);
+
+    if (aliasTarget && aliasTarget !== norm) {
+      this.cache.invalidatePath(aliasTarget);
+    }
+
+    const mount = this.matchMount(norm);
+    mount?.driver.invalidatePath?.(mount.subPath);
+
+    if (aliasTarget && aliasTarget !== norm) {
+      const aliasMount = this.matchMount(aliasTarget);
+      if (
+        aliasMount &&
+        (aliasMount.driver !== mount?.driver || aliasMount.subPath !== mount?.subPath)
+      ) {
+        aliasMount.driver.invalidatePath?.(aliasMount.subPath);
+      }
+    }
+  }
+
   private matchMount(virtualPath: string): ResolvedMount | null {
     const norm = normalizePath(virtualPath);
     for (const m of this.mounts) {
@@ -1004,6 +1048,9 @@ export class SchemanixVFS implements SchemanixFileSystem {
     if (leafName === "title" || leafName === "type" || leafName === "isPinned") {
       this.cache.invalidatePath(dirname(dirname(normalizePath(path))));
       this.cache.invalidatePath(dirname(dirname(resolved.virtualPath)));
+      if (leafName === "title") {
+        this.cache.invalidateSymlinksTo(dirname(resolved.virtualPath));
+      }
     }
   }
 
@@ -1044,6 +1091,7 @@ export class SchemanixVFS implements SchemanixFileSystem {
     this.cache.invalidatePath(newPath);
     this.cache.invalidatePath(from.virtualPath);
     this.cache.invalidatePath(to.virtualPath);
+    this.cache.invalidateSymlinksTo(from.virtualPath);
   }
 
   async unlink(path: string, signal?: AbortSignal): Promise<void> {

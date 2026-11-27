@@ -373,7 +373,7 @@ function getStoryCardFieldValue(
     case "id":
       return { value: String(card.id), readOnly: true };
     case "updatedAt":
-      return { value: card.updatedAt ?? "", readOnly: true };
+      return { value: card.updatedAt ?? "null", readOnly: true };
     case "title":
       return { value: card.title ?? "", readOnly: false };
     case "type":
@@ -400,7 +400,7 @@ function getStoryCardFieldValue(
     case "useForCharacterCreation":
       return { value: String(Boolean(card.useForCharacterCreation)), readOnly: false };
     case "factionName":
-      return { value: card.factionName ?? "", readOnly: false };
+      return { value: card.factionName ?? "null", readOnly: false };
     default:
       return null;
   }
@@ -497,6 +497,137 @@ export class AidDriver implements SchemanixDriver {
 
   getActiveAdventureShortId(): string | undefined {
     return this.getActiveAdventureShortIdFn?.() || this.activeAdventureShortId || undefined;
+  }
+
+  /**
+   * Synchronously invalidates only cached records matching `path` so live polling (`watch`, `tail -f`)
+   * observes fresh backend state without flushing unrelated cached entries.
+   */
+  invalidatePath(path: string): void {
+    const norm = normalizePath(path);
+    const segments = splitPath(norm);
+    if (segments.length === 0) return;
+
+    const findCachedShortId = (items: ReadonlyArray<AidSearchItem> | undefined, seg: string): string => {
+      if (items && items.length > 0) {
+        return this.resolveShortIdFromItems(items, seg);
+      }
+      return extractShortIdFromSegment(seg);
+    };
+
+    if (segments[0] === "home") {
+      if (segments.length === 1) return;
+      const userSeg = segments[1];
+      const selfUser = this.userCache?.value?.username;
+      const isSelf = selfUser ? userSeg.toLowerCase() === selfUser.toLowerCase() : true;
+
+      if (segments.length === 2 || (segments.length === 3 && (segments[2] === "profile" || segments[2] === "settings"))) {
+        if (isSelf) {
+          this.userCache = undefined;
+        }
+        this.publicUserCache.delete(userSeg.toLowerCase());
+        return;
+      }
+
+      const area = segments[2];
+      if (area === "trash") {
+        if (segments[3] === "adventures") {
+          if (segments.length <= 4) {
+            this.adventuresTrashCache = undefined;
+          } else {
+            const sid = findCachedShortId(this.adventuresTrashCache?.value, segments[4]);
+            if (sid) this.invalidateAdventure(sid);
+          }
+        } else if (segments[3] === "scenarios") {
+          if (segments.length <= 4) {
+            this.scenariosTrashCache = undefined;
+          } else {
+            const sid = findCachedShortId(this.scenariosTrashCache?.value, segments[4]);
+            if (sid) this.invalidateScenario(sid);
+          }
+        }
+        return;
+      }
+
+      if (area === "adventures" || area === "scenarios") {
+        const isScenario = area === "scenarios";
+        if (segments.length === 3) {
+          if (isSelf) {
+            if (isScenario) this.scenariosCache = undefined;
+            else this.adventuresCache = undefined;
+          } else {
+            this.creatorCatalogCache.delete(`${userSeg.toLowerCase()}:${isScenario ? "scenario" : "adventure"}`);
+          }
+          return;
+        }
+
+        const sub = segments[3];
+        if (!isScenario && sub === "active") {
+          const activeSid =
+            this.getActiveAdventureShortId() ?? this.userCache?.value?.continueAdventure?.shortId;
+          if (activeSid) {
+            this.invalidateAdventure(activeSid);
+          }
+          return;
+        }
+
+        if (sub === "trash") {
+          if (segments.length === 4) {
+            if (isScenario) this.scenariosTrashCache = undefined;
+            else this.adventuresTrashCache = undefined;
+          } else {
+            const trashItems = isScenario ? this.scenariosTrashCache?.value : this.adventuresTrashCache?.value;
+            const sid = findCachedShortId(trashItems, segments[4]);
+            if (sid) {
+              if (isScenario) this.invalidateScenario(sid);
+              else this.invalidateAdventure(sid);
+            }
+          }
+          return;
+        }
+
+        const targetSeg = sub === "by-tag" ? segments[5] : sub;
+        if (!targetSeg) return;
+        const catalog = isSelf
+          ? (isScenario ? this.scenariosCache?.value : this.adventuresCache?.value)
+          : this.creatorCatalogCache.get(`${userSeg.toLowerCase()}:${isScenario ? "scenario" : "adventure"}`)?.value;
+        const sid = findCachedShortId(catalog, targetSeg);
+        if (sid) {
+          if (isScenario) this.invalidateScenario(sid);
+          else this.invalidateAdventure(sid);
+        }
+        return;
+      }
+      return;
+    }
+
+    if (segments[0] === "search") {
+      if (segments[1] === "by-id" && segments[2]) {
+        this.invalidateAdventure(segments[2]);
+        this.invalidateScenario(segments[2]);
+        return;
+      }
+      if (segments[1] === "scenarios" && segments[2]) {
+        const lane = segments[2];
+        if (lane === "popular" || lane === "trending" || lane === "newest") {
+          const key = `lane:${lane}`;
+          if (segments.length === 3) {
+            this.searchLaneCache.delete(key);
+          } else if (segments[3]) {
+            const sid = findCachedShortId(this.searchLaneCache.get(key)?.value, segments[3]);
+            if (sid) this.invalidateScenario(sid);
+          }
+        } else if ((lane === "by-tag" || lane === "query") && segments[3]) {
+          const key = `${lane === "by-tag" ? "tag" : "query"}:${segments[3]}`;
+          if (segments.length === 4) {
+            this.searchLaneCache.delete(key);
+          } else if (segments[4]) {
+            const sid = findCachedShortId(this.searchLaneCache.get(key)?.value, segments[4]);
+            if (sid) this.invalidateScenario(sid);
+          }
+        }
+      }
+    }
   }
 
   private emitMutation(
