@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "@schemanix/core": "*",
-    "aid-getopt": "file:../../../aid-getopt",
+    "aid-getopt": "*",
     "js-yaml": "^4.1.0",
     "picomatch": "^4.0.7",
     "unbash": "^6.0.5"

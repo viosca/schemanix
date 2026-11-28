@@ -1,0 +1,8 @@
+[submodule "submodules/aid-connector"]
+	path = submodules/aid-connector
+	url = https://github.com/viosca/aid-connector.git
+	branch = main
+[submodule "submodules/aid-getopt"]
+	path = submodules/aid-getopt
+	url = https://github.com/viosca/aid-getopt.git
+	branch = main

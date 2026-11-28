@@ -10,6 +10,9 @@ const USERSCRIPT_BANNER = `// ==UserScript==
 // @grant        unsafeWindow
 // @grant        GM_registerMenuCommand
 // @license      MIT
+// @namespace    https://github.com/viosca/schemanix
+// @downloadURL  https://github.com/viosca/schemanix/raw/main/dist/schemanix.user.js
+// @updateURL    https://github.com/viosca/schemanix/raw/main/dist/schemanix.user.js
 // @run-at       document-idle
 // ==/UserScript==
 `;

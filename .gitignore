@@ -3,7 +3,7 @@ node_modules/
 .npm/
 
 # Build and dist
-dist/
+packages/*/dist/
 build/
 *.tsbuildinfo
 

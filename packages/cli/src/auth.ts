@@ -8,8 +8,11 @@ export function loadCliEnv(cwd = process.cwd()): void {
   const candidates = [
     path.resolve(cwd, ".env"),
     path.join(os.homedir(), ".config", "schemanix", ".env"),
+    path.resolve(cwd, "submodules", "aid-connector", ".env"),
+    path.resolve(moduleDir, "..", "..", "..", "submodules", "aid-connector", ".env"),
     path.resolve(cwd, "..", "aid-connector", ".env"),
-    path.resolve(moduleDir, "..", "..", "..", "aid-connector", ".env")
+    path.resolve(moduleDir, "..", "..", "..", "aid-connector", ".env"),
+    path.resolve(moduleDir, "..", "..", "..", "..", "aid-connector", ".env")
   ];
 
   config.loadEnvFromPaths?.(candidates);

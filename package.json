@@ -5,7 +5,8 @@
   "description": "Schema-Native Virtual Operating System & POSIX Filesystem over Graph APIs",
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "submodules/*"
   ],
   "engines": {
     "node": ">=20.0.0"

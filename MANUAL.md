@@ -41,12 +41,13 @@ The browser terminal runs directly inside AI Dungeon (`play.aidungeon.com`) over
 1. Download the **Tampermonkey** extension for your browser from [tampermonkey.net](https://www.tampermonkey.net/) (Chrome, Edge, Brave, Opera, or Firefox).
 2. **Chrome / Edge / Chromium (Manifest V3 note)**: Open `chrome://extensions` (or `edge://extensions`), open **Details** on Tampermonkey, and enable **Allow User Scripts** (or Developer Mode if prompted) so the browser permits local/userscript execution.
 
-### Step 2: Build & Install `schemanix.user.js` (Required)
-1. Build the workspace (`npm install` then `npm run build` in `c:\git\schemanix`). This outputs the self-contained bundle at `packages/web/dist/schemanix.user.js` (built from `packages/web/src/userscript.ts`).
-2. Open the Tampermonkey **Dashboard**:
-   * **Utilities** tab -> **Import from file** -> select `c:\git\schemanix\packages\web\dist\schemanix.user.js` (or drag and drop it onto the Dashboard).
-   * Alternatively, click **+** (*Create a new script*), paste the contents of `packages/web/dist/schemanix.user.js`, and press `Ctrl+S` to save.
-3. Open [play.aidungeon.com](https://play.aidungeon.com) and press **`Alt+Ctrl+\``** (or click **`⌨️ Toggle Schemanix Terminal (Alt+Ctrl+\`)`** in the Tampermonkey extension menu) to open or hide the terminal modal.
+### Step 2: Install `schemanix.user.js` (Required)
+**Option 1 — Prebuilt 1-Click Install (No Node.js / `npm` required):**
+1. Install directly from GitHub via [schemanix.user.js](https://github.com/viosca/schemanix/raw/main/dist/schemanix.user.js) *(Tampermonkey intercepts `.user.js` links and prompts **Install**; it also receives automatic updates via `@updateURL`)*.
+2. Or import the prebuilt [dist/schemanix.user.js](dist/schemanix.user.js) file from a local checkout via Tampermonkey **Dashboard -> Utilities -> Import from file** (or paste it into **+** -> *Create a new script* and press `Ctrl+S`).
+
+**Option 2 — Open in AI Dungeon:**
+* Open [play.aidungeon.com](https://play.aidungeon.com) and press **`Alt+Ctrl+\``** (or click **`⌨️ Toggle Schemanix Terminal (Alt+Ctrl+\`)`** in the Tampermonkey extension menu) to open or hide the terminal modal.
 
 ### Local Development Mode (Run Directly from Git Checkout)
 If you want Tampermonkey to load your local build directly from disk without re-importing after every edit, use the tracked dev loader [packages/web/schemanix.dev.user.js](packages/web/schemanix.dev.user.js):
@@ -72,13 +73,15 @@ If you also install [AID-QoL-Tool](https://github.com/viosca/AID-QoL-Tool) (`AID
 ## 3. Getting Started: Windows `npm` & `npx snx` CLI
 
 ### Prerequisites & Installation
-1. Install **Node.js 20+**.
-2. Clone / open the workspace (`c:\git\schemanix`), install dependencies, and build:
+1. Install **Node.js 20+** and **Git**.
+2. Clone the repository with submodules (`aid-connector` and `aid-getopt`), install dependencies, and build:
    ```powershell
-   cd c:\git\schemanix
+   git clone --recurse-submodules https://github.com/viosca/schemanix.git
+   cd schemanix
    npm install
    npm run build
    ```
+   *(If you already cloned without `--recurse-submodules`, run `git submodule update --init --recursive` before `npm install`.)*
 3. *(Optional)* Make `snx` and `schemanix` available globally from any directory:
    ```powershell
    npm link -w @schemanix/cli
@@ -89,7 +92,7 @@ If you also install [AID-QoL-Tool](https://github.com/viosca/AID-QoL-Tool) (`AID
 `@schemanix/cli` loads credentials automatically from the first `.env` file found in:
 1. `./.env` (current working directory)
 2. `~/.config/schemanix/.env` (`C:\Users\<you>\.config\schemanix\.env`)
-3. `../aid-connector/.env`
+3. `./submodules/aid-connector/.env` or `../aid-connector/.env`
 
 Create `C:\Users\<you>\.config\schemanix\.env` with your Firebase auth token (or pass `--token <jwt>` on the command line).
 

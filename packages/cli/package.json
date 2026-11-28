@@ -19,7 +19,7 @@
     "@schemanix/core": "*",
     "@schemanix/driver-aid": "*",
     "@schemanix/shell": "*",
-    "aid-connector": "file:../../../aid-connector"
+    "aid-connector": "*"
   },
   "scripts": {
     "build": "tsup"

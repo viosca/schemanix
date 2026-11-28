@@ -1,0 +1,69 @@
+name: Auto-Sync and Build Distribution Files
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "packages/**"
+      - "submodules/**"
+      - "package.json"
+      - "package-lock.json"
+      - ".gitmodules"
+      - ".github/workflows/sync.yml"
+  workflow_dispatch:
+    inputs:
+      update_submodules:
+        description: "Update aid-connector and aid-getopt submodules to latest remote commit"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Update submodules if requested
+        if: ${{ github.event.inputs.update_submodules == 'true' }}
+        run: |
+          git submodule update --remote --merge
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build packages and distribution bundle
+        run: npm run build
+
+      - name: Commit and push distribution files if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add dist/schemanix.user.js
+          if [ "${{ github.event.inputs.update_submodules }}" = "true" ]; then
+            git add submodules/aid-connector submodules/aid-getopt
+          fi
+          if git diff --staged --quiet; then
+            echo "No changes to commit. Everything is up-to-date."
+          else
+            git commit -m "chore(build): auto-sync distribution files [skip ci]"
+            git push
+          fi
