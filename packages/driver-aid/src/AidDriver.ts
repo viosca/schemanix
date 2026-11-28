@@ -103,6 +103,15 @@ export interface AidAdventureDetail {
   publicId?: string | null;
   shortId: string;
   scenarioId?: string | null;
+  scenario?: {
+    id?: string | null;
+    shortId?: string | null;
+  } | null;
+  user?: {
+    id?: string;
+    username?: string | null;
+  } | null;
+  isOwner?: boolean | null;
   title?: string | null;
   description?: string | null;
   createdAt?: string | null;
@@ -173,6 +182,78 @@ export interface AidScenarioDetail {
 interface TimedEntry<T> {
   value: T;
   expiresAt: number;
+}
+
+const SAVE_USER_SETTINGS_MUTATION = `mutation SaveUserSettings($settings: JSONObject!, $adventureShortId: String) {
+  saveSettings(settings: $settings, adventureShortId: $adventureShortId) {
+    code
+    success
+    message
+    user {
+      id
+      settings
+    }
+  }
+}`;
+
+const SCHEMANIX_SETTINGS_TRANSPORT_KEY = "voyage_tts_engine";
+const SCHEMANIX_SETTINGS_MARKER = "__schemanix";
+const READONLY_USER_SETTINGS_KEYS = new Set([
+  "whatsNewAidungeonLastVisitedAt",
+  "androidNotificationChannelRegistrations",
+  "androidNotificationChannelVersions"
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function decodeSchemanixSettingsEnvelope(rawValue: unknown): Record<string, unknown> | undefined {
+  if (typeof rawValue !== "string" || !rawValue.trim().startsWith("{")) return undefined;
+  try {
+    const parsed = JSON.parse(rawValue);
+    if (isPlainRecord(parsed) && parsed[SCHEMANIX_SETTINGS_MARKER] === true) {
+      const rest: Record<string, unknown> = { ...parsed };
+      delete rest[SCHEMANIX_SETTINGS_MARKER];
+      return rest;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function projectUserSettings(rawSettings: Record<string, unknown> | null | undefined): Record<string, unknown> {
+  const projected: Record<string, unknown> = { ...(rawSettings ?? {}) };
+  const decoded = decodeSchemanixSettingsEnvelope(projected[SCHEMANIX_SETTINGS_TRANSPORT_KEY]);
+  if (decoded !== undefined) {
+    delete projected[SCHEMANIX_SETTINGS_TRANSPORT_KEY];
+    projected.schemanix = decoded;
+  }
+  return projected;
+}
+
+function computeCanonicalContainerPath(
+  fullPath: string,
+  subSegmentsLength: number,
+  owner: string | undefined,
+  area: "adventures" | "scenarios",
+  title: string | null | undefined,
+  entityShortId: string
+): string | undefined {
+  const sanitized = sanitizeSegment(title, entityShortId);
+  if (fullPath.startsWith("/home/")) {
+    const segs = splitPath(fullPath);
+    const containerSegIdx = segs.length - subSegmentsLength - 1;
+    if (containerSegIdx >= 3 && segs[containerSegIdx] === entityShortId && sanitized) {
+      const updated = [...segs];
+      updated[containerSegIdx] = sanitized;
+      return `/${updated.join("/")}`;
+    }
+    return fullPath;
+  }
+  if (!owner || owner === "unknown") return undefined;
+  return `/home/${owner}/${area}/${sanitized}`;
 }
 
 type NodeDisplayProps = Pick<VFSStat, "modeTag" | "owner" | "metric" | "metadata">;
@@ -256,6 +337,9 @@ type ParsedTarget =
       contentType: "adventure";
       shortId: string;
       fileName: "gameState";
+    }
+  | {
+      kind: "settings";
     };
 
 const ADVENTURE_SCALAR_FIELDS = new Set<AdventureScalarField>([
@@ -1067,19 +1151,25 @@ export class AidDriver implements SchemanixDriver {
     return mapped.map(({ dirName, item }) => {
       const mtime = parseDate(item.deletedAt ?? item.editedAt ?? item.updatedAt ?? item.createdAt);
       const modeTag = item.published ? (item.unlisted ? "j:unl" : "j:pub") : "j:prv";
+      const owner = item.user?.username ?? ownerFallback;
       const metric = isScenario
         ? { value: item.adventuresPlayed ?? 0, unit: "p" }
         : { value: item.actionCount ?? 0, unit: "a" };
+      const canonicalPath =
+        owner && owner !== "unknown"
+          ? `/home/${owner}/${isScenario ? "scenarios" : "adventures"}/${dirName}`
+          : undefined;
       return {
         name: dirName,
         type: "directory" as const,
         size: 0,
         mtime,
         modeTag,
-        owner: item.user?.username ?? ownerFallback,
+        owner,
         metric,
         metadata: {
           shortId: item.shortId,
+          canonicalPath,
           published: Boolean(item.published),
           unlisted: Boolean(item.unlisted),
           rating: item.contentRating ?? undefined,
@@ -1370,7 +1460,11 @@ export class AidDriver implements SchemanixDriver {
     const mtime = parseDate(adv.editedAt ?? adv.createdAt);
     const scalarMode = readOnly ? "f:ro" : "f:rw";
     const jsonMode = readOnly ? "j:ro" : "j:rw";
-    const owner = catalogItem?.user?.username ?? fallbackOwner;
+    const owner =
+      adv.user?.username ??
+      catalogItem?.user?.username ??
+      fallbackOwner ??
+      (adv.isOwner !== false ? await this.getCurrentUsername(signal) : undefined);
     const metaProps = this.buildContainerNodeMeta(
       catalogItem,
       adv.shortId,
@@ -1379,6 +1473,19 @@ export class AidDriver implements SchemanixDriver {
       undefined,
       owner
     );
+    const advCanonicalPath = computeCanonicalContainerPath(
+      fullPath,
+      subSegments.length,
+      owner,
+      "adventures",
+      adv.title,
+      adv.shortId
+    );
+    metaProps.metadata = {
+      ...metaProps.metadata,
+      canonicalPath: advCanonicalPath,
+      originId: adv.scenario?.shortId ?? undefined
+    };
 
     const instructionsText = extractInstructionsText(adv.state?.instructions, adv.instructions);
     const scalarFiles: Record<string, string> = {
@@ -1500,6 +1607,18 @@ export class AidDriver implements SchemanixDriver {
       scn.unlisted,
       owner
     );
+    const scnCanonicalPath = computeCanonicalContainerPath(
+      fullPath,
+      subSegments.length,
+      owner,
+      "scenarios",
+      scn.title,
+      scn.shortId
+    );
+    metaProps.metadata = {
+      ...metaProps.metadata,
+      canonicalPath: scnCanonicalPath
+    };
 
     const instructionsText = extractInstructionsText(state.instructions);
     const scalarFiles: Record<string, string> = {
@@ -1592,13 +1711,27 @@ export class AidDriver implements SchemanixDriver {
             size: byteLength(text),
             mtime,
             modeTag: scalarMode,
-            owner
+            owner,
+            metadata: {
+              extension: "js",
+              mimeType: "application/javascript"
+            }
           }))
         };
       }
       if (subSegments.length === 2 && subSegments[1] in scriptsObj) {
         const hookName = subSegments[1] as keyof typeof scriptsObj;
-        return { kind: "file", content: scriptsObj[hookName], mtime, modeTag: scalarMode, owner };
+        return {
+          kind: "file",
+          content: scriptsObj[hookName],
+          mtime,
+          modeTag: scalarMode,
+          owner,
+          metadata: {
+            extension: "js",
+            mimeType: "application/javascript"
+          }
+        };
       }
       throw VFSError.enoent(fullPath);
     }
@@ -1666,7 +1799,7 @@ export class AidDriver implements SchemanixDriver {
             }
           : {};
         const profileText = toJsonText(profileObj);
-        const settingsText = toJsonText(user?.settings ?? {});
+        const settingsText = toJsonText(projectUserSettings(user?.settings));
         const mtime = parseDate(user?.createdAt);
 
         if (segments.length === 2) {
@@ -1681,7 +1814,7 @@ export class AidDriver implements SchemanixDriver {
               { name: "adventures", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
               { name: "profile", type: "file", size: byteLength(profileText), mtime, modeTag: "j:ro", owner: currentUsername },
               { name: "scenarios", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
-              { name: "settings", type: "file", size: byteLength(settingsText), mtime, modeTag: "j:ro", owner: currentUsername },
+              { name: "settings", type: "file", size: byteLength(settingsText), mtime, modeTag: "j:rw", owner: currentUsername },
               { name: "trash", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername }
             ]
           };
@@ -1692,7 +1825,7 @@ export class AidDriver implements SchemanixDriver {
           return { kind: "file", content: profileText, mtime, modeTag: "j:ro", owner: currentUsername, entityId: user?.id };
         }
         if (area === "settings" && segments.length === 3) {
-          return { kind: "file", content: settingsText, mtime, modeTag: "j:ro", owner: currentUsername, entityId: user?.id };
+          return { kind: "file", content: settingsText, mtime, modeTag: "j:rw", owner: currentUsername, entityId: user?.id };
         }
         if (area === "trash") {
           if (segments.length === 3) {
@@ -2147,7 +2280,7 @@ export class AidDriver implements SchemanixDriver {
       throw VFSError.erofs(rawPath);
     }
 
-    if (segments.length < 4 || segments[0] !== "home") {
+    if (segments.length < 3 || segments[0] !== "home") {
       throw VFSError.enotsup("mutate", rawPath);
     }
 
@@ -2157,6 +2290,18 @@ export class AidDriver implements SchemanixDriver {
     }
 
     const area = segments[2];
+    if (area === "settings") {
+      if (segments.length === 3) {
+        return { kind: "settings" };
+      }
+      throw VFSError.enotdir(rawPath);
+    }
+    if (area === "profile") {
+      throw VFSError.erofs(rawPath);
+    }
+    if (segments.length < 4) {
+      throw VFSError.enotsup("mutate", rawPath);
+    }
     if (area === "trash") {
       const trashArea = segments[3];
       if (trashArea === "adventures" || trashArea === "scenarios") {
@@ -2169,9 +2314,6 @@ export class AidDriver implements SchemanixDriver {
       throw VFSError.enotsup("mutate trash root", rawPath);
     }
     if (area !== "adventures" && area !== "scenarios") {
-      if (area === "profile" || area === "settings") {
-        throw VFSError.erofs(rawPath);
-      }
       throw VFSError.enotsup("mutate", rawPath);
     }
 
@@ -2428,6 +2570,102 @@ export class AidDriver implements SchemanixDriver {
   ): Promise<void> {
     const text = typeof content === "string" ? content : textDecoder.decode(content);
     const target = await this.parseMutableTarget(path, signal);
+
+    if (target.kind === "settings") {
+      let nextProjected: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(text);
+        if (!isPlainRecord(parsed)) {
+          throw new Error("Expected JSON object");
+        }
+        nextProjected = parsed;
+      } catch (err) {
+        throw VFSError.einval(
+          path,
+          `EINVAL: Invalid JSON for settings: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+
+      const user = await this.getUser(signal);
+      const prevRaw: Record<string, unknown> = isPlainRecord(user?.settings)
+        ? { ...user.settings }
+        : {};
+      const prevProjected = projectUserSettings(prevRaw);
+
+      // Translate `settings.schemanix` into the repurposed string transport key (`voyage_tts_engine`)
+      // and diff against previous values so read-only AID keys are not needlessly resent.
+      const nextRaw: Record<string, unknown> = { ...nextProjected };
+      const hasSchemanixNext = "schemanix" in nextRaw;
+      const nextSchemanixVal = nextRaw.schemanix;
+      delete nextRaw.schemanix;
+      if (hasSchemanixNext && nextSchemanixVal !== null && nextSchemanixVal !== undefined) {
+        if (!isPlainRecord(nextSchemanixVal)) {
+          throw VFSError.einval(path, "EINVAL: settings.schemanix must be a JSON object");
+        }
+        nextRaw[SCHEMANIX_SETTINGS_TRANSPORT_KEY] = JSON.stringify({
+          [SCHEMANIX_SETTINGS_MARKER]: true,
+          ...nextSchemanixVal
+        });
+      } else if (
+        !(SCHEMANIX_SETTINGS_TRANSPORT_KEY in nextRaw) &&
+        "schemanix" in prevProjected
+      ) {
+        nextRaw[SCHEMANIX_SETTINGS_TRANSPORT_KEY] = null;
+      }
+
+      const patch: Record<string, unknown> = {};
+      for (const [key, val] of Object.entries(nextRaw)) {
+        if (READONLY_USER_SETTINGS_KEYS.has(key)) continue;
+        if (JSON.stringify(val) !== JSON.stringify(prevRaw[key])) {
+          patch[key] = val;
+        }
+      }
+      for (const key of Object.keys(prevRaw)) {
+        if (READONLY_USER_SETTINGS_KEYS.has(key)) continue;
+        if (!(key in nextRaw)) {
+          patch[key] = null;
+        }
+      }
+
+      if (Object.keys(patch).length === 0) {
+        return;
+      }
+
+      const res = await this.sdk.request<{
+        saveSettings?: {
+          code?: string | null;
+          success?: boolean | null;
+          message?: string | null;
+          user?: { id?: string; settings?: Record<string, unknown> | null } | null;
+        } | null;
+      }>("SaveUserSettings", SAVE_USER_SETTINGS_MUTATION, { settings: patch }, signal);
+
+      const outcome = res?.saveSettings;
+      if (outcome && outcome.success === false) {
+        throw VFSError.einval(path, outcome.message || "Failed to save settings");
+      }
+
+      if (this.userCache?.value) {
+        const mergedSettings = isPlainRecord(outcome?.user?.settings)
+          ? outcome.user.settings
+          : { ...prevRaw, ...patch };
+        for (const [k, v] of Object.entries(mergedSettings)) {
+          if (v === null) {
+            delete mergedSettings[k];
+          }
+        }
+        this.userCache = {
+          ...this.userCache,
+          value: {
+            ...this.userCache.value,
+            settings: mergedSettings
+          }
+        };
+      } else {
+        this.invalidatePath(path);
+      }
+      return;
+    }
 
     if (target.kind === "card") {
       const cards = await this.getContainerCards(target.contentType, target.shortId, path, signal);
@@ -2993,5 +3231,68 @@ export class AidDriver implements SchemanixDriver {
 
   async symlink(_target: string, linkPath: string): Promise<void> {
     throw VFSError.enotsup("symlink", linkPath);
+  }
+
+  async resolveEntity(id: string, signal?: AbortSignal): Promise<string | null> {
+    const cleanId = id.trim();
+    if (!cleanId || cleanId.includes("/")) return null;
+
+    const findDirNameInItems = (
+      items: ReadonlyArray<AidSearchItem>,
+      shortId: string,
+      fallbackTitle?: string | null
+    ): string => {
+      const mapped = buildContainerDirMap(items);
+      const hit = mapped.find((e) => e.item.shortId === shortId);
+      return hit ? hit.dirName : sanitizeSegment(fallbackTitle, shortId);
+    };
+
+    const scn = await this.getScenario(cleanId, true, signal).catch(() => null);
+    if (scn) {
+      const owner = scn.user?.username;
+      if (owner) {
+        const currentUsername = await this.getCurrentUsername(signal);
+        if (owner.toLowerCase() === currentUsername.toLowerCase()) {
+          if (scn.deletedAt) {
+            const trashed = await this.listTrashCatalog("scenario", signal).catch(() => []);
+            const dirName = findDirNameInItems(trashed, scn.shortId, scn.title);
+            return `/home/${currentUsername}/scenarios/trash/${dirName}`;
+          }
+          const items = (await this.listCatalog("scenario", signal).catch(() => [])).filter(
+            (i) => !i.deletedAt
+          );
+          const dirName = findDirNameInItems(items, scn.shortId, scn.title);
+          return `/home/${currentUsername}/scenarios/${dirName}`;
+        }
+        const items = await this.listCreatorCatalog(owner, "scenario", signal).catch(() => []);
+        const dirName = findDirNameInItems(items, scn.shortId, scn.title);
+        return `/home/${owner}/scenarios/${dirName}`;
+      }
+      return `/search/by-id/${scn.shortId}`;
+    }
+
+    const adv = await this.getAdventure(cleanId, signal).catch(() => null);
+    if (adv) {
+      const currentUsername = await this.getCurrentUsername(signal);
+      const owner = adv.user?.username ?? (adv.isOwner !== false ? currentUsername : undefined);
+      if (owner) {
+        if (owner.toLowerCase() === currentUsername.toLowerCase()) {
+          if (adv.deletedAt) {
+            const trashed = await this.listTrashCatalog("adventure", signal).catch(() => []);
+            const dirName = findDirNameInItems(trashed, adv.shortId, adv.title);
+            return `/home/${currentUsername}/adventures/trash/${dirName}`;
+          }
+          const items = (await this.listCatalog("adventure", signal).catch(() => [])).filter(
+            (i) => !i.deletedAt
+          );
+          const dirName = findDirNameInItems(items, adv.shortId, adv.title);
+          return `/home/${currentUsername}/adventures/${dirName}`;
+        }
+        return `/home/${owner}/adventures/${sanitizeSegment(adv.title, adv.shortId)}`;
+      }
+      return `/search/by-id/${adv.shortId}`;
+    }
+
+    return null;
   }
 }

@@ -1,0 +1,842 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { SchemanixVFS, type GraphQLTransport } from "@schemanix/core";
+import { AidDriver, parseStoryCardJson } from "@schemanix/driver-aid";
+import {
+  NodeLocalFsDriver,
+  SchemanixWebDavServer,
+  createWebDavServer,
+  decodeWinSegment,
+  encodeWinSegment,
+  isOsProbeFilename,
+  isTempSaveFilename
+} from "@schemanix/cli";
+
+function createWebDavTestVfs() {
+  const calls: Array<{ operationName: string; variables: Record<string, unknown> }> = [];
+  let nextCardId = 100;
+
+  const adventures = new Map<string, any>([
+    [
+      "ADV-1",
+      {
+        id: "adv-1",
+        shortId: "ADV-1",
+        title: "She Chose You?!",
+        createdAt: "2026-10-01T00:00:00Z",
+        editedAt: "2026-11-24T12:00:00Z",
+        deletedAt: null,
+        memory: "You are a silver-blade apprentice.",
+        authorsNote: "Keep pacing brisk.",
+        state: {
+          instructions: { type: "custom", custom: "Write in second person." },
+          storySummary: "Apprentice arrives in Oakhaven."
+        },
+        gameState: { turn: 7, mood: "tense" },
+        storyCards: [
+          {
+            id: "c1",
+            title: "Molly",
+            type: "Person",
+            keys: "molly, herbalist",
+            value: "A quiet herbalist carrying a silver satchel.",
+            description: "Companion",
+            isPinned: true,
+            useForCharacterCreation: false,
+            updatedAt: "2026-11-24T12:00:00Z"
+          },
+          {
+            id: "c2",
+            title: "Guard",
+            type: "Person",
+            keys: "guard, gate",
+            value: "First gate guard.",
+            description: "",
+            isPinned: false,
+            useForCharacterCreation: false,
+            updatedAt: "2026-11-24T12:00:00Z"
+          },
+          {
+            id: "c3",
+            title: "Guard",
+            type: "Location",
+            keys: "watchtower",
+            value: "Second guard card.",
+            description: "",
+            isPinned: false,
+            useForCharacterCreation: false,
+            updatedAt: "2026-11-24T12:00:00Z"
+          },
+          {
+            id: "c4",
+            title: "Chapter 1: Wait?",
+            type: "Custom",
+            keys: "chapter1",
+            value: "Special chars test",
+            description: "",
+            isPinned: false,
+            useForCharacterCreation: false,
+            updatedAt: "2026-11-24T12:00:00Z"
+          }
+        ],
+        actionWindow: [{ id: "a1", type: "story", text: "You enter Oakhaven." }]
+      }
+    ]
+  ]);
+
+  const scenarios = new Map<string, any>([
+    [
+      "SCN-1",
+      {
+        id: "scn-1",
+        shortId: "SCN-1",
+        title: "Fantasy Core",
+        createdAt: "2026-08-01T00:00:00Z",
+        updatedAt: "2026-11-01T00:00:00Z",
+        deletedAt: null,
+        state: {
+          prompt: "Welcome to the realm.",
+          plotEssentials: "Magic is rare.",
+          authorsNote: "Descriptive style.",
+          instructions: { type: "scenario", scenario: "Use vivid sensory details." },
+          storyCards: [],
+          scripts: {
+            sharedLibrary: "function helper() { return 1; }\n",
+            onInput: "const modifier = (text) => ({ text });\n",
+            onModelContext: "",
+            onOutput: ""
+          }
+        }
+      }
+    ]
+  ]);
+
+  const transport: GraphQLTransport = {
+    async request<T>(
+      operationName: string,
+      _query: string,
+      variables: Record<string, unknown> = {}
+    ): Promise<T> {
+      calls.push({ operationName, variables });
+
+      if (operationName === "UserContextGetUser") {
+        return {
+          user: {
+            id: "user-1",
+            username: "viosca",
+            createdAt: "2026-01-01T00:00:00Z",
+            settings: { theme: "oled-black" },
+            continueAdventure: { shortId: "ADV-1", title: "She Chose You?!" }
+          }
+        } as T;
+      }
+
+      if (operationName === "SearchMyContent") {
+        const input = (variables.input ?? {}) as { contentType?: string; contentFilters?: string[] };
+        const rawItems =
+          input.contentType === "adventure"
+            ? Array.from(adventures.values())
+            : Array.from(scenarios.values());
+        const wantsDeleted =
+          Array.isArray(input.contentFilters) && input.contentFilters.includes("deleted");
+        const items = rawItems.filter((it) => (wantsDeleted ? Boolean(it.deletedAt) : !it.deletedAt));
+        return { search: { total: items.length, hasMore: false, items } } as T;
+      }
+
+      if (operationName === "GetGameplayAdventure") {
+        return { adventure: adventures.get(String(variables.shortId)) ?? null } as T;
+      }
+
+      if (operationName === "GetAdventureScripts") {
+        return {
+          adventureScripts: [
+            { id: "s1", shortId: "MOD-1", title: "Entity-Cards", enabled: true, builtIn: false }
+          ]
+        } as T;
+      }
+
+      if (operationName === "GetScenarioDetails") {
+        return { scenario: scenarios.get(String(variables.shortId)) ?? null } as T;
+      }
+
+      if (operationName === "CreateStoryCard") {
+        const input = variables.input as any;
+        const container =
+          input.contentType === "scenario"
+            ? scenarios.get(input.shortId)?.state
+            : adventures.get(input.shortId);
+        const card = {
+          id: `c-${nextCardId++}`,
+          title: input.title,
+          type: input.type,
+          keys: input.keys,
+          value: input.value,
+          description: input.description,
+          isPinned: input.isPinned,
+          useForCharacterCreation: input.useForCharacterCreation,
+          updatedAt: "2026-11-25T00:00:00Z"
+        };
+        container.storyCards.push(card);
+        return {
+          createStoryCard: { code: "SUCCESS", success: true, message: "OK", storyCard: card }
+        } as T;
+      }
+
+      if (operationName === "UpdateStoryCard") {
+        const input = variables.input as any;
+        const container =
+          input.contentType === "scenario"
+            ? scenarios.get(input.shortId)?.state
+            : adventures.get(input.shortId);
+        const card = container.storyCards.find((c: any) => String(c.id) === String(input.id));
+        Object.assign(card, {
+          title: input.title,
+          type: input.type,
+          keys: input.keys,
+          value: input.value,
+          description: input.description,
+          isPinned: input.isPinned,
+          useForCharacterCreation: input.useForCharacterCreation,
+          updatedAt: "2026-11-25T01:00:00Z"
+        });
+        return {
+          updateStoryCard: { code: "SUCCESS", success: true, message: "OK", storyCard: card }
+        } as T;
+      }
+
+      if (operationName === "DeleteStoryCard") {
+        const input = variables.input as any;
+        const container =
+          input.contentType === "scenario"
+            ? scenarios.get(input.shortId)?.state
+            : adventures.get(input.shortId);
+        container.storyCards = container.storyCards.filter(
+          (c: any) => String(c.id) !== String(input.id)
+        );
+        return { deleteStoryCard: { code: "SUCCESS", success: true, message: "OK" } } as T;
+      }
+
+      if (operationName === "UpdateAdventureDetails") {
+        const input = variables.input as any;
+        const adv = adventures.get(input.shortId);
+        if (input.title !== undefined) adv.title = input.title;
+        return { updateAdventureDetails: { code: "SUCCESS", success: true, adventure: adv } } as T;
+      }
+
+      if (operationName === "UpdateAdventurePlot") {
+        const input = variables.input as any;
+        const adv = adventures.get(input.shortId);
+        if (input.memory !== undefined) adv.memory = input.memory;
+        if (input.authorsNote !== undefined) adv.authorsNote = input.authorsNote;
+        return { updateAdventurePlot: { code: "SUCCESS", success: true, adventure: adv } } as T;
+      }
+
+      if (operationName === "UpdateAdventureState") {
+        const input = variables.input as any;
+        const adv = adventures.get(input.shortId);
+        adv.gameState = input.state;
+        return { updateAdventureState: { code: "SUCCESS", success: true, adventure: adv } } as T;
+      }
+
+      if (operationName === "DeleteAdventure") {
+        const adv = adventures.get(String(variables.shortId));
+        adv.deletedAt = "2026-11-25T00:00:00Z";
+        return { deleteAdventure: { code: "SUCCESS", success: true } } as T;
+      }
+
+      if (operationName === "UpdateScenarioScripts") {
+        const scn = scenarios.get(String(variables.shortId));
+        scn.state.scripts = variables.gameCode;
+        return { updateScenarioScripts: { success: true, scenario: scn } } as T;
+      }
+
+      throw new Error(`Unexpected op: ${operationName}`);
+    }
+  };
+
+  const localDir = fs.mkdtempSync(path.join(os.tmpdir(), "schemanix-webdav-local-"));
+  const vfs = new SchemanixVFS();
+  vfs.mount("/", new AidDriver({ transport, activeAdventureShortId: "ADV-1" }));
+  vfs.mount("/local", new NodeLocalFsDriver({ rootDir: localDir }));
+
+  return { vfs, calls, adventures, scenarios, localDir };
+}
+
+describe("@schemanix/cli WebDAV server", () => {
+  const serversToClose: SchemanixWebDavServer[] = [];
+  const dirsToClean: string[] = [];
+
+  afterEach(async () => {
+    while (serversToClose.length > 0) {
+      const srv = serversToClose.pop()!;
+      await srv.stop();
+    }
+    while (dirsToClean.length > 0) {
+      const dir = dirsToClean.pop()!;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("bijectively encodes and decodes Windows-forbidden characters, control chars, and trailing dots/spaces", () => {
+    const samples = [
+      "Simple Title",
+      "She Chose You?!",
+      'A:B*C"D<E>F|G\\H',
+      "Configure \nSystem\r\n\tModules",
+      "Trailing space ",
+      "Multi space   ",
+      "Dr. Molly.",
+      "Wait...",
+      "Mixed.. . ",
+      "  Leading and middle.dot  "
+    ];
+
+    for (const raw of samples) {
+      const encoded = encodeWinSegment(raw);
+      expect(encoded).not.toMatch(/[\\/:*?"<>|\x00-\x1f\x7f]/);
+      expect(encoded).not.toMatch(/[ .]$/);
+      expect(decodeWinSegment(encoded)).toBe(raw);
+    }
+
+    expect(encodeWinSegment("She Chose You?!")).toBe("She Chose You？!");
+    expect(encodeWinSegment("Configure \nSystem")).toBe("Configure ␊System");
+  });
+
+  it("strictly requires loopback host binding", () => {
+    const { vfs, localDir } = createWebDavTestVfs();
+    dirsToClean.push(localDir);
+
+    expect(
+      () => new SchemanixWebDavServer({ vfs, host: "0.0.0.0" })
+    ).toThrow(/loopback/i);
+  });
+
+  it("handles OPTIONS, PROPFIND Depth 0/1, single-kind projection, symlinks, and Explorer Shield", async () => {
+    const { vfs, localDir } = createWebDavTestVfs();
+    dirsToClean.push(localDir);
+    fs.writeFileSync(path.join(localDir, "notes.json"), '{"ok":true}\n', "utf8");
+
+    const statSpy = vi.spyOn(vfs, "stat");
+    const readdirSpy = vi.spyOn(vfs, "readdir");
+
+    const srv = createWebDavServer({ vfs, port: 0 });
+    serversToClose.push(srv);
+    const { url } = await srv.start();
+    expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+
+    // 1. OPTIONS headers for Windows MiniRedirector Class 2 compatibility
+    const optRes = await fetch(`${url}/`, { method: "OPTIONS" });
+    expect(optRes.status).toBe(200);
+    expect(optRes.headers.get("dav")).toBe("1, 2");
+    expect(optRes.headers.get("ms-author-via")).toBe("DAV");
+    expect(optRes.headers.get("allow")).toContain("LOCK");
+    expect(optRes.headers.get("allow")).toContain("PROPFIND");
+
+    // 2. Explorer Shield short-circuits metadata probes in memory with ZERO VFS calls
+    const statCallsBefore = statSpy.mock.calls.length;
+    const readdirCallsBefore = readdirSpy.mock.calls.length;
+
+    const probes = [
+      "/desktop.ini",
+      "/home/viosca/Thumbs.db",
+      "/home/viosca/autorun.inf",
+      "/home/viosca/Folder.jpg",
+      "/home/viosca/.DS_Store",
+      "/home/viosca/._Molly.json"
+    ];
+    for (const p of probes) {
+      expect(isOsProbeFilename(p.split("/").pop()!)).toBe(true);
+      const res = await fetch(`${url}${p}`, { method: "PROPFIND", headers: { Depth: "0" } });
+      expect(res.status).toBe(404);
+      const getRes = await fetch(`${url}${p}`, { method: "GET" });
+      expect(getRes.status).toBe(404);
+    }
+    const putProbe = await fetch(`${url}/home/viosca/._Molly.json`, {
+      method: "PUT",
+      body: "junk"
+    });
+    expect(putProbe.status).toBe(403);
+    expect(statSpy.mock.calls.length).toBe(statCallsBefore);
+    expect(readdirSpy.mock.calls.length).toBe(readdirCallsBefore);
+
+    // 3. PROPFIND Depth: infinity rejected with 403 propfind-finite-depth
+    const infRes = await fetch(`${url}/`, { method: "PROPFIND", headers: { Depth: "infinity" } });
+    expect(infRes.status).toBe(403);
+    expect(await infRes.text()).toContain("propfind-finite-depth");
+
+    // 4. PROPFIND Depth: 1 on adventures projects verbatim titles with bijective Windows codec & dereferences active symlink
+    const advListRes = await fetch(`${url}/home/viosca/adventures/`, {
+      method: "PROPFIND",
+      headers: { Depth: "1" }
+    });
+    expect(advListRes.status).toBe(207);
+    const advXml = await advListRes.text();
+    expect(advXml).toContain("<D:displayname>She Chose You？!</D:displayname>");
+    expect(advXml).toContain("<D:displayname>active</D:displayname>");
+    expect(advXml).toContain("<D:resourcetype><D:collection/></D:resourcetype>");
+    expect(advXml).toContain(
+      `<D:href>/home/viosca/adventures/${encodeURIComponent("She Chose You？!")}/</D:href>`
+    );
+
+    // 5. GET on collection returns 405 (Single-Kind OS Projection invariant)
+    const dirGetRes = await fetch(
+      `${url}/home/viosca/adventures/${encodeURIComponent("She Chose You？!")}/`
+    );
+    expect(dirGetRes.status).toBe(405);
+
+    // 6. PROPFIND Depth: 1 inside adventure projects .txt and .json extensions (including resolved scripts.json size)
+    const advChildrenRes = await fetch(`${url}/home/viosca/adventures/active/`, {
+      method: "PROPFIND",
+      headers: { Depth: "1" }
+    });
+    expect(advChildrenRes.status).toBe(207);
+    const advChildrenXml = await advChildrenRes.text();
+    expect(advChildrenXml).toContain("<D:displayname>memory.txt</D:displayname>");
+    expect(advChildrenXml).toContain("<D:displayname>gameState.json</D:displayname>");
+    expect(advChildrenXml).toContain("<D:displayname>scripts.json</D:displayname>");
+    expect(advChildrenXml).not.toContain("<D:displayname>scripts.json</D:displayname><D:resourcetype><D:collection/>");
+
+    // 7. Scenario scripts project as .js
+    const scriptsRes = await fetch(`${url}/home/viosca/scenarios/Fantasy%20Core/scripts/`, {
+      method: "PROPFIND",
+      headers: { Depth: "1" }
+    });
+    expect(scriptsRes.status).toBe(207);
+    const scriptsXml = await scriptsRes.text();
+    expect(scriptsXml).toContain("<D:displayname>sharedLibrary.js</D:displayname>");
+    expect(scriptsXml).toContain("<D:displayname>onInput.js</D:displayname>");
+
+    // 8. StoryCards project as .json with encoded Windows names and dereferenced symlinks in pinned/ and by-type/
+    const cardsRes = await fetch(`${url}/home/viosca/adventures/active/storyCards/`, {
+      method: "PROPFIND",
+      headers: { Depth: "1" }
+    });
+    expect(cardsRes.status).toBe(207);
+    const cardsXml = await cardsRes.text();
+    expect(cardsXml).toContain("<D:displayname>Molly.json</D:displayname>");
+    expect(cardsXml).toContain("<D:displayname>Guard.json</D:displayname>");
+    expect(cardsXml).toContain("<D:displayname>Guard__2.json</D:displayname>");
+    expect(cardsXml).toContain("<D:displayname>Chapter 1： Wait？.json</D:displayname>");
+
+    const pinnedRes = await fetch(`${url}/home/viosca/adventures/active/storyCards/pinned/`, {
+      method: "PROPFIND",
+      headers: { Depth: "1" }
+    });
+    expect(pinnedRes.status).toBe(207);
+    expect(await pinnedRes.text()).toContain("<D:displayname>Molly.json</D:displayname>");
+
+    // 9. GET and HEAD + Range support
+    const getMolly = await fetch(`${url}/home/viosca/adventures/active/storyCards/Molly.json`);
+    expect(getMolly.status).toBe(200);
+    const mollyText = await getMolly.text();
+    expect(parseStoryCardJson(mollyText).id).toBe("c1");
+
+    const headMolly = await fetch(`${url}/home/viosca/adventures/active/storyCards/Molly.json`, {
+      method: "HEAD"
+    });
+    expect(headMolly.status).toBe(200);
+    expect(Number(headMolly.headers.get("content-length"))).toBe(Buffer.byteLength(mollyText, "utf8"));
+
+    const rangeRes = await fetch(`${url}/home/viosca/adventures/active/memory.txt`, {
+      headers: { Range: "bytes=0-6" }
+    });
+    expect(rangeRes.status).toBe(206);
+    expect(await rangeRes.text()).toBe("You are");
+
+    // 10. Local host JSON file does not double-append .json
+    const localRes = await fetch(`${url}/local/`, { method: "PROPFIND", headers: { Depth: "1" } });
+    expect(await localRes.text()).toContain("<D:displayname>notes.json</D:displayname>");
+  });
+
+  it("supports atomic MOVE (F2 rename + Overwrite: F safety) and in-memory safe-save buffer", async () => {
+    const { vfs, calls, adventures, localDir } = createWebDavTestVfs();
+    dirsToClean.push(localDir);
+
+    const srv = createWebDavServer({ vfs, port: 0 });
+    serversToClose.push(srv);
+    const { url } = await srv.start();
+
+    // 1. Safe-save temp patterns stay in staging buffer (zero GraphQL calls until MOVEd)
+    expect(isTempSaveFilename(".Molly.json.tmp")).toBe(true);
+    expect(isTempSaveFilename("Molly.json~")).toBe(true);
+    expect(isTempSaveFilename(".Molly.json.swp")).toBe(true);
+    expect(isTempSaveFilename("~$Molly.json")).toBe(true);
+
+    // Warm directory cache so we can verify temp PUT triggers zero GraphQL calls
+    const warmRes = await fetch(`${url}/home/viosca/adventures/active/storyCards/`, {
+      method: "PROPFIND",
+      headers: { Depth: "1" }
+    });
+    expect(warmRes.status).toBe(207);
+
+    const callsBeforeTemp = calls.length;
+    const putTmp = await fetch(
+      `${url}/home/viosca/adventures/active/storyCards/.Molly.json.tmp`,
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          id: "c1",
+          title: "Molly",
+          type: "Person",
+          keys: "molly, safe-save",
+          value: "Updated atomically via temp swap",
+          isPinned: true
+        })
+      }
+    );
+    expect(putTmp.status).toBe(201);
+    expect(calls.length).toBe(callsBeforeTemp); // Buffered in memory with zero GraphQL calls!
+
+    const getTmp = await fetch(`${url}/home/viosca/adventures/active/storyCards/.Molly.json.tmp`);
+    expect(getTmp.status).toBe(200);
+    expect(await getTmp.text()).toContain("safe-save");
+
+    // MOVE temp onto Molly.json commits as single UpdateStoryCard preserving id "c1"
+    const moveCommit = await fetch(
+      `${url}/home/viosca/adventures/active/storyCards/.Molly.json.tmp`,
+      {
+        method: "MOVE",
+        headers: {
+          Destination: `${url}/home/viosca/adventures/active/storyCards/Molly.json`,
+          Overwrite: "T"
+        }
+      }
+    );
+    expect(moveCommit.status).toBe(204);
+    expect(calls.some((c) => c.operationName === "CreateStoryCard")).toBe(false);
+    expect(calls.some((c) => c.operationName === "DeleteStoryCard")).toBe(false);
+    const mollyAfter = adventures.get("ADV-1").storyCards.find((c: any) => c.id === "c1");
+    expect(mollyAfter.keys).toBe("molly, safe-save");
+
+    // Temp file disappears after MOVE commit
+    const afterTmp = await fetch(`${url}/home/viosca/adventures/active/storyCards/.Molly.json.tmp`);
+    expect(afterTmp.status).toBe(404);
+
+    // 2. Explorer F2 rename on Card decodes Windows characters and strips .json while preserving card.id
+    const f2Card = await fetch(`${url}/home/viosca/adventures/active/storyCards/Molly.json`, {
+      method: "MOVE",
+      headers: {
+        Destination: `${url}/home/viosca/adventures/active/storyCards/${encodeURIComponent(
+          "Molly： Prime？.json"
+        )}`,
+        Overwrite: "F"
+      }
+    });
+    expect(f2Card.status).toBe(201);
+    expect(mollyAfter.title).toBe("Molly: Prime?");
+    expect(mollyAfter.id).toBe("c1");
+
+    // 3. Collision safety: Overwrite: F onto existing Guard.json returns 412 Precondition Failed
+    const collideRes = await fetch(
+      `${url}/home/viosca/adventures/active/storyCards/Guard__2.json`,
+      {
+        method: "MOVE",
+        headers: {
+          Destination: `${url}/home/viosca/adventures/active/storyCards/Guard.json`,
+          Overwrite: "F"
+        }
+      }
+    );
+    expect(collideRes.status).toBe(412);
+
+    // 4. Explorer F2 rename on Adventure container preserves shortId and decodes Windows chars
+    const advUrl = `${url}/home/viosca/adventures/${encodeURIComponent("She Chose You？!")}`;
+    const advRenamedUrl = `${url}/home/viosca/adventures/${encodeURIComponent(
+      "She Chose You： Part 2？"
+    )}`;
+    const f2Adv = await fetch(advUrl, {
+      method: "MOVE",
+      headers: { Destination: advRenamedUrl, Overwrite: "F" }
+    });
+    expect(f2Adv.status).toBe(201);
+    expect(adventures.get("ADV-1").title).toBe("She Chose You: Part 2?");
+
+    // 5. Creating a new card via PUT /.../storyCards/Dragon.json strips .json from title
+    const putNew = await fetch(
+      `${url}/home/viosca/adventures/active/storyCards/Dragon.json`,
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          title: "Dragon",
+          type: "Creature",
+          keys: "dragon",
+          value: "Guardian of Ironridge."
+        })
+      }
+    );
+    expect(putNew.status).toBe(201);
+    const createdDragon = adventures.get("ADV-1").storyCards.find((c: any) => c.title === "Dragon");
+    expect(createdDragon).toBeTruthy();
+
+    // 6. Real file moved to backup tilde name (Molly -> Molly~) stays in staging without deleting card
+    const backupMove = await fetch(
+      `${url}/home/viosca/adventures/active/storyCards/Dragon.json`,
+      {
+        method: "MOVE",
+        headers: {
+          Destination: `${url}/home/viosca/adventures/active/storyCards/Dragon.json~`,
+          Overwrite: "T"
+        }
+      }
+    );
+    expect(backupMove.status).toBe(201);
+    expect(adventures.get("ADV-1").storyCards.some((c: any) => c.id === createdDragon.id)).toBe(true);
+    const delBackup = await fetch(
+      `${url}/home/viosca/adventures/active/storyCards/Dragon.json~`,
+      { method: "DELETE" }
+    );
+    expect(delBackup.status).toBe(204);
+  });
+
+  it("supports .fields/ view, --cards-as=dirs, and --no-os-extensions", async () => {
+    const { vfs, adventures, localDir } = createWebDavTestVfs();
+    dirsToClean.push(localDir);
+
+    // A. Default mode with .fields/ view
+    const srvFiles = createWebDavServer({ vfs, port: 0, osExtensions: true, cardsAs: "files" });
+    serversToClose.push(srvFiles);
+    const { url: urlFiles } = await srvFiles.start();
+
+    const fieldsProp = await fetch(
+      `${urlFiles}/home/viosca/adventures/active/storyCards/.fields/`,
+      { method: "PROPFIND", headers: { Depth: "1" } }
+    );
+    expect(fieldsProp.status).toBe(207);
+    expect(await fieldsProp.text()).toContain("<D:displayname>Molly</D:displayname>");
+
+    const keysFieldGet = await fetch(
+      `${urlFiles}/home/viosca/adventures/active/storyCards/.fields/Molly/keys.txt`
+    );
+    expect(keysFieldGet.status).toBe(200);
+    expect(await keysFieldGet.text()).toBe("molly, herbalist");
+
+    const keysFieldPut = await fetch(
+      `${urlFiles}/home/viosca/adventures/active/storyCards/.fields/Molly/keys.txt`,
+      { method: "PUT", body: "molly, alchemy" }
+    );
+    expect(keysFieldPut.status).toBe(204);
+    expect(adventures.get("ADV-1").storyCards.find((c: any) => c.id === "c1").keys).toBe(
+      "molly, alchemy"
+    );
+
+    // B. --cards-as=dirs + --no-os-extensions
+    const srvDirs = createWebDavServer({ vfs, port: 0, osExtensions: false, cardsAs: "dirs" });
+    serversToClose.push(srvDirs);
+    const { url: urlDirs } = await srvDirs.start();
+
+    const cardListDirs = await fetch(
+      `${urlDirs}/home/viosca/adventures/active/storyCards/`,
+      { method: "PROPFIND", headers: { Depth: "1" } }
+    );
+    expect(cardListDirs.status).toBe(207);
+    const cardListXml = await cardListDirs.text();
+    expect(cardListXml).toContain("<D:href>/home/viosca/adventures/active/storyCards/Molly/</D:href>");
+    expect(cardListXml).not.toContain("Molly.json");
+
+    const mollyRawKeys = await fetch(
+      `${urlDirs}/home/viosca/adventures/active/storyCards/Molly/keys`
+    );
+    expect(mollyRawKeys.status).toBe(200);
+    expect(await mollyRawKeys.text()).toBe("molly, alchemy");
+
+    // Read-only card field (id) rejects PUT with 403
+    const putIdRes = await fetch(
+      `${urlDirs}/home/viosca/adventures/active/storyCards/Molly/id`,
+      { method: "PUT", body: "hacked" }
+    );
+    expect(putIdRes.status).toBe(403);
+  });
+
+  it("supports COPY, DELETE (unpin vs soft-delete vs local recursive), MKCOL, LOCK/UNLOCK, PROPPATCH, and --read-only", async () => {
+    const { vfs, adventures, localDir } = createWebDavTestVfs();
+    dirsToClean.push(localDir);
+
+    const srv = createWebDavServer({ vfs, port: 0 });
+    serversToClose.push(srv);
+    const { url } = await srv.start();
+
+    // 1. MKCOL + PUT + COPY + DELETE on /local
+    const mkcol = await fetch(`${url}/local/workspace`, { method: "MKCOL" });
+    expect(mkcol.status).toBe(201);
+
+    const putLocal = await fetch(`${url}/local/workspace/a.txt`, {
+      method: "PUT",
+      body: "hello world"
+    });
+    expect(putLocal.status).toBe(201);
+
+    const copyLocal = await fetch(`${url}/local/workspace/a.txt`, {
+      method: "COPY",
+      headers: { Destination: `${url}/local/workspace/b.txt`, Overwrite: "F" }
+    });
+    expect(copyLocal.status).toBe(201);
+    expect(fs.readFileSync(path.join(localDir, "workspace", "b.txt"), "utf8")).toBe("hello world");
+
+    // 2. LOCK / UNLOCK & PROPPATCH
+    const lockRes = await fetch(`${url}/local/workspace/b.txt`, {
+      method: "LOCK",
+      headers: { Depth: "0", Timeout: "Second-120" },
+      body: '<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner><D:href>tester</D:href></D:owner></D:lockinfo>'
+    });
+    expect(lockRes.status).toBe(200);
+    const lockToken = lockRes.headers.get("lock-token");
+    expect(lockToken).toMatch(/^<opaquelocktoken:.+>$/);
+
+    // Locked resource rejects PUT without token (423 Locked)
+    const lockedPut = await fetch(`${url}/local/workspace/b.txt`, {
+      method: "PUT",
+      body: "blocked"
+    });
+    expect(lockedPut.status).toBe(423);
+
+    // Matching If header allows PUT and PROPPATCH
+    const unlockedPut = await fetch(`${url}/local/workspace/b.txt`, {
+      method: "PUT",
+      headers: { If: `(${lockToken})` },
+      body: "allowed"
+    });
+    expect(unlockedPut.status).toBe(204);
+
+    const proppatch = await fetch(`${url}/local/workspace/b.txt`, {
+      method: "PROPPATCH",
+      headers: { If: `(${lockToken})` },
+      body: '<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><Z:Win32FileAttributes xmlns:Z="urn:schemas-microsoft-com:">00000020</Z:Win32FileAttributes></D:prop></D:set></D:propertyupdate>'
+    });
+    expect(proppatch.status).toBe(207);
+
+    const unlockRes = await fetch(`${url}/local/workspace/b.txt`, {
+      method: "UNLOCK",
+      headers: { "Lock-Token": lockToken! }
+    });
+    expect(unlockRes.status).toBe(204);
+
+    // Non-empty directory DELETE recursively removes /local/workspace
+    const delDir = await fetch(`${url}/local/workspace`, { method: "DELETE" });
+    expect(delDir.status).toBe(204);
+    expect(fs.existsSync(path.join(localDir, "workspace"))).toBe(false);
+
+    // 3. DELETE on pinned/Molly.json unpins without deleting StoryCard
+    const unpinRes = await fetch(
+      `${url}/home/viosca/adventures/active/storyCards/pinned/Molly.json`,
+      { method: "DELETE" }
+    );
+    expect(unpinRes.status).toBe(204);
+    const molly = adventures.get("ADV-1").storyCards.find((c: any) => c.id === "c1");
+    expect(molly).toBeTruthy();
+    expect(molly.isPinned).toBe(false);
+
+    // 4. DELETE on Adventure container soft-deletes adventure without wiping StoryCards
+    const delAdv = await fetch(
+      `${url}/home/viosca/adventures/${encodeURIComponent("She Chose You？!")}`,
+      { method: "DELETE" }
+    );
+    expect(delAdv.status).toBe(204);
+    expect(adventures.get("ADV-1").deletedAt).toBeTruthy();
+    expect(adventures.get("ADV-1").storyCards.length).toBeGreaterThan(0);
+
+    // 5. Read-only mode blocks all writes
+    const roSrv = createWebDavServer({ vfs, port: 0, readOnly: true });
+    serversToClose.push(roSrv);
+    const { url: roUrl } = await roSrv.start();
+    const roPut = await fetch(`${roUrl}/local/blocked.txt`, { method: "PUT", body: "no" });
+    expect(roPut.status).toBe(403);
+    const roOpt = await fetch(`${roUrl}/`, { method: "OPTIONS" });
+    expect(roOpt.headers.get("allow")).toBe("OPTIONS, PROPFIND, GET, HEAD");
+  });
+
+  it("supports --show-fields and --json-as=dirs traversal, MKCOL, PUT, and DELETE across j:* trees", async () => {
+    const { vfs, adventures, localDir } = createWebDavTestVfs();
+    dirsToClean.push(localDir);
+    fs.writeFileSync(path.join(localDir, "notes.json"), JSON.stringify({ ok: true }) + "\n", "utf8");
+
+    // 1. --show-fields advertises .fields/ in PROPFIND Depth: 1 only where j:* files exist
+    const srvShowFields = createWebDavServer({ vfs, port: 0, showFields: true });
+    serversToClose.push(srvShowFields);
+    const { url: showFieldsUrl } = await srvShowFields.start();
+
+    const rootProp = await fetch(`${showFieldsUrl}/`, {
+      method: "PROPFIND",
+      headers: { Depth: "1" }
+    });
+    expect(rootProp.status).toBe(207);
+    expect(await rootProp.text()).not.toContain("<D:displayname>.fields</D:displayname>");
+
+    const homeUserProp = await fetch(`${showFieldsUrl}/home/viosca/`, {
+      method: "PROPFIND",
+      headers: { Depth: "1" }
+    });
+    expect(homeUserProp.status).toBe(207);
+    const homeUserXml = await homeUserProp.text();
+    expect(homeUserXml).toContain("<D:displayname>profile.json</D:displayname>");
+    expect(homeUserXml).toContain("<D:displayname>.fields</D:displayname>");
+
+    // 2. --json-as=dirs projects all j:* files as collections (gameState, profile, /local/*.json)
+    const srvJsonDirs = createWebDavServer({
+      vfs,
+      port: 0,
+      osExtensions: true,
+      jsonAs: "dirs"
+    });
+    serversToClose.push(srvJsonDirs);
+    const { url: jsonDirsUrl } = await srvJsonDirs.start();
+
+    const advProp = await fetch(`${jsonDirsUrl}/home/viosca/adventures/active/`, {
+      method: "PROPFIND",
+      headers: { Depth: "1" }
+    });
+    expect(advProp.status).toBe(207);
+    const advPropXml = await advProp.text();
+    expect(advPropXml).toContain(
+      "<D:href>/home/viosca/adventures/active/gameState/</D:href>"
+    );
+    expect(advPropXml).not.toContain("gameState.json");
+
+    const moodGet = await fetch(`${jsonDirsUrl}/home/viosca/adventures/active/gameState/mood.txt`);
+    expect(moodGet.status).toBe(200);
+    expect(await moodGet.text()).toBe("tense");
+
+    // PUT new numeric leaf strips .txt and coerces number
+    const manaPut = await fetch(`${jsonDirsUrl}/home/viosca/adventures/active/gameState/mana.txt`, {
+      method: "PUT",
+      body: "42"
+    });
+    expect(manaPut.status).toBe(201);
+    expect(adventures.get("ADV-1").gameState.mana).toBe(42);
+
+    // MKCOL creates nested JSON object, PUT writes nested leaf, DELETE unlinks nested object
+    const nestedMkcol = await fetch(
+      `${jsonDirsUrl}/home/viosca/adventures/active/gameState/nested`,
+      { method: "MKCOL" }
+    );
+    expect(nestedMkcol.status).toBe(201);
+    expect(adventures.get("ADV-1").gameState.nested).toEqual({});
+
+    const flagPut = await fetch(
+      `${jsonDirsUrl}/home/viosca/adventures/active/gameState/nested/flag.txt`,
+      { method: "PUT", body: "true" }
+    );
+    expect(flagPut.status).toBe(201);
+    expect(adventures.get("ADV-1").gameState.nested.flag).toBe(true);
+
+    const nestedDel = await fetch(
+      `${jsonDirsUrl}/home/viosca/adventures/active/gameState/nested`,
+      { method: "DELETE" }
+    );
+    expect(nestedDel.status).toBe(204);
+    expect("nested" in adventures.get("ADV-1").gameState).toBe(false);
+
+    // Local JSON file /local/notes.json projects as collection /local/notes.json/
+    const localProp = await fetch(`${jsonDirsUrl}/local/`, {
+      method: "PROPFIND",
+      headers: { Depth: "1" }
+    });
+    expect(localProp.status).toBe(207);
+    expect(await localProp.text()).toContain("<D:href>/local/notes.json/</D:href>");
+
+    const localLeafGet = await fetch(`${jsonDirsUrl}/local/notes.json/ok.txt`);
+    expect(localLeafGet.status).toBe(200);
+    expect(await localLeafGet.text()).toBe("true");
+  });
+});

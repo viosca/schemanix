@@ -29,6 +29,7 @@ export type ShellRedirectKind = ">" | ">>" | "<";
 export interface ShellRedirect {
   kind: ShellRedirectKind;
   target: string;
+  word?: ShellWord;
   fd?: number;
 }
 
@@ -36,6 +37,7 @@ export interface ShellWordSegment {
   value: string;
   quoted: "none" | "single" | "double";
   hasGlob: boolean;
+  commandSub?: string;
 }
 
 export interface ShellWord {
@@ -49,10 +51,12 @@ export interface ShellWord {
 
 export interface ShellCommand {
   name: string;
+  nameWord?: ShellWord;
   args: string[];
   words?: ShellWord[];
   redirects: ShellRedirect[];
   env?: Record<string, string>;
+  envWords?: Record<string, ShellWord>;
 }
 
 export interface ShellPipeline {
@@ -79,8 +83,19 @@ function mapRedirect(redir: Redirection): ShellRedirect | null {
   return {
     kind: r.operator,
     target,
+    word: r.target ? mapWord(r.target) : undefined,
     fd: r.descriptor?.type === "FileDescriptor" ? r.descriptor.value : undefined
   };
+}
+
+function extractCommandSubSource(raw: string): string {
+  if (raw.startsWith("$(") && raw.endsWith(")")) {
+    return raw.slice(2, -1);
+  }
+  if (raw.startsWith("`") && raw.endsWith("`")) {
+    return raw.slice(1, -1).replace(/\\([`$\\])/g, "$1");
+  }
+  return raw;
 }
 
 function partToSegments(part: WordPart): ShellWordSegment[] {
@@ -94,19 +109,45 @@ function partToSegments(part: WordPart): ShellWordSegment[] {
     case "SimpleExpansion":
     case "ParameterExpansion":
       return [{ value: part.text, quoted: "none", hasGlob: false }];
+    case "CommandExpansion":
+      return [
+        {
+          value: "",
+          quoted: "none",
+          hasGlob: false,
+          commandSub: extractCommandSubSource(part.text)
+        }
+      ];
     case "SingleQuoted":
       return [{ value: part.value, quoted: "single", hasGlob: false }];
     case "AnsiCQuoted":
       return [{ value: part.value, quoted: "single", hasGlob: false }];
     case "DoubleQuoted":
     case "LocaleString": {
-      const joined = part.parts
-        .map((child) => {
-          if (child.type === "Literal") return child.value;
-          return child.text;
-        })
-        .join("");
-      return [{ value: joined, quoted: "double", hasGlob: false }];
+      const segs: ShellWordSegment[] = [];
+      let buf = "";
+      for (const child of part.parts) {
+        if (child.type === "CommandExpansion") {
+          if (buf.length > 0) {
+            segs.push({ value: buf, quoted: "double", hasGlob: false });
+            buf = "";
+          }
+          segs.push({
+            value: "",
+            quoted: "double",
+            hasGlob: false,
+            commandSub: extractCommandSubSource(child.text)
+          });
+        } else if (child.type === "Literal") {
+          buf += child.value;
+        } else {
+          buf += child.text;
+        }
+      }
+      if (buf.length > 0 || segs.length === 0) {
+        segs.push({ value: buf, quoted: "double", hasGlob: false });
+      }
+      return segs;
     }
     default:
       return [{ value: part.text, quoted: "none", hasGlob: false }];
@@ -199,10 +240,15 @@ function mapCommandNode(node: CommandNode): ShellCommand | null {
   if (node.type !== "Command") return null;
   const cmd: Command = node;
   const name = cmd.name?.value ?? cmd.name?.text ?? "";
+  const nameWord = cmd.name && cmd.name.type === "Word" ? mapWord(cmd.name) : undefined;
   const env: Record<string, string> = {};
+  const envWords: Record<string, ShellWord> = {};
   for (const p of cmd.prefix ?? []) {
     if (p.type === "Assignment" && p.name) {
       env[p.name] = p.value && "value" in p.value ? p.value.value : "";
+      if (p.value && p.value.type === "Word") {
+        envWords[p.name] = mapWord(p.value);
+      }
     }
   }
   const hasEnv = Object.keys(env).length > 0;
@@ -241,7 +287,9 @@ function mapCommandNode(node: CommandNode): ShellCommand | null {
     const mapped = mapRedirect(r);
     if (mapped) redirects.push(mapped);
   }
-  return hasEnv ? { name, args, words, redirects, env } : { name, args, words, redirects };
+  return hasEnv
+    ? { name, nameWord, args, words, redirects, env, envWords }
+    : { name, nameWord, args, words, redirects };
 }
 
 function mapPipelineNode(node: PipelineNode, logicalOp?: ShellLogicalOp): ShellPipeline {

@@ -98,7 +98,7 @@ function createMockDirectoryHandle(
 
 describe("@schemanix/web", () => {
   it("exports default hotkey, keyboard-trap defaults, and BrowserAidAuth", () => {
-    expect(SCHEMANIX_WEB_VERSION).toBe("0.5.0");
+    expect(SCHEMANIX_WEB_VERSION).toBe("0.6.0");
     expect(DEFAULT_TOGGLE_HOTKEY).toBe("Alt+Ctrl+`");
     const cfg = resolveWebConfig();
     expect(cfg.hotkey).toBe(DEFAULT_TOGGLE_HOTKEY);
@@ -345,7 +345,7 @@ describe("@schemanix/web", () => {
       false
     );
 
-    expect(app.version).toBe("0.5.0");
+    expect(app.version).toBe("0.6.0");
     expect(await app.vfs.readlink("/home/viosca/adventures/active")).toBe("/home/viosca/adventures/Alpha");
 
     // Mutate active adventure -> triggers Apollo refetch, bridge notice, and terminal warning

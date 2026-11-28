@@ -143,6 +143,7 @@ export interface SchemanixFileSystem {
   symlink(target: string, linkPath: string, signal?: AbortSignal): Promise<void>;
   readlink(linkPath: string, signal?: AbortSignal): Promise<string>;
   invalidatePath?(path: string): void;
+  resolveEntity?(id: string, signal?: AbortSignal): Promise<string | null>;
 }
 
 export interface DriverCapabilities {

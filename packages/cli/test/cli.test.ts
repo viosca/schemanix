@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,9 +9,12 @@ import { ShellSession } from "@schemanix/shell";
 import {
   CLI_VERSION,
   NodeLocalFsDriver,
+  buildRcloneMountArgs,
   createCliSession,
   createDefaultProgressReporter,
-  runCli
+  normalizeMountTarget,
+  runCli,
+  type SpawnedMountProcess
 } from "@schemanix/cli";
 
 function createMockSession(): ShellSession {
@@ -149,5 +153,147 @@ describe("@schemanix/cli", () => {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it("handles snx serve subcommand with live HTTP WebDAV and clean abort shutdown", async () => {
+    const session = createMockSession();
+    const out: string[] = [];
+    const err: string[] = [];
+    const ac = new AbortController();
+
+    const helpRes = await runCli(["serve", "--help"], {
+      writeOut: (t) => out.push(t),
+      writeErr: (t) => err.push(t)
+    });
+    expect(helpRes.exitCode).toBe(0);
+    expect(helpRes.stdout).toContain("snx serve");
+
+    const badPortRes = await runCli(["serve", "--port", "notanumber"], {
+      session,
+      writeOut: (t) => out.push(t),
+      writeErr: (t) => err.push(t)
+    });
+    expect(badPortRes.exitCode).toBe(2);
+
+    const badJsonAsRes = await runCli(["serve", "--json-as", "bad"], {
+      session,
+      writeOut: (t) => out.push(t),
+      writeErr: (t) => err.push(t)
+    });
+    expect(badJsonAsRes.exitCode).toBe(2);
+    expect(badJsonAsRes.stderr).toContain("Invalid --json-as value");
+
+    const mountHelpRes = await runCli(["mount", "--help"], {
+      writeOut: (t) => out.push(t),
+      writeErr: (t) => err.push(t)
+    });
+    expect(mountHelpRes.exitCode).toBe(0);
+    expect(mountHelpRes.stdout).toContain("--json-as");
+    expect(mountHelpRes.stdout).toContain("--show-fields");
+
+    let readyUrl = "";
+    const servePromise = runCli(
+      ["serve", "--port", "0", "--read-only", "--no-os-extensions", "--json-as", "dirs", "--show-fields"],
+      {
+        session,
+        signal: ac.signal,
+        writeOut: (t) => out.push(t),
+        writeErr: (t) => err.push(t),
+        onWebDavReady: async ({ url }) => {
+          readyUrl = url;
+          const res = await fetch(`${url}/`, { method: "OPTIONS" });
+          expect(res.status).toBe(200);
+          expect(res.headers.get("allow")).toBe("OPTIONS, PROPFIND, GET, HEAD");
+          ac.abort();
+        }
+      }
+    );
+
+    const serveRes = await servePromise;
+    expect(serveRes.exitCode).toBe(0);
+    expect(readyUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(serveRes.stdout).toContain("Mode: read-only | OS extensions: off");
+    expect(serveRes.stdout).toContain("JSON: dirs | .fields: shown");
+    await expect(fetch(`${readyUrl}/`, { method: "OPTIONS" })).rejects.toThrow();
+  });
+
+  it("handles snx mount with rclone spawn + clean unmount and missing-rclone fallback guidance", async () => {
+    const session = createMockSession();
+    expect(normalizeMountTarget(undefined, "win32")).toBe("S:");
+    expect(normalizeMountTarget("z", "win32")).toBe("Z:");
+    expect(normalizeMountTarget("s:\\", "win32")).toBe("S:");
+    expect(buildRcloneMountArgs("http://127.0.0.1:8765", "S:", { readOnly: true })).toEqual([
+      "mount",
+      ":webdav:",
+      "S:",
+      "--webdav-url",
+      "http://127.0.0.1:8765",
+      "--webdav-vendor",
+      "other",
+      "--vfs-cache-mode",
+      "writes",
+      "--volname",
+      "Schemanix",
+      "--dir-cache-time",
+      "5s",
+      "--read-only"
+    ]);
+
+    // 1. Missing rclone fallback prints WinFsp + net use guidance
+    const errOut: string[] = [];
+    const missingRes = await runCli(["mount", "S:"], {
+      session,
+      platform: "win32",
+      writeOut: () => undefined,
+      writeErr: (t) => errOut.push(t),
+      detectRcloneImpl: () => ({ available: false, bin: "rclone" })
+    });
+    expect(missingRes.exitCode).toBe(1);
+    expect(errOut.join("")).toContain("WinFsp.WinFsp");
+    expect(errOut.join("")).toContain("net use S:");
+
+    // 2. Available rclone spawns mount and tears down cleanly on AbortSignal
+    const ac = new AbortController();
+    let spawnedCmd = "";
+    let spawnedArgs: string[] = [];
+    let killedWith: string | number | undefined;
+
+    class MockChild extends EventEmitter implements SpawnedMountProcess {
+      pid = 4242;
+      stdout = null;
+      stderr = null;
+      kill(sig?: NodeJS.Signals | number): boolean {
+        killedWith = sig;
+        queueMicrotask(() => this.emit("exit", 0, null));
+        return true;
+      }
+    }
+
+    const mountRes = await runCli(["mount", "T:", "--port", "0"], {
+      session,
+      platform: "win32",
+      signal: ac.signal,
+      writeOut: () => undefined,
+      writeErr: () => undefined,
+      detectRcloneImpl: () => ({ available: true, bin: "rclone", versionLine: "rclone v1.68.0" }),
+      spawnMountImpl: (cmd, args) => {
+        spawnedCmd = cmd;
+        spawnedArgs = args;
+        return new MockChild();
+      },
+      onMounted: async ({ serverUrl, target }) => {
+        expect(target).toBe("T:");
+        const res = await fetch(`${serverUrl}/`, { method: "OPTIONS" });
+        expect(res.status).toBe(200);
+        ac.abort();
+      }
+    });
+
+    expect(mountRes.exitCode).toBe(0);
+    expect(spawnedCmd).toBe("rclone");
+    expect(spawnedArgs).toContain("--vfs-cache-mode");
+    expect(spawnedArgs).toContain("writes");
+    expect(spawnedArgs).toContain("T:");
+    expect(killedWith).toBe("SIGINT");
   });
 });

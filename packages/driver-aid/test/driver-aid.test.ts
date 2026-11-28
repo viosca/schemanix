@@ -20,6 +20,8 @@ function createStatefulMockTransport() {
       {
         id: "adv-1",
         shortId: "PPAY-feOMK7X",
+        scenarioId: "scn-1",
+        scenario: { id: "scn-1", shortId: "SCN-core1" },
         title: "She Chose You?!",
         tags: ["fantasy", "rpg"],
         createdAt: "2026-10-01T00:00:00Z",
@@ -91,6 +93,7 @@ function createStatefulMockTransport() {
         id: "scn-1",
         shortId: "SCN-core1",
         title: "Fantasy Core",
+        user: { id: "user-1", username: "Random_Variable" },
         createdAt: "2026-08-01T00:00:00Z",
         updatedAt: "2026-11-01T00:00:00Z",
         deletedAt: null,
@@ -112,6 +115,11 @@ function createStatefulMockTransport() {
     ]
   ]);
 
+  const userSettings: Record<string, unknown> = {
+    theme: "oled-black",
+    whatsNewAidungeonLastVisitedAt: "2026-11-01T00:00:00Z"
+  };
+
   const transport: GraphQLTransport = {
     async request<T>(operationName: string, _query: string, variables: Record<string, unknown> = {}): Promise<T> {
       calls.push({ operationName, variables });
@@ -122,8 +130,33 @@ function createStatefulMockTransport() {
             id: "user-1",
             username: "Random_Variable",
             createdAt: "2026-01-01T00:00:00Z",
-            settings: { theme: "oled-black" },
+            settings: { ...userSettings },
             continueAdventure: { shortId: "PPAY-feOMK7X", title: "She Chose You?!" }
+          }
+        } as T;
+      }
+
+      if (operationName === "SaveUserSettings") {
+        const incoming = (variables.settings ?? {}) as Record<string, unknown>;
+        if ("whatsNewAidungeonLastVisitedAt" in incoming) {
+          throw new Error("BAD_USER_INPUT: Use the dedicated What's New mutations to update this state");
+        }
+        for (const [k, v] of Object.entries(incoming)) {
+          if (v === null) {
+            delete userSettings[k];
+          } else {
+            userSettings[k] = v;
+          }
+        }
+        return {
+          saveSettings: {
+            code: "SUCCESS",
+            success: true,
+            message: "Successfully saved settings",
+            user: {
+              id: "user-1",
+              settings: { ...userSettings }
+            }
           }
         } as T;
       }
@@ -136,6 +169,16 @@ function createStatefulMockTransport() {
               id: "user-mw",
               username: "MilesWinter",
               createdAt: "2024-01-01T00:00:00Z",
+              publishedCreationsCount: 1
+            }
+          } as T;
+        }
+        if (username.toLowerCase() === "lionhearted ricky") {
+          return {
+            user: {
+              id: "user-lr",
+              username: "Lionhearted Ricky",
+              createdAt: "2025-01-01T00:00:00Z",
               publishedCreationsCount: 1
             }
           } as T;
@@ -154,6 +197,28 @@ function createStatefulMockTransport() {
           searchTerm?: string;
           sortOrder?: string;
         };
+        if (input.profileSurface && input.username === "Lionhearted Ricky") {
+          return {
+            search: {
+              total: 1,
+              hasMore: false,
+              items:
+                input.contentType === "scenario"
+                  ? [
+                      {
+                        id: "scn-dark",
+                        shortId: "pzzlwxJzsz-N",
+                        title: "You, the Dark Lord",
+                        published: true,
+                        unlisted: false,
+                        adventuresPlayed: 101353,
+                        user: { id: "user-lr", username: "Lionhearted Ricky" }
+                      }
+                    ]
+                  : []
+            }
+          } as T;
+        }
         if (input.profileSurface && input.username === "MilesWinter") {
           return {
             search: {
@@ -226,6 +291,21 @@ function createStatefulMockTransport() {
               user: { id: "user-mw", username: "MilesWinter" },
               state: {
                 prompt: "Public scenario prompt.",
+                storyCards: []
+              }
+            }
+          } as T;
+        }
+        if (sid === "pzzlwxJzsz-N") {
+          return {
+            scenario: {
+              id: "scn-dark",
+              shortId: "pzzlwxJzsz-N",
+              title: "You, the Dark Lord",
+              published: true,
+              user: { id: "user-lr", username: "Lionhearted Ricky" },
+              state: {
+                prompt: "Rule the realm.",
                 storyCards: []
               }
             }
@@ -776,5 +856,60 @@ describe("@schemanix/driver-aid", () => {
     // Scenario cache was NOT invalidated by targeting adventure actionWindow
     await vfs.readFile("/home/Random_Variable/scenarios/Fantasy Core/prompt", "utf-8");
     expect(calls.filter((c) => c.operationName === "GetScenarioDetails")).toHaveLength(1);
+  });
+
+  it("exposes ~/settings as j:rw writable via saveSettings and maps schemanix.env via voyage_tts_engine", async () => {
+    const { transport, calls } = createStatefulMockTransport();
+    const driver = new AidDriver({ transport });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    const st = await vfs.stat("/home/Random_Variable/settings");
+    expect(st.modeTag).toBe("j:rw");
+
+    // Writing JSON object creates settings.schemanix.env via voyage_tts_engine without resending whatsNew
+    await vfs.writeFile(
+      "/home/Random_Variable/settings",
+      JSON.stringify({ theme: "light", schemanix: { env: { FOO: "bar_val" } } })
+    );
+    // Writing a JSON leaf inside existing schemanix.env works via j:rw JSON-tree traversal
+    await vfs.writeFile("/home/Random_Variable/settings/schemanix/env/BAR", "baz_val");
+
+    const saveCalls = calls.filter((c) => c.operationName === "SaveUserSettings");
+    expect(saveCalls).toHaveLength(2);
+    expect(saveCalls[0].variables.settings).not.toHaveProperty("whatsNewAidungeonLastVisitedAt");
+    expect(saveCalls[0].variables.settings).toHaveProperty("voyage_tts_engine");
+
+    const projected = JSON.parse(
+      (await vfs.readFile("/home/Random_Variable/settings", "utf-8")) as string
+    ) as Record<string, any>;
+    expect(projected.theme).toBe("light");
+    expect(projected.schemanix?.env?.FOO).toBe("bar_val");
+    expect(projected.schemanix?.env?.BAR).toBe("baz_val");
+    expect(projected).not.toHaveProperty("voyage_tts_engine");
+  });
+
+  it("supports resolveEntity by shortId, canonicalPath on search nodes, and originId on adventures", async () => {
+    const { transport } = createStatefulMockTransport();
+    const driver = new AidDriver({ transport });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    expect(await vfs.resolveEntity("pzzlwxJzsz-N")).toBe(
+      "/home/Lionhearted Ricky/scenarios/You, the Dark Lord"
+    );
+    expect(await vfs.resolveEntity("PPAY-feOMK7X")).toBe(
+      "/home/Random_Variable/adventures/She Chose You?!"
+    );
+    expect(await vfs.resolveEntity("NOPE-999")).toBeNull();
+
+    const searchByIdStat = await vfs.stat("/search/by-id/pzzlwxJzsz-N");
+    expect(searchByIdStat.owner).toBe("Lionhearted Ricky");
+    expect(searchByIdStat.metadata?.canonicalPath).toBe(
+      "/home/Lionhearted Ricky/scenarios/You, the Dark Lord"
+    );
+
+    const activeAdvStat = await vfs.stat("/home/Random_Variable/adventures/active");
+    expect(activeAdvStat.metadata?.originId).toBe("SCN-core1");
   });
 });

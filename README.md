@@ -80,6 +80,7 @@ Schemanix combines clean custom kernel abstractions with focused, zero-bloat ope
 
 ## 📚 Documentation & Guidelines
 
+* **[MANUAL.md](MANUAL.md)**: **User Manual & Getting Started Guide** — Browser web shell (`Alt+Ctrl+\``), Windows `snx` CLI, `/local` host mounts, WebDAV + WinFsp + `rclone` drive mounting, `$PATH` scripts, and `~/settings` environment persistence.
 * **[GOLDEN_RULES.md](GOLDEN_RULES.md)**: **Mandatory Developer Tenets** — 7 golden rules guaranteeing cross-platform portability, zero kernel domain leakage, universal runtime compatibility, and safety guardrails.
 * **[ARCHITECTURE.md](ARCHITECTURE.md)**: Monorepo topology, 4-layer architecture, swappable `ShellParser` IR, VFS syscall contract, and `@schemanix/driver-aid` design.
 * **[PLANNING.md](PLANNING.md)**: Session-by-session implementation roadmap, `aid-getopt` POSIX mode prerequisite, and verification checkpoints.

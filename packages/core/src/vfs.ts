@@ -1185,4 +1185,21 @@ export class SchemanixVFS implements SchemanixFileSystem {
     }
     return this.driverReadlink(resolved.mount, resolved.virtualPath, signal);
   }
+
+  async resolveEntity(id: string, signal?: AbortSignal): Promise<string | null> {
+    const cleanId = id.trim();
+    if (!cleanId || cleanId.includes("/")) return null;
+    for (const m of this.mounts) {
+      if (typeof m.driver.resolveEntity !== "function") continue;
+      const res = await this.runMutation(
+        m.driver,
+        () => m.driver.resolveEntity!(cleanId, signal),
+        signal
+      );
+      if (res) {
+        return m.mountPoint === "/" ? normalizePath(res) : joinPath(m.mountPoint, res);
+      }
+    }
+    return null;
+  }
 }

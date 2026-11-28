@@ -642,8 +642,8 @@ describe("@schemanix/shell", () => {
     const lsFull = await session.execute("TZ=UTC ls -T ~/scenarios");
     expect(lsFull.stdout).toContain("2026-11-24-12:34:56.UTC");
 
-    // 2. ls -O & ls -v
-    const lsStats = await session.execute("ls -lh -O plays,votes,flags ~/scenarios");
+    // 2. ls -O & ls -v (with -H human-readable)
+    const lsStats = await session.execute("ls -lH -O plays,votes,flags ~/scenarios");
     expect(lsStats.stdout).toContain("PLAYS");
     expect(lsStats.stdout).toContain("VOTES");
     expect(lsStats.stdout).toContain("FLAGS");
@@ -682,7 +682,7 @@ describe("@schemanix/shell", () => {
     expect((await session.execute("ll ~/scenarios")).stdout).toContain("Cyber Sprawl");
 
     // Self-referential alias safety
-    await session.execute("alias ls='ls -h'");
+    await session.execute("alias ls='ls -H'");
     const selfAliasLs = await session.execute("ls -l ~/scenarios");
     expect(selfAliasLs.exitCode).toBe(0);
     expect(selfAliasLs.stdout).toContain("1.3Kp");
@@ -1469,5 +1469,340 @@ describe("@schemanix/shell", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("supports JSON /bin specs, -h/--help, man -y/-j, $PATH scripts, and export -s persistence", async () => {
+    const localFs = new MemoryHostDriver();
+    const homeSettingsDriver = new MemoryHostDriver();
+    const persistenceStore = new Map<string, string>();
+    const persistence = {
+      getItem: (k: string) => persistenceStore.get(k) ?? null,
+      setItem: (k: string, v: string) => persistenceStore.set(k, v),
+      removeItem: (k: string) => persistenceStore.delete(k)
+    };
+
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", homeSettingsDriver);
+    vfs.mount("/local", localFs);
+    await vfs.mkdir("/home");
+    await vfs.mkdir("/home/viosca");
+    await vfs.writeFile("/home/viosca/settings", JSON.stringify({ theme: "dark" }, null, 2));
+
+    const session = new ShellSession({
+      vfs,
+      user: "viosca",
+      home: "/home/viosca",
+      cwd: "/local",
+      color: false,
+      persistence
+    });
+    expect(session.env.PATH).toBe("/bin:/local/bin");
+
+    // 1. /bin entries are self-describing j:ro JSON specs
+    const binStat = await vfs.stat("/bin/ls");
+    expect(binStat.modeTag).toBe("j:ro");
+    const jsonSpecOut = await session.execute("json -r .name /bin/ls");
+    expect(jsonSpecOut.exitCode).toBe(0);
+    expect(jsonSpecOut.stdout.trim()).toBe("ls");
+
+    const catYaml = await session.execute("cat -y /bin/cat");
+    expect(catYaml.exitCode).toBe(0);
+    expect(catYaml.stdout).toContain("name: cat");
+    expect(catYaml.stdout).toContain("options:");
+
+    // 2. Universal -h / --help (with -y / -j) and echo -h preservation
+    const lsHelp = await session.execute("ls -h");
+    expect(lsHelp.exitCode).toBe(0);
+    expect(lsHelp.stdout).toContain("--human-readable");
+
+    const grepHelpYaml = await session.execute("grep --help -y");
+    expect(grepHelpYaml.exitCode).toBe(0);
+    expect(grepHelpYaml.stdout).toContain("name: grep");
+
+    const echoDashH = await session.execute("echo -h");
+    expect(echoDashH.exitCode).toBe(0);
+    expect(echoDashH.stdout).toBe("-h\n");
+
+    const manYaml = await session.execute("man -y json");
+    expect(manYaml.exitCode).toBe(0);
+    expect(manYaml.stdout).toContain("name: json");
+
+    const manJson = await session.execute("man -j pwd");
+    expect(manJson.exitCode).toBe(0);
+    expect(JSON.parse(manJson.stdout).name).toBe("pwd");
+
+    const manTopic = await session.execute("man schemanix");
+    expect(manTopic.exitCode).toBe(0);
+    expect(manTopic.stdout).toContain("Schemanix Virtual Filesystem");
+
+    // 3. $PATH lookup, /bin/<cmd>, and executable VFS scripts with $0, $1..$N, $#
+    expect((await session.execute("/bin/pwd")).stdout.trim()).toBe("/local");
+
+    await vfs.mkdir("/local/bin");
+    await vfs.writeFile(
+      "/local/bin/greeter",
+      "#!/bin/sh\necho \"$0|$#|first=$1|second=$2|all=$*\"\n"
+    );
+    await vfs.writeFile("/local/local_run.sh", "echo \"ran:$1\"\n");
+
+    const whichRes = await session.execute("which ls greeter");
+    expect(whichRes.exitCode).toBe(0);
+    expect(whichRes.stdout).toBe("/bin/ls\n/local/bin/greeter\n");
+
+    const scriptRes = await session.execute("greeter alpha beta");
+    expect(scriptRes.exitCode).toBe(0);
+    expect(scriptRes.stdout).toBe("/local/bin/greeter|2|first=alpha|second=beta|all=alpha beta\n");
+
+    const relScriptRes = await session.execute("./local_run.sh hello");
+    expect(relScriptRes.exitCode).toBe(0);
+    expect(relScriptRes.stdout).toBe("ran:hello\n");
+
+    // Recursion guard on self-invoking script
+    await vfs.writeFile("/local/bin/loop", "loop\n");
+    const loopRes = await session.execute("loop");
+    expect(loopRes.exitCode).toBe(1);
+    expect(loopRes.stderr).toContain("recursion limit");
+
+    // 4. export -s persists env vars to ~/settings and reloads on fresh session
+    const exportSave = await session.execute("export -s CUSTOM_VAR=persist_ok PATH=/bin:/local/bin");
+    expect(exportSave.exitCode).toBe(0);
+    expect(session.env.CUSTOM_VAR).toBe("persist_ok");
+
+    const savedSettings = JSON.parse(
+      (await vfs.readFile("/home/viosca/settings", "utf-8")) as string
+    ) as Record<string, any>;
+    expect(savedSettings.schemanix.env.CUSTOM_VAR).toBe("persist_ok");
+
+    const session2 = new ShellSession({
+      vfs,
+      user: "viosca",
+      home: "/home/viosca",
+      cwd: "/local",
+      persistence
+    });
+    await session2.loadStartupFiles();
+    expect(session2.env.CUSTOM_VAR).toBe("persist_ok");
+
+    // Fallback to ~/.bashrc when ~/settings is missing
+    const vfsFallback = new SchemanixVFS({ disableRateLimiting: true });
+    vfsFallback.mount("/", new MemoryHostDriver());
+    const rcStore = new Map<string, string>();
+    const rcPersistence = {
+      getItem: (k: string) => rcStore.get(k) ?? null,
+      setItem: (k: string, v: string) => rcStore.set(k, v),
+      removeItem: (k: string) => rcStore.delete(k)
+    };
+    const fallbackSession1 = new ShellSession({
+      vfs: vfsFallback,
+      user: "viosca",
+      home: "/home/viosca",
+      persistence: rcPersistence
+    });
+    expect((await fallbackSession1.execute("export -s RC_VAR=rc_ok")).exitCode).toBe(0);
+
+    const fallbackSession2 = new ShellSession({
+      vfs: vfsFallback,
+      user: "viosca",
+      home: "/home/viosca",
+      persistence: rcPersistence
+    });
+    await fallbackSession2.loadStartupFiles();
+    expect(fallbackSession2.env.RC_VAR).toBe("rc_ok");
+  });
+
+  it("supports $(...) & backtick command substitution, ~'User Name', ownerof/pathof/idof/originof, and cd -o <id>", async () => {
+    const transport: GraphQLTransport = {
+      async request<T>(
+        operationName: string,
+        _query: string,
+        variables: Record<string, unknown> = {}
+      ): Promise<T> {
+        if (operationName === "UserContextGetUser") {
+          return {
+            user: {
+              id: "u1",
+              username: "viosca",
+              continueAdventure: { shortId: "ADV1", title: "Night City" }
+            }
+          } as T;
+        }
+        if (operationName === "SearchMyContent") {
+          const input = (variables.input ?? {}) as {
+            contentType?: string;
+            username?: string;
+            profileSurface?: boolean;
+          };
+          if (input.profileSurface && input.username === "Lionhearted Ricky") {
+            return {
+              search: {
+                items:
+                  input.contentType === "scenario"
+                    ? [
+                        {
+                          id: "s-dark",
+                          shortId: "pzzlwxJzsz-N",
+                          title: "You, the Dark Lord",
+                          published: true,
+                          adventuresPlayed: 101353,
+                          user: { id: "u-lr", username: "Lionhearted Ricky" }
+                        }
+                      ]
+                    : []
+              }
+            } as T;
+          }
+          if (!input.profileSurface && input.contentType === "adventure") {
+            return {
+              search: {
+                items: [
+                  {
+                    id: "a1",
+                    shortId: "ADV1",
+                    title: "Night City",
+                    editedAt: "2026-11-24T12:00:00Z"
+                  }
+                ]
+              }
+            } as T;
+          }
+          if (
+            (!input.profileSurface && input.contentType === "scenario") ||
+            input.sortOrder === "popular"
+          ) {
+            return {
+              search: {
+                items: [
+                  {
+                    id: "s-dark",
+                    shortId: "pzzlwxJzsz-N",
+                    title: "You, the Dark Lord",
+                    published: true,
+                    adventuresPlayed: 101353,
+                    user: { id: "u-lr", username: "Lionhearted Ricky" }
+                  }
+                ]
+              }
+            } as T;
+          }
+          return { search: { items: [] } } as T;
+        }
+        if (operationName === "GetPublicUser") {
+          const username = String(variables.username || "");
+          if (username.toLowerCase() === "lionhearted ricky") {
+            return {
+              user: {
+                id: "u-lr",
+                username: "Lionhearted Ricky",
+                createdAt: "2025-01-01T00:00:00Z",
+                publishedCreationsCount: 1
+              }
+            } as T;
+          }
+          return { user: null } as T;
+        }
+        if (operationName === "GetScenarioDetails") {
+          if (variables.shortId === "pzzlwxJzsz-N") {
+            return {
+              scenario: {
+                id: "s-dark",
+                shortId: "pzzlwxJzsz-N",
+                title: "You, the Dark Lord",
+                published: true,
+                user: { id: "u-lr", username: "Lionhearted Ricky" },
+                state: { prompt: "Rule.", storyCards: [] }
+              }
+            } as T;
+          }
+          return { scenario: null } as T;
+        }
+        if (operationName === "GetGameplayAdventure") {
+          if (variables.shortId === "ADV1") {
+            return {
+              adventure: {
+                id: "a1",
+                shortId: "ADV1",
+                scenarioId: "s-dark",
+                scenario: { id: "s-dark", shortId: "pzzlwxJzsz-N" },
+                title: "Night City",
+                storyCards: [],
+                actionWindow: []
+              }
+            } as T;
+          }
+          return { adventure: null } as T;
+        }
+        if (operationName === "GetAdventureScripts") {
+          return { adventureScripts: [] } as T;
+        }
+        return {} as T;
+      }
+    };
+
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", new AidDriver({ transport }));
+    const session = new ShellSession({
+      vfs,
+      user: "viosca",
+      home: "/home/viosca",
+      cwd: "/search/scenarios/popular",
+      color: false
+    });
+
+    // 1. ownerof by shortId & local path, with spaces preserved via newline-default IFS
+    expect((await session.execute("ownerof pzzlwxJzsz-N")).stdout).toBe(
+      "/home/Lionhearted Ricky\n"
+    );
+    expect((await session.execute("ownerof -n pzzlwxJzsz-N")).stdout).toBe("Lionhearted Ricky\n");
+    expect((await session.execute("ownerof 'You, the Dark Lord'")).stdout).toBe(
+      "/home/Lionhearted Ricky\n"
+    );
+
+    // 2. Unquoted $(...) and backtick `...` command substitution preserve usernames with spaces
+    const cdSub = await session.execute("cd $(ownerof pzzlwxJzsz-N)");
+    expect(cdSub.exitCode).toBe(0);
+    expect(session.cwd).toBe("/home/Lionhearted Ricky");
+
+    const backtickRes = await session.execute("ls `ownerof pzzlwxJzsz-N`/scenarios");
+    expect(backtickRes.exitCode).toBe(0);
+    expect(backtickRes.stdout).toContain("You, the Dark Lord");
+
+    // 3. Quoted tilde username ~'Lionhearted Ricky'/scenarios
+    const tildeCd = await session.execute("cd ~'Lionhearted Ricky'/scenarios");
+    expect(tildeCd.exitCode).toBe(0);
+    expect(session.cwd).toBe("/home/Lionhearted Ricky/scenarios");
+
+    // 4. pathof, realpath, idof, and assignment/redirect command substitution
+    expect((await session.execute("pathof pzzlwxJzsz-N")).stdout).toBe(
+      "/home/Lionhearted Ricky/scenarios/You, the Dark Lord\n"
+    );
+    expect((await session.execute("realpath ~/adventures/active")).stdout).toBe(
+      "/home/viosca/adventures/Night City\n"
+    );
+    expect((await session.execute("idof 'You, the Dark Lord'")).stdout).toBe("pzzlwxJzsz-N\n");
+    await session.execute("X=$(idof ~/adventures/active)");
+    expect(session.env.X).toBe("ADV1");
+
+    // 5. originof resolves directly and from child directories (storyCards), plus nested substitution
+    expect((await session.execute("originof ~/adventures/active")).stdout).toBe(
+      "/home/Lionhearted Ricky/scenarios/You, the Dark Lord\n"
+    );
+    await session.execute("cd ~/adventures/active/storyCards");
+    expect((await session.execute("originof")).stdout).toBe(
+      "/home/Lionhearted Ricky/scenarios/You, the Dark Lord\n"
+    );
+    expect((await session.execute("ownerof $(originof)")).stdout).toBe(
+      "/home/Lionhearted Ricky\n"
+    );
+
+    // 6. cd -o <id> shortcut
+    const cdOwnerId = await session.execute("cd -o pzzlwxJzsz-N");
+    expect(cdOwnerId.exitCode).toBe(0);
+    expect(session.cwd).toBe("/home/Lionhearted Ricky");
+
+    // 7. Failed substitution inside `cd $(...)` preserves exitCode and does not teleport to $HOME
+    const prevCwd = session.cwd;
+    const failedCd = await session.execute("cd $(ownerof missing_id_999)");
+    expect(failedCd.exitCode).toBe(1);
+    expect(session.cwd).toBe(prevCwd);
   });
 });

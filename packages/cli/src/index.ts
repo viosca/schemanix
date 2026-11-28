@@ -15,11 +15,20 @@ import {
 } from "@schemanix/shell";
 import { createAidClient, loadCliEnv } from "./auth.js";
 import { NodeLocalFsDriver } from "./local-fs-driver.js";
+import {
+  SchemanixWebDavServer,
+  mountWithRclone,
+  type CardsProjectionMode,
+  type JsonProjectionMode,
+  type RcloneDetectionResult,
+  type SpawnedMountProcess
+} from "./webdav/index.js";
 
 export * from "./auth.js";
 export * from "./local-fs-driver.js";
+export * from "./webdav/index.js";
 
-export const CLI_VERSION = "0.5.0";
+export const CLI_VERSION = "0.6.0";
 
 export interface CliRunResult {
   exitCode: number;
@@ -149,6 +158,10 @@ function getHelpText(): string {
     `schemanix (snx) v${CLI_VERSION} — Schema-Native Virtual Operating System`,
     "",
     "Usage: snx [options] [command...]",
+    "       snx serve [options]       Start loopback WebDAV server (127.0.0.1)",
+    "       snx mount [S:] [options]  Mount Schemanix VFS as a drive via rclone + WinFsp",
+    "",
+    "Options:",
     "  -c, --command <cmd>     Execute command string and exit",
     "  -a, --adventure <id>    Override /adventures/active shortId",
     "  -l, --local <dir>       Mount host directory at /local (default: cwd)",
@@ -161,20 +174,382 @@ function getHelpText(): string {
   ].join("\n");
 }
 
+function getServeHelpText(): string {
+  return [
+    `schemanix (snx) serve v${CLI_VERSION} — Loopback WebDAV Server`,
+    "",
+    "Usage: snx serve [options]",
+    "  -p, --port <port>       TCP port on 127.0.0.1 (default: 8765)",
+    "  -r, --read-only         Mount WebDAV server in read-only mode",
+    "      --os-extensions     Project .json/.js/.txt extensions (default: enabled)",
+    "      --no-os-extensions  Keep raw extensionless VFS names",
+    "      --cards-as <mode>   Project StoryCards as 'files' (default) or 'dirs'",
+    "      --json-as <mode>    Project all j:* JSON nodes as 'files' (default) or 'dirs'",
+    "      --show-fields       List virtual .fields/ directories in Explorer/rclone",
+    "  -a, --adventure <id>    Override /adventures/active shortId",
+    "  -l, --local <dir>       Mount host directory at /local (default: cwd)",
+    "      --no-local          Disable /local host directory mount",
+    "      --endpoint <url>    Custom GraphQL endpoint",
+    "      --token <jwt>       Explicit Firebase/Bearer token",
+    "  -h, --help              Display serve help"
+  ].join("\n");
+}
+
+function getMountHelpText(): string {
+  return [
+    `schemanix (snx) mount v${CLI_VERSION} — Mount VFS via rclone / WinFsp`,
+    "",
+    "Usage: snx mount [drive:|mountpoint] [options]",
+    "  drive:                  Target Windows drive letter (default: S:) or POSIX path",
+    "  -p, --port <port>       Loopback WebDAV port (default: 8765)",
+    "  -r, --read-only         Mount filesystem in read-only mode",
+    "      --os-extensions     Project .json/.js/.txt extensions (default: enabled)",
+    "      --no-os-extensions  Keep raw extensionless VFS names",
+    "      --cards-as <mode>   Project StoryCards as 'files' (default) or 'dirs'",
+    "      --json-as <mode>    Project all j:* JSON nodes as 'files' (default) or 'dirs'",
+    "      --show-fields       List virtual .fields/ directories in Explorer/rclone",
+    "      --rclone-bin <path> Custom path to rclone binary",
+    "  -a, --adventure <id>    Override /adventures/active shortId",
+    "  -l, --local <dir>       Mount host directory at /local (default: cwd)",
+    "      --no-local          Disable /local host directory mount",
+    "      --endpoint <url>    Custom GraphQL endpoint",
+    "      --token <jwt>       Explicit Firebase/Bearer token",
+    "  -h, --help              Display mount help"
+  ].join("\n");
+}
+
 export interface RunCliDependencies {
   session?: ShellSession;
   startRepl?: (session: ShellSession) => Promise<number>;
   writeOut?: (text: string) => void;
   writeErr?: (text: string) => void;
+  signal?: AbortSignal;
+  onWebDavReady?: (info: {
+    host: string;
+    port: number;
+    url: string;
+    server: SchemanixWebDavServer;
+  }) => void;
+  onMounted?: (info: { target: string; serverUrl: string; port: number }) => void;
+  detectRcloneImpl?: (bin: string) => RcloneDetectionResult;
+  spawnMountImpl?: (command: string, args: string[]) => SpawnedMountProcess;
+  platform?: NodeJS.Platform;
+}
+
+const VALUE_TAKING_FLAGS = new Set([
+  "-c",
+  "--command",
+  "-a",
+  "--adventure",
+  "-l",
+  "--local",
+  "--endpoint",
+  "--token",
+  "-p",
+  "--port",
+  "--cards-as",
+  "--json-as",
+  "--rclone-bin"
+]);
+
+function extractSubcommand(
+  argv: string[]
+): { subcommand: "serve" | "mount" | null; subArgv: string[] } {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") break;
+    if (arg.startsWith("-")) {
+      if (VALUE_TAKING_FLAGS.has(arg) && i + 1 < argv.length) {
+        i++;
+      }
+      continue;
+    }
+    if (arg === "serve" || arg === "mount") {
+      return {
+        subcommand: arg,
+        subArgv: [...argv.slice(0, i), ...argv.slice(i + 1)]
+      };
+    }
+    break;
+  }
+  return { subcommand: null, subArgv: argv };
+}
+
+async function resolveSessionHomeUser(session: ShellSession): Promise<void> {
+  try {
+    const rootMount = (
+      session.vfs as unknown as {
+        getMounts?: () => ReadonlyArray<{ mountPoint: string; driver: unknown }>;
+      }
+    )
+      .getMounts?.()
+      .find((m) => m.mountPoint === "/");
+    const aidDrv = rootMount?.driver as
+      | { resolveHomeDirectory?: () => Promise<{ username: string }> }
+      | undefined;
+    if (aidDrv?.resolveHomeDirectory) {
+      const { username } = await aidDrv.resolveHomeDirectory();
+      session.setHomeUser(username);
+    }
+  } catch {
+    // Keep default '/' if auth token or user query is unavailable
+  }
+}
+
+function parseWebDavSubcommandFlags(argv: string[], extraSpec: Record<string, unknown> = {}) {
+  return parsePosixFlags(argv, {
+    "help|h": false,
+    "port|p=i": 8765,
+    "read-only|r": false,
+    "os-extensions": true,
+    "no-os-extensions": false,
+    "cards-as=s": "files",
+    "json-as=s": "files",
+    "show-fields": false,
+    "adventure|a=s": "",
+    "local|l=s": "",
+    "no-local": false,
+    "endpoint=s": "",
+    "token=s": "",
+    ...extraSpec
+  });
+}
+
+function validateWebDavSubcommandFlags(
+  parsed: ReturnType<typeof parseWebDavSubcommandFlags>
+): {
+  error?: string;
+  port: number;
+  readOnly: boolean;
+  osExtensions: boolean;
+  cardsAs: CardsProjectionMode;
+  jsonAs: JsonProjectionMode;
+  showFields: boolean;
+} {
+  if (parsed.errors.length > 0) {
+    return {
+      error: parsed.errors.join("\n"),
+      port: 8765,
+      readOnly: false,
+      osExtensions: true,
+      cardsAs: "files",
+      jsonAs: "files",
+      showFields: false
+    };
+  }
+  const rawPort = parsed.flags.port;
+  if (typeof rawPort !== "number" || !Number.isInteger(rawPort) || rawPort < 0 || rawPort > 65535) {
+    return {
+      error: `Invalid port '${String(rawPort)}'. Expected an integer between 0 and 65535.`,
+      port: 8765,
+      readOnly: false,
+      osExtensions: true,
+      cardsAs: "files",
+      jsonAs: "files",
+      showFields: false
+    };
+  }
+  const cardsAsRaw = String(parsed.flags["cards-as"] ?? "files").toLowerCase();
+  if (cardsAsRaw !== "files" && cardsAsRaw !== "dirs") {
+    return {
+      error: `Invalid --cards-as value '${cardsAsRaw}'. Expected 'files' or 'dirs'.`,
+      port: rawPort,
+      readOnly: false,
+      osExtensions: true,
+      cardsAs: "files",
+      jsonAs: "files",
+      showFields: false
+    };
+  }
+  const jsonAsRaw = String(parsed.flags["json-as"] ?? "files").toLowerCase();
+  if (jsonAsRaw !== "files" && jsonAsRaw !== "dirs") {
+    return {
+      error: `Invalid --json-as value '${jsonAsRaw}'. Expected 'files' or 'dirs'.`,
+      port: rawPort,
+      readOnly: false,
+      osExtensions: true,
+      cardsAs: cardsAsRaw as CardsProjectionMode,
+      jsonAs: "files",
+      showFields: false
+    };
+  }
+  const osExtensions = parsed.flags["no-os-extensions"]
+    ? false
+    : Boolean(parsed.flags["os-extensions"] ?? true);
+  return {
+    port: rawPort,
+    readOnly: Boolean(parsed.flags["read-only"]),
+    osExtensions,
+    cardsAs: cardsAsRaw as CardsProjectionMode,
+    jsonAs: jsonAsRaw as JsonProjectionMode,
+    showFields: Boolean(parsed.flags["show-fields"])
+  };
+}
+
+async function initSubcommandSession(
+  parsed: ReturnType<typeof parseWebDavSubcommandFlags>,
+  deps: RunCliDependencies
+): Promise<ShellSession> {
+  const session =
+    deps.session ??
+    createCliSession({
+      token: (parsed.flags.token as string) || undefined,
+      endpoint: (parsed.flags.endpoint as string) || undefined,
+      activeAdventureShortId: (parsed.flags.adventure as string) || undefined,
+      localDir: (parsed.flags.local as string) || undefined,
+      mountLocal: !parsed.flags["no-local"],
+      color: false
+    });
+  if (!deps.session) {
+    await resolveSessionHomeUser(session);
+  }
+  return session;
 }
 
 /**
- * Parses CLI flags and runs either a one-shot command or the interactive REPL.
+ * Executes `snx serve` to expose `SchemanixVFS` over loopback WebDAV (`127.0.0.1`).
+ */
+export async function runServeCommand(
+  argv: string[],
+  deps: RunCliDependencies = {}
+): Promise<CliRunResult> {
+  const writeOut = deps.writeOut ?? ((t: string) => process.stdout.write(t));
+  const writeErr = deps.writeErr ?? ((t: string) => process.stderr.write(t));
+  const parsed = parseWebDavSubcommandFlags(argv);
+
+  if (parsed.flags.help) {
+    const stdout = `${getServeHelpText()}\n`;
+    writeOut(stdout);
+    return { exitCode: 0, stdout, stderr: "" };
+  }
+
+  const validated = validateWebDavSubcommandFlags(parsed);
+  if (validated.error) {
+    const stderr = `${validated.error}\nRun 'snx serve --help' for usage.\n`;
+    writeErr(stderr);
+    return { exitCode: 2, stdout: "", stderr };
+  }
+
+  const session = await initSubcommandSession(parsed, deps);
+
+  const server = new SchemanixWebDavServer({
+    vfs: session.vfs,
+    port: validated.port,
+    readOnly: validated.readOnly,
+    osExtensions: validated.osExtensions,
+    cardsAs: validated.cardsAs,
+    jsonAs: validated.jsonAs,
+    showFields: validated.showFields
+  });
+
+  const info = await server.start();
+  const banner = [
+    `Schemanix WebDAV server listening on ${info.url}`,
+    `Mode: ${validated.readOnly ? "read-only" : "read-write"} | OS extensions: ${validated.osExtensions ? "on" : "off"} | Cards: ${validated.cardsAs} | JSON: ${validated.jsonAs}${validated.showFields ? " | .fields: shown" : ""}`,
+    "Press Ctrl+C to stop."
+  ].join("\n") + "\n";
+  writeOut(banner);
+
+  deps.onWebDavReady?.({ ...info, server });
+
+  try {
+    await new Promise<void>((resolve) => {
+      const cleanup = () => {
+        process.removeListener("SIGINT", onStop);
+        process.removeListener("SIGTERM", onStop);
+        deps.signal?.removeEventListener("abort", onStop);
+      };
+      const onStop = () => {
+        cleanup();
+        resolve();
+      };
+      if (deps.signal?.aborted) {
+        cleanup();
+        resolve();
+        return;
+      }
+      process.on("SIGINT", onStop);
+      process.on("SIGTERM", onStop);
+      deps.signal?.addEventListener("abort", onStop, { once: true });
+    });
+  } finally {
+    await server.stop();
+  }
+
+  return { exitCode: 0, stdout: banner, stderr: "" };
+}
+
+/**
+ * Executes `snx mount [drive:]` to serve WebDAV locally and mount via `rclone` + WinFsp.
+ */
+export async function runMountCommand(
+  argv: string[],
+  deps: RunCliDependencies = {}
+): Promise<CliRunResult> {
+  const writeOut = deps.writeOut ?? ((t: string) => process.stdout.write(t));
+  const writeErr = deps.writeErr ?? ((t: string) => process.stderr.write(t));
+  const parsed = parseWebDavSubcommandFlags(argv, { "rclone-bin=s": "" });
+
+  if (parsed.flags.help) {
+    const stdout = `${getMountHelpText()}\n`;
+    writeOut(stdout);
+    return { exitCode: 0, stdout, stderr: "" };
+  }
+
+  const validated = validateWebDavSubcommandFlags(parsed);
+  if (validated.error) {
+    const stderr = `${validated.error}\nRun 'snx mount --help' for usage.\n`;
+    writeErr(stderr);
+    return { exitCode: 2, stdout: "", stderr };
+  }
+
+  const session = await initSubcommandSession(parsed, deps);
+
+  let stdout = "";
+  let stderr = "";
+  const exitCode = await mountWithRclone({
+    vfs: session.vfs,
+    target: parsed.operands[0],
+    port: parsed.hasFlag("port") ? validated.port : undefined,
+    readOnly: validated.readOnly,
+    osExtensions: validated.osExtensions,
+    cardsAs: validated.cardsAs,
+    jsonAs: validated.jsonAs,
+    showFields: validated.showFields,
+    rcloneBin: (parsed.flags["rclone-bin"] as string) || undefined,
+    platform: deps.platform,
+    signal: deps.signal,
+    writeOut: (t) => {
+      stdout += t;
+      writeOut(t);
+    },
+    writeErr: (t) => {
+      stderr += t;
+      writeErr(t);
+    },
+    detectRcloneImpl: deps.detectRcloneImpl,
+    spawnImpl: deps.spawnMountImpl,
+    onMounted: deps.onMounted
+  });
+
+  return { exitCode, stdout, stderr };
+}
+
+/**
+ * Parses CLI flags and runs a subcommand (`serve`, `mount`), one-shot command, or interactive REPL.
  */
 export async function runCli(
   argv: string[],
   deps: RunCliDependencies = {}
 ): Promise<CliRunResult> {
+  const { subcommand, subArgv } = extractSubcommand(argv);
+  if (subcommand === "serve") {
+    return runServeCommand(subArgv, deps);
+  }
+  if (subcommand === "mount") {
+    return runMountCommand(subArgv, deps);
+  }
+
   const parsed = parsePosixFlags(argv, {
     "version|v": false,
     "help|h": false,
@@ -221,22 +596,7 @@ export async function runCli(
     });
 
   if (!deps.session) {
-    try {
-      const rootMount = (
-        session.vfs as unknown as {
-          getMounts?: () => ReadonlyArray<{ mountPoint: string; driver: unknown }>;
-        }
-      )
-        .getMounts?.()
-        .find((m) => m.mountPoint === "/");
-      const aidDrv = rootMount?.driver as { resolveHomeDirectory?: () => Promise<{ username: string }> } | undefined;
-      if (aidDrv?.resolveHomeDirectory) {
-        const { username } = await aidDrv.resolveHomeDirectory();
-        session.setHomeUser(username);
-      }
-    } catch {
-      // Keep default '/' if auth token or user query is unavailable
-    }
+    await resolveSessionHomeUser(session);
     await session.loadStartupFiles();
   }
 

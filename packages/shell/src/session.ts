@@ -6,9 +6,19 @@ import {
   type SchemanixDriver,
   type SchemanixFileSystem
 } from "@schemanix/core";
-import { ShellBinDriver } from "./bin-driver.js";
+import {
+  COMMAND_MANUALS,
+  ShellBinDriver,
+  formatCommandManual,
+  getCommandSpec
+} from "./bin-driver.js";
 import { createDefaultBuiltins } from "./builtins.js";
-import { expandCommandWords, expandStringValue } from "./expand.js";
+import { convertJsonYaml } from "./utils.js";
+import {
+  expandCommandWordsWithMeta,
+  expandSingleWord,
+  expandStringValue
+} from "./expand.js";
 import { defaultShellParser, shellQuoteName, type ShellCommand, type ShellParser } from "./index.js";
 import {
   DEFAULT_USER_BASHRC,
@@ -106,6 +116,10 @@ export interface TabCompletionResult {
   token: string;
 }
 
+export type ResolvedCommandTarget =
+  | { kind: "builtin"; commandName: string; path: string }
+  | { kind: "script"; path: string };
+
 const textDecoder = new TextDecoder();
 
 /**
@@ -141,6 +155,8 @@ export class ShellSession {
     options?: EditorOpenOptions
   ) => Promise<string | null>;
   private readonly builtins = createDefaultBuiltins();
+  private scriptDepth = 0;
+  private commandSubDepth = 0;
 
   cwd: string;
   lastExitCode = 0;
@@ -165,7 +181,7 @@ export class ShellSession {
       HOME: home,
       PWD: this.cwd,
       OLDPWD: this.cwd,
-      PATH: "/bin",
+      PATH: "/bin:/local/bin",
       USER: options.user ?? "schemanix",
       ...(options.env ?? {})
     };
@@ -247,6 +263,170 @@ export class ShellSession {
 
   hasCommand(name: string): boolean {
     return this.builtins.has(name);
+  }
+
+  async resolveCommandTarget(
+    name: string,
+    signal?: AbortSignal
+  ): Promise<ResolvedCommandTarget | null> {
+    if (!name) return null;
+
+    if (name.includes("/")) {
+      const targetPath = resolvePath(this.cwd, name, this.env.HOME);
+      if (targetPath.startsWith("/bin/")) {
+        const base = targetPath.slice(5);
+        if (base && !base.includes("/") && this.builtins.has(base)) {
+          return { kind: "builtin", commandName: base, path: `/bin/${base}` };
+        }
+      }
+      try {
+        const st = await this.vfs.stat(targetPath, signal);
+        if (st.type === "file") {
+          return { kind: "script", path: targetPath };
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    }
+
+    const pathEnv = this.env.PATH ?? "/bin:/local/bin";
+    const pathDirs = pathEnv
+      .split(":")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    for (const rawDir of pathDirs) {
+      const dir = resolvePath(this.cwd, rawDir, this.env.HOME);
+      if (dir === "/bin") {
+        if (this.builtins.has(name)) {
+          return { kind: "builtin", commandName: name, path: `/bin/${name}` };
+        }
+        continue;
+      }
+      const candidate = resolvePath(dir, name, this.env.HOME);
+      try {
+        const st = await this.vfs.stat(candidate, signal);
+        if (st.type === "file") {
+          return { kind: "script", path: candidate };
+        }
+      } catch {
+        // Continue scanning next $PATH directory
+      }
+    }
+
+    return null;
+  }
+
+  private formatHelpIfRequested(cmdName: string, args: string[]): string | null {
+    if (cmdName === "echo") return null;
+    const preDash: string[] = [];
+    for (const arg of args) {
+      if (arg === "--") break;
+      preDash.push(arg);
+    }
+    if (!preDash.includes("-h") && !preDash.includes("--help")) {
+      return null;
+    }
+    const spec = getCommandSpec(cmdName, this.getCommandNames());
+    if (preDash.includes("-j") || preDash.includes("--json")) {
+      return `${JSON.stringify(spec, null, 2)}\n`;
+    }
+    if (preDash.includes("-y") || preDash.includes("--yaml")) {
+      return convertJsonYaml(JSON.stringify(spec), "json", "yaml");
+    }
+    return formatCommandManual(spec);
+  }
+
+  private async invokeTarget(
+    target: ResolvedCommandTarget,
+    args: string[],
+    ctx: ShellCommandContext
+  ): Promise<number> {
+    if (target.kind === "builtin") {
+      const helpText = this.formatHelpIfRequested(target.commandName, args);
+      if (helpText !== null) {
+        ctx.writeOut(helpText);
+        return 0;
+      }
+      const handler = this.builtins.get(target.commandName);
+      if (!handler) {
+        ctx.writeErr(`${target.commandName}: command not found\n`);
+        return 127;
+      }
+      return handler(args, ctx);
+    }
+
+    return this.executeScriptFile(target.path, args, ctx);
+  }
+
+  private async executeScriptFile(
+    scriptPath: string,
+    args: string[],
+    ctx: ShellCommandContext
+  ): Promise<number> {
+    if (this.scriptDepth >= 16) {
+      ctx.writeErr(`${scriptPath}: script recursion limit exceeded (16)\n`);
+      return 1;
+    }
+
+    const raw = await this.vfs.readFile(scriptPath, "utf-8", ctx.signal);
+    const content = typeof raw === "string" ? raw : textDecoder.decode(raw);
+    const activeLines = content
+      .split(/\r?\n/)
+      .filter((line) => {
+        const t = line.trim();
+        return t.length > 0 && !t.startsWith("#");
+      })
+      .join("\n");
+
+    if (!activeLines.trim()) {
+      return 0;
+    }
+
+    const positionalKeys = new Set<string>(["0", "#", "@", "*"]);
+    for (let i = 1; i <= args.length; i++) positionalKeys.add(String(i));
+    for (const k of Object.keys(this.env)) {
+      if (/^[0-9]+$/.test(k)) positionalKeys.add(k);
+    }
+
+    const savedPositional = new Map<string, string | undefined>();
+    for (const key of positionalKeys) {
+      savedPositional.set(key, key in this.env ? this.env[key] : undefined);
+      if (/^[0-9]+$/.test(key)) {
+        delete this.env[key];
+      }
+    }
+
+    this.env["0"] = scriptPath;
+    this.env["#"] = String(args.length);
+    this.env["@"] = args.join(" ");
+    this.env["*"] = args.join(" ");
+    for (let i = 0; i < args.length; i++) {
+      this.env[String(i + 1)] = args[i];
+    }
+
+    this.scriptDepth += 1;
+    try {
+      const result = await this.execute(activeLines, {
+        signal: ctx.signal,
+        stdin: ctx.stdin,
+        color: ctx.useColor,
+        onStdout: (chunk) => ctx.writeOut(chunk),
+        onStderr: (chunk) => ctx.writeErr(chunk),
+        recordHistory: false
+      });
+      return result.exitCode;
+    } finally {
+      this.scriptDepth -= 1;
+      for (const [key, prev] of savedPositional.entries()) {
+        if (prev === undefined) {
+          delete this.env[key];
+        } else {
+          this.env[key] = prev;
+        }
+      }
+    }
   }
 
   async pageStep(promptText: string, signal?: AbortSignal): Promise<PagerAction | null> {
@@ -362,8 +542,11 @@ export class ShellSession {
       }
     }
 
-    const handler = this.builtins.get(targetName);
-    if (!handler) {
+    const target = await this.resolveCommandTarget(targetName, options.signal) ??
+      (!targetName.includes("/") && this.builtins.has(targetName)
+        ? ({ kind: "builtin", commandName: targetName, path: `/bin/${targetName}` } as const)
+        : null);
+    if (!target) {
       const msg = `${targetName}: command not found\n`;
       options.onStderr?.(msg);
       return { exitCode: 127, stdout: "", stderr: msg };
@@ -375,7 +558,7 @@ export class ShellSession {
     const size = this.getTerminalSizeHook?.() ?? { cols: 80, rows: 24 };
 
     try {
-      const exitCode = await handler(combinedArgs, {
+      const exitCode = await this.invokeTarget(target, combinedArgs, {
         session: this,
         stdin: options.stdin ?? "",
         signal: options.signal,
@@ -429,11 +612,45 @@ export class ShellSession {
     return this.openEditorHook(filePath, initialContent, signal, options);
   }
 
+  async runCommandSubstitution(
+    commandLine: string,
+    signal?: AbortSignal,
+    onStderr?: (chunk: string) => void
+  ): Promise<{ stdout: string; exitCode: number }> {
+    if (this.commandSubDepth >= 16) {
+      const msg = "command substitution recursion limit exceeded (16)\n";
+      onStderr?.(msg);
+      return { stdout: "", exitCode: 1 };
+    }
+    const prevExit = this.lastExitCode;
+    this.commandSubDepth += 1;
+    try {
+      const res = await this.execute(commandLine, {
+        signal,
+        color: false,
+        recordHistory: false,
+        onStderr
+      });
+      return {
+        stdout: res.stdout.replace(/(?:\r?\n)+$/, ""),
+        exitCode: res.exitCode
+      };
+    } finally {
+      this.commandSubDepth -= 1;
+      this.lastExitCode = prevExit;
+    }
+  }
+
   private expandCommandAlias(cmd: ShellCommand): ShellCommand {
     let current = cmd;
     const seen = new Set<string>();
 
-    while (this.aliases.has(current.name) && !seen.has(current.name)) {
+    while (
+      current.name &&
+      !current.nameWord?.segments.some((s) => s.commandSub !== undefined) &&
+      this.aliases.has(current.name) &&
+      !seen.has(current.name)
+    ) {
       seen.add(current.name);
       const rawAlias = this.aliases.get(current.name);
       if (!rawAlias) break;
@@ -476,9 +693,11 @@ export class ShellSession {
 
       current = {
         name: ac.name,
+        nameWord: ac.nameWord,
         args: [...ac.args, ...current.args],
         words: [...acWords, ...curWords],
-        redirects: [...ac.redirects, ...current.redirects]
+        redirects: [...ac.redirects, ...current.redirects],
+        ...(current.env ? { env: current.env, envWords: current.envWords } : {})
       };
     }
 
@@ -502,19 +721,32 @@ export class ShellSession {
       return { exitCode: 130, stdout: "", stderr: msg };
     }
 
-    // Bare variable assignments (e.g. FOO=bar) without a command name set session env
+    let stderr = "";
+    const onSubStderr = (chunk: string) => {
+      stderr += chunk;
+      onStderr?.(chunk);
+    };
+
+    // Bare variable assignments (e.g. FOO=bar or X=$(idof)) without a command name set session env
     if (!cmd.name && cmd.env) {
+      let lastSubExitCode = 0;
       for (const [k, v] of Object.entries(cmd.env)) {
-        this.env[k] = expandStringValue(v, this);
+        const res = await expandSingleWord(cmd.envWords?.[k], v, this, signal, onSubStderr);
+        this.env[k] = res.value;
+        if (res.exitCode !== 0) {
+          lastSubExitCode = res.exitCode;
+        }
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      this.lastExitCode = lastSubExitCode;
+      return { exitCode: lastSubExitCode, stdout: "", stderr };
     }
 
     const savedEnvEntries: Array<[string, string | undefined]> = [];
     if (cmd.env) {
       for (const [k, v] of Object.entries(cmd.env)) {
         savedEnvEntries.push([k, k in this.env ? this.env[k] : undefined]);
-        this.env[k] = expandStringValue(v, this);
+        const res = await expandSingleWord(cmd.envWords?.[k], v, this, signal, onSubStderr);
+        this.env[k] = res.value;
       }
     }
 
@@ -529,12 +761,22 @@ export class ShellSession {
       }
     };
 
-    const handler = this.builtins.get(cmd.name);
-    if (!handler) {
+    let effectiveCmdName = cmd.name;
+    if (cmd.nameWord?.segments.some((s) => s.commandSub !== undefined || s.value.includes("$"))) {
+      const nameRes = await expandSingleWord(cmd.nameWord, cmd.name, this, signal, onSubStderr);
+      effectiveCmdName = nameRes.value;
+    }
+
+    const resolvedTarget =
+      (await this.resolveCommandTarget(effectiveCmdName, signal)) ??
+      (!effectiveCmdName.includes("/") && this.builtins.has(effectiveCmdName)
+        ? ({ kind: "builtin", commandName: effectiveCmdName, path: `/bin/${effectiveCmdName}` } as const)
+        : null);
+    if (!resolvedTarget) {
       restoreCommandEnv();
-      const msg = `${cmd.name}: command not found\n`;
+      const msg = `${effectiveCmdName || cmd.name}: command not found\n`;
       onStderr?.(msg);
-      return { exitCode: 127, stdout: "", stderr: msg };
+      return { exitCode: 127, stdout: "", stderr: `${stderr}${msg}` };
     }
 
     let effectiveStdin = stdin;
@@ -542,8 +784,14 @@ export class ShellSession {
 
     try {
       for (const redir of cmd.redirects) {
-        const expandedTarget = expandStringValue(redir.target, this);
-        const targetPath = resolvePath(this.cwd, expandedTarget, this.env.HOME);
+        const redirRes = await expandSingleWord(
+          redir.word,
+          redir.target,
+          this,
+          signal,
+          onSubStderr
+        );
+        const targetPath = resolvePath(this.cwd, redirRes.value, this.env.HOME);
         if (redir.kind === "<") {
           const content = await this.vfs.readFile(targetPath, "utf-8", signal);
           effectiveStdin = typeof content === "string" ? content : textDecoder.decode(content);
@@ -554,20 +802,33 @@ export class ShellSession {
     } catch (err) {
       restoreCommandEnv();
       const msg = err instanceof Error ? err.message : String(err);
-      const errOut = `${cmd.name}: ${msg}\n`;
+      const errOut = `${effectiveCmdName}: ${msg}\n`;
       onStderr?.(errOut);
-      return { exitCode: 1, stdout: "", stderr: errOut };
+      return { exitCode: 1, stdout: "", stderr: `${stderr}${errOut}` };
     }
 
     let stdout = "";
-    let stderr = "";
-    const expandedArgs = await expandCommandWords(cmd, this, signal);
+    const {
+      args: expandedArgs,
+      subFailed,
+      lastSubExitCode
+    } = await expandCommandWordsWithMeta(cmd, this, signal, onSubStderr);
+
+    if (
+      effectiveCmdName === "cd" &&
+      (cmd.words?.length ?? 0) > 0 &&
+      expandedArgs.length === 0 &&
+      subFailed
+    ) {
+      restoreCommandEnv();
+      return { exitCode: lastSubExitCode || 1, stdout: "", stderr };
+    }
 
     const size = this.getTerminalSizeHook?.() ?? { cols: 80, rows: 24 };
     const streamStdout = isFinalStage && outputRedirects.length === 0 ? onStdout : undefined;
 
     try {
-      const exitCode = await handler(expandedArgs, {
+      const exitCode = await this.invokeTarget(resolvedTarget, expandedArgs, {
         session: this,
         stdin: effectiveStdin,
         signal,
@@ -606,12 +867,12 @@ export class ShellSession {
       return { exitCode, stdout, stderr };
     } catch (err) {
       if (signal?.aborted) {
-        const msg = `${cmd.name}: aborted\n`;
+        const msg = `${effectiveCmdName}: aborted\n`;
         onStderr?.(msg);
         return { exitCode: 130, stdout, stderr: `${stderr}${msg}` };
       }
       const msg = err instanceof Error ? err.message : String(err);
-      const errOut = `${cmd.name}: ${msg}\n`;
+      const errOut = `${effectiveCmdName}: ${msg}\n`;
       onStderr?.(errOut);
       return { exitCode: 1, stdout, stderr: `${stderr}${errOut}` };
     } finally {
@@ -653,10 +914,92 @@ export class ShellSession {
   async loadStartupFiles(signal?: AbortSignal, force = false): Promise<void> {
     if (this.startupLoaded && !force) return;
     this.startupLoaded = true;
+    if (this.env.HOME && this.env.HOME !== "/") {
+      try {
+        const raw = await this.vfs.readFile(`${this.env.HOME}/settings`, "utf-8", signal);
+        const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const schemanixBlock = (parsed as Record<string, unknown>).schemanix;
+          if (schemanixBlock && typeof schemanixBlock === "object" && !Array.isArray(schemanixBlock)) {
+            const vars = (schemanixBlock as Record<string, unknown>).env;
+            if (vars && typeof vars === "object" && !Array.isArray(vars)) {
+              for (const [k, v] of Object.entries(vars as Record<string, unknown>)) {
+                if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && typeof v === "string") {
+                  this.env[k] = v;
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore missing or unreadable ~/settings
+      }
+    }
     await this.sourceFile("/etc/bashrc", signal, true).catch(() => undefined);
     if (this.env.HOME && this.env.HOME !== "/") {
       await this.sourceFile(`${this.env.HOME}/.bashrc`, signal, true).catch(() => undefined);
     }
+  }
+
+  async persistEnvVars(
+    entries: Record<string, string>,
+    signal?: AbortSignal
+  ): Promise<{ targetPath: string }> {
+    const keys = Object.keys(entries);
+    if (this.env.HOME && this.env.HOME !== "/") {
+      const settingsPath = `${this.env.HOME}/settings`;
+      try {
+        const raw = await this.vfs.readFile(settingsPath, "utf-8", signal);
+        const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const root = { ...(parsed as Record<string, unknown>) };
+          const prevSchemanix =
+            root.schemanix && typeof root.schemanix === "object" && !Array.isArray(root.schemanix)
+              ? { ...(root.schemanix as Record<string, unknown>) }
+              : {};
+          const prevEnv =
+            prevSchemanix.env && typeof prevSchemanix.env === "object" && !Array.isArray(prevSchemanix.env)
+              ? { ...(prevSchemanix.env as Record<string, unknown>) }
+              : {};
+          for (const k of keys) {
+            prevEnv[k] = entries[k];
+          }
+          prevSchemanix.env = prevEnv;
+          root.schemanix = prevSchemanix;
+          await this.vfs.writeFile(settingsPath, `${JSON.stringify(root, null, 2)}\n`, signal);
+          return { targetPath: settingsPath };
+        }
+      } catch {
+        // Fall back to ~/.bashrc if ~/settings is absent or read-only
+      }
+    }
+
+    const rcPath =
+      this.env.HOME && this.env.HOME !== "/" ? `${this.env.HOME}/.bashrc` : "/etc/bashrc";
+    let existing = "";
+    try {
+      const raw = await this.vfs.readFile(rcPath, "utf-8", signal);
+      existing = typeof raw === "string" ? raw : textDecoder.decode(raw);
+    } catch {
+      existing = "";
+    }
+
+    const remainingLines = existing
+      .split(/\r?\n/)
+      .filter((line) => {
+        const match = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=/);
+        return !(match && match[1] in entries);
+      });
+    while (remainingLines.length > 0 && remainingLines[remainingLines.length - 1] === "") {
+      remainingLines.pop();
+    }
+    for (const k of keys) {
+      remainingLines.push(`export ${k}=${shellQuoteName(entries[k])}`);
+    }
+    await this.vfs.writeFile(rcPath, `${remainingLines.join("\n")}\n`, signal);
+    return { targetPath: rcPath };
   }
 
   async execute(commandLine: string, options: ShellExecOptions = {}): Promise<ShellExecResult> {

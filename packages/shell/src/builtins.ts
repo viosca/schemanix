@@ -6,10 +6,17 @@ import {
   joinPath,
   normalizePath,
   resolvePath,
+  splitPath,
   type SchemanixFileSystem,
-  type VFSDirEntry
+  type VFSDirEntry,
+  type VFSStat
 } from "@schemanix/core";
-import { COMMAND_MANUALS } from "./bin-driver.js";
+import {
+  COMMAND_MANUALS,
+  COMMAND_SPECS,
+  formatCommandManual,
+  type CommandManualSpec
+} from "./bin-driver.js";
 import { matchGlob, parsePosixFlags, shellQuoteName } from "./index.js";
 import { createJsonHandler, createPatchHandler } from "./json-tools.js";
 import { createTailHandler, createWatchHandler } from "./live-tools.js";
@@ -866,6 +873,88 @@ function formatGrepError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+async function resolveSymlinkTargetPath(
+  vfs: SchemanixFileSystem,
+  startPath: string,
+  signal?: AbortSignal,
+  maxHops = 16
+): Promise<string> {
+  let current = normalizePath(startPath);
+  for (let hop = 0; hop < maxHops; hop++) {
+    const segs = splitPath(current);
+    let replaced = false;
+    let prefix = "";
+    for (let i = 0; i < segs.length; i++) {
+      prefix = `${prefix}/${segs[i]}`;
+      const lst = await vfs.lstat(prefix, signal).catch(() => null);
+      if (lst?.type === "symlink") {
+        const target = await vfs.readlink(prefix, signal);
+        const resolvedBase = target.startsWith("/")
+          ? normalizePath(target)
+          : joinPath(dirname(prefix), target);
+        const rest = segs.slice(i + 1);
+        current = rest.length > 0 ? joinPath(resolvedBase, ...rest) : resolvedBase;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      return current;
+    }
+  }
+  throw VFSError.eloop(startPath);
+}
+
+interface ResolvedNodeOrEntity {
+  path: string;
+  canonicalPath: string;
+  stat: VFSStat;
+}
+
+async function resolveNodeOrEntity(
+  rawArg: string | undefined,
+  ctx: ShellCommandContext
+): Promise<ResolvedNodeOrEntity> {
+  const displayArg = rawArg ?? ".";
+  const candidate = resolvePath(ctx.session.cwd, displayArg, ctx.session.env.HOME);
+  try {
+    const st = await ctx.session.vfs.stat(candidate, ctx.signal);
+    const real = await resolveSymlinkTargetPath(ctx.session.vfs, candidate, ctx.signal).catch(
+      () => candidate
+    );
+    let canonical =
+      typeof st.metadata?.canonicalPath === "string" && st.metadata.canonicalPath
+        ? st.metadata.canonicalPath
+        : real;
+    if (canonical === real && real !== candidate) {
+      const realSt = await ctx.session.vfs.stat(real, ctx.signal).catch(() => null);
+      if (typeof realSt?.metadata?.canonicalPath === "string" && realSt.metadata.canonicalPath) {
+        canonical = realSt.metadata.canonicalPath;
+      }
+    }
+    return { path: real, canonicalPath: canonical, stat: st };
+  } catch (err) {
+    if (
+      err instanceof VFSError &&
+      err.code === "ENOENT" &&
+      rawArg &&
+      !rawArg.includes("/") &&
+      typeof ctx.session.vfs.resolveEntity === "function"
+    ) {
+      const entityPath = await ctx.session.vfs.resolveEntity(rawArg, ctx.signal);
+      if (entityPath) {
+        const st = await ctx.session.vfs.stat(entityPath, ctx.signal);
+        const canonical =
+          typeof st.metadata?.canonicalPath === "string" && st.metadata.canonicalPath
+            ? st.metadata.canonicalPath
+            : entityPath;
+        return { path: entityPath, canonicalPath: canonical, stat: st };
+      }
+    }
+    throw err;
+  }
+}
+
 /**
  * Registers the standard Session 1 read-only & navigation POSIX builtins.
  */
@@ -909,22 +998,24 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
 
     if (parsed.flags.owner) {
       const targetArg = parsed.operands[0] ?? ".";
-      const resolvedTarget = resolvePath(ctx.session.cwd, targetArg, ctx.session.env.HOME);
-      const nodeStat = await ctx.session.vfs
-        .stat(resolvedTarget, ctx.signal)
-        .catch(() => ctx.session.vfs.lstat(resolvedTarget, ctx.signal));
-      const owner = nodeStat.owner?.trim();
-      if (!owner || owner === "-" || owner === "unknown" || owner === "root") {
-        ctx.writeErr(
-          `cd: ${targetArg}: no creator home directory for owner '${owner || "none"}'\n`
-        );
+      try {
+        const resolved = await resolveNodeOrEntity(parsed.operands[0], ctx);
+        const owner = resolved.stat.owner?.trim();
+        if (!owner || owner === "-" || owner === "unknown" || owner === "root") {
+          ctx.writeErr(
+            `cd: ${targetArg}: no creator home directory for owner '${owner || "none"}'\n`
+          );
+          return 1;
+        }
+        const ownerHome = `/home/${owner}`;
+        await verifyTraversable(ownerHome, ownerHome);
+        ctx.session.setCwd(ownerHome);
+        ctx.writeOut(`${ownerHome}\n`);
+        return 0;
+      } catch (err) {
+        ctx.writeErr(`cd: ${err instanceof Error ? err.message : String(err)}\n`);
         return 1;
       }
-      const ownerHome = `/home/${owner}`;
-      await verifyTraversable(ownerHome, ownerHome);
-      ctx.session.setCwd(ownerHome);
-      ctx.writeOut(`${ownerHome}\n`);
-      return 0;
     }
 
     const arg = parsed.operands[0];
@@ -1054,7 +1145,7 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
       "long|l": false,
       "all|a": false,
       "one|1": false,
-      "human-readable|h": false,
+      "human-readable|H": false,
       "inode|i": false,
       "time|t": false,
       "size|S": false,
@@ -1114,7 +1205,8 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
 
   map.set("cat", async (args, ctx) => {
     const parsed = parsePosixFlags(args, {
-      "number|n": false
+      "number|n": false,
+      "yaml|y": false
     });
 
     if (parsed.errors.length > 0) {
@@ -1123,14 +1215,19 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     }
 
     const numberLines = Boolean(parsed.flags.number);
+    const asYaml = Boolean(parsed.flags.yaml);
     let lineCounter = 1;
 
     const emitText = (text: string) => {
+      let rendered = text;
+      if (asYaml && tryParseJsonStructure(text).ok) {
+        rendered = convertJsonYaml(text, "json", "yaml");
+      }
       if (!numberLines) {
-        ctx.writeOut(text);
+        ctx.writeOut(rendered);
         return;
       }
-      const lines = text.split("\n");
+      const lines = rendered.split("\n");
       const out: string[] = [];
       for (let i = 0; i < lines.length; i++) {
         if (i === lines.length - 1 && lines[i] === "") {
@@ -1384,14 +1481,40 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     }
 
     const parsed = parsePosixFlags(args, {
+      "save|s": false,
       "format|f=s": ""
     });
     if (parsed.errors.length > 0) {
       ctx.writeErr(`export: ${parsed.errors.join("; ")}\n`);
       return 2;
     }
+    if (parsed.flags.save) {
+      if (
+        parsed.operands.length === 0 ||
+        !parsed.operands.every((op) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(op))
+      ) {
+        ctx.writeErr("export: usage: export -s KEY=VAL...\n");
+        return 1;
+      }
+      const savedVars: Record<string, string> = {};
+      for (const arg of parsed.operands) {
+        const eq = arg.indexOf("=");
+        const key = arg.slice(0, eq);
+        const val = arg.slice(eq + 1);
+        ctx.session.env[key] = val;
+        savedVars[key] = val;
+      }
+      try {
+        await ctx.session.persistEnvVars(savedVars, ctx.signal);
+        return 0;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        ctx.writeErr(`export: failed to save env: ${msg}\n`);
+        return 1;
+      }
+    }
     if (parsed.operands.length < 1 || parsed.operands.length > 2) {
-      ctx.writeErr("export: usage: export [-f json] <src> [dest]\n");
+      ctx.writeErr("export: usage: export [-s KEY=VAL...] | [-f json] <src> [dest]\n");
       return 1;
     }
 
@@ -2077,10 +2200,11 @@ async function executeCopyCommand(
     }
     let exitCode = 0;
     for (const cmd of args) {
-      if (ctx.session.hasCommand(cmd)) {
-        ctx.writeOut(`/bin/${cmd}\n`);
+      const target = await ctx.session.resolveCommandTarget(cmd, ctx.signal);
+      if (target) {
+        ctx.writeOut(`${target.path}\n`);
       } else {
-        ctx.writeErr(`which: no ${cmd} in (${ctx.session.env.PATH || "/bin"})\n`);
+        ctx.writeErr(`which: no ${cmd} in (${ctx.session.env.PATH || "/bin:/local/bin"})\n`);
         exitCode = 1;
       }
     }
@@ -2088,23 +2212,63 @@ async function executeCopyCommand(
   });
 
   map.set("man", async (args, ctx) => {
-    if (args.length !== 1) {
-      ctx.writeErr("man: usage: man <command>\n");
+    const parsed = parsePosixFlags(args, {
+      "yaml|y": false,
+      "json|j": false
+    });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`man: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    if (parsed.flags.yaml && parsed.flags.json) {
+      ctx.writeErr("man: cannot combine -y/--yaml with -j/--json\n");
+      return 2;
+    }
+    if (parsed.operands.length !== 1) {
+      ctx.writeErr("man: usage: man [-y | -j] <command|topic>\n");
       return 1;
     }
-    const name = args[0];
-    if (name in COMMAND_MANUALS) {
-      ctx.writeOut(COMMAND_MANUALS[name]);
+    const name = parsed.operands[0];
+    let spec: CommandManualSpec | null = name in COMMAND_SPECS ? COMMAND_SPECS[name] : null;
+
+    if (!spec) {
+      try {
+        const content = await ctx.session.vfs.readFile(`/bin/${name}`, "utf-8", ctx.signal);
+        const raw = typeof content === "string" ? content : batchTextDecoder.decode(content);
+        const maybeParsed = tryParseJsonStructure(raw);
+        if (
+          maybeParsed.ok &&
+          maybeParsed.value &&
+          typeof maybeParsed.value === "object" &&
+          !Array.isArray(maybeParsed.value) &&
+          typeof (maybeParsed.value as CommandManualSpec).name === "string" &&
+          typeof (maybeParsed.value as CommandManualSpec).summary === "string"
+        ) {
+          spec = maybeParsed.value as CommandManualSpec;
+        } else {
+          ctx.writeOut(raw);
+          return 0;
+        }
+      } catch {
+        if (name in COMMAND_MANUALS) {
+          ctx.writeOut(COMMAND_MANUALS[name]);
+          return 0;
+        }
+        ctx.writeErr(`No manual entry for ${name}\n`);
+        return 1;
+      }
+    }
+
+    if (parsed.flags.json) {
+      ctx.writeOut(`${JSON.stringify(spec, null, 2)}\n`);
       return 0;
     }
-    try {
-      const content = await ctx.session.vfs.readFile(`/bin/${name}`, "utf-8", ctx.signal);
-      ctx.writeOut(typeof content === "string" ? content : batchTextDecoder.decode(content));
+    if (parsed.flags.yaml) {
+      ctx.writeOut(convertJsonYaml(JSON.stringify(spec), "json", "yaml"));
       return 0;
-    } catch {
-      ctx.writeErr(`No manual entry for ${name}\n`);
-      return 1;
     }
+    ctx.writeOut(formatCommandManual(spec));
+    return 0;
   });
 
   map.set("stat", async (args, ctx) => {
@@ -2747,15 +2911,19 @@ async function executeCopyCommand(
       "  pwd                      Print current working directory",
       "  cd [-o] [dir|-|~|~u]   Change directory (-o jumps to owner's /home/<creator>)",
       "  pushd / popd / dirs      Manage directory stack",
-      "  ls [-la1hitSrTvNUd] [-O c] List entries (-U array order, -N literal, -s/-w)",
+      "  ls [-la1HitSrTvNUd] [-O c] List entries (-U array order, -N literal, -s/-w)",
       "  tree [-L n] [-da] [p...] Render directory tree",
       "  find [p...] [-name|-type] Search files and directories",
       "  stat <path...>           Inspect full node metadata and metrics",
-      "  which <cmd...>           Locate commands in $PATH (/bin)",
-      "  man <cmd>                Show manual page for a command",
+      "  ownerof [-n] [ref...]    Resolve owner /home/<user> from path or ID",
+      "  pathof / realpath [ref]  Resolve canonical VFS path from path, symlink, or ID",
+      "  idof [ref...]            Extract entity ID from path or reference",
+      "  originof [ref...]        Resolve source template path from node or parent",
+      "  which <cmd...>           Locate commands in $PATH (/bin:/local/bin)",
+      "  man [-yj] <cmd|topic>    Show manual page (-y YAML, -j JSON; try `man schemanix`)",
       "",
       "Inspect, Pipeline & Live Watch:",
-      "  cat [-n] [file...]       Print file contents or stdin",
+      "  cat [-ny] [file...]      Print file contents or stdin (-y YAML)",
       "  json [-rcis] [q] [f...]  Query, project/filter, or atomically update JSON (-i -s)",
       "  patch [-fn] [f...] [obj] Deep-merge JSON updates in one writeFile",
       "  yaml [-j] [file...]      Convert JSON <-> YAML (-j outputs JSON)",
@@ -2776,6 +2944,127 @@ async function executeCopyCommand(
     ];
     ctx.writeOut(lines.join("\n") + "\n");
     return 0;
+  });
+
+  const runResolverOperands = async (
+    cmdName: string,
+    operands: string[],
+    ctx: ShellCommandContext,
+    resolver: (op: string) => Promise<string | null>
+  ): Promise<number> => {
+    const targets = operands.length > 0 ? operands : ["."];
+    let exitCode = 0;
+    for (const op of targets) {
+      try {
+        const result = await resolver(op);
+        if (result !== null) {
+          ctx.writeOut(`${result}\n`);
+        } else {
+          exitCode = 1;
+        }
+      } catch (err) {
+        ctx.writeErr(`${cmdName}: ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
+      }
+    }
+    return exitCode;
+  };
+
+  map.set("ownerof", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, { "name|n": false });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`ownerof: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    const nameOnly = Boolean(parsed.flags.name);
+    return runResolverOperands("ownerof", parsed.operands, ctx, async (op) => {
+      const resolved = await resolveNodeOrEntity(op, ctx);
+      const owner = resolved.stat.owner?.trim();
+      if (!owner || owner === "-" || owner === "unknown" || owner === "root") {
+        ctx.writeErr(`ownerof: ${op}: no owner for node (got '${owner || "none"}')\n`);
+        return null;
+      }
+      return nameOnly ? owner : `/home/${owner}`;
+    });
+  });
+
+  const pathofHandler: ShellCommandHandler = async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {});
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`pathof: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    return runResolverOperands("pathof", parsed.operands, ctx, async (op) => {
+      const resolved = await resolveNodeOrEntity(op, ctx);
+      return resolved.canonicalPath;
+    });
+  };
+  map.set("pathof", pathofHandler);
+  map.set("realpath", pathofHandler);
+
+  map.set("idof", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {});
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`idof: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    return runResolverOperands("idof", parsed.operands, ctx, async (op) => {
+      const resolved = await resolveNodeOrEntity(op, ctx);
+      const st = resolved.stat;
+      const entityId =
+        st.entityId ??
+        (typeof st.metadata?.shortId === "string"
+          ? st.metadata.shortId
+          : typeof st.metadata?.id === "string"
+            ? st.metadata.id
+            : undefined);
+      if (!entityId) {
+        ctx.writeErr(`idof: ${op}: node has no entity ID\n`);
+        return null;
+      }
+      return entityId;
+    });
+  });
+
+  map.set("originof", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {});
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`originof: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    return runResolverOperands("originof", parsed.operands, ctx, async (op) => {
+      const initial = await resolveNodeOrEntity(op, ctx);
+      let candidateMeta = initial.stat.metadata;
+      let curPath = initial.canonicalPath;
+
+      while (true) {
+        if (typeof candidateMeta?.originPath === "string" && candidateMeta.originPath) {
+          return candidateMeta.originPath;
+        }
+        if (typeof candidateMeta?.originId === "string" && candidateMeta.originId) {
+          const originId = candidateMeta.originId;
+          const resolvedOrigin =
+            typeof ctx.session.vfs.resolveEntity === "function"
+              ? await ctx.session.vfs.resolveEntity(originId, ctx.signal)
+              : null;
+          if (!resolvedOrigin) {
+            ctx.writeErr(`originof: ${op}: unable to resolve origin '${originId}'\n`);
+            return null;
+          }
+          return resolvedOrigin;
+        }
+        const parent = dirname(curPath);
+        if (!parent || parent === curPath || splitPath(parent).length < 3) {
+          break;
+        }
+        curPath = parent;
+        const parentStat = await ctx.session.vfs.stat(curPath, ctx.signal).catch(() => null);
+        candidateMeta = parentStat?.metadata;
+      }
+
+      ctx.writeErr(`originof: ${op}: node has no origin\n`);
+      return null;
+    });
   });
 
   return map;

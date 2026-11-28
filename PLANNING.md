@@ -226,16 +226,16 @@ Windows Explorer, WebDAV (`<D:collection/>`), and Windows NT (`FILE_ATTRIBUTE_DI
 
 ---
 
-### Session 6: Localhost WebDAV Server & WinFsp/`rclone` Explorer Mount (Route A)
+### Session 6: Localhost WebDAV Server & WinFsp/`rclone` Explorer Mount (Route A) (`[Done]`)
 *Goal: Mount `SchemanixVFS` in Windows Explorer and desktop IDEs (VS Code, Notepad++) with zero native C++ binaries in the repository.*
 
-- [ ] **Milestone 6.1: Pure-TS WebDAV Protocol Server (`@schemanix/cli` / `@schemanix/webdav`)**
+- [x] **Milestone 6.1: Pure-TS WebDAV Protocol Server (`@schemanix/cli` / `@schemanix/webdav`)**
   - Implement RFC 4918 WebDAV server over built-in `node:http` bound strictly to `127.0.0.1`.
   - Support `OPTIONS`, `PROPFIND` (Depth `0`/`1`, XML multistatus), `GET`, `HEAD`, `PUT`, `MOVE` (`Overwrite` header + `vfs.rename`), `COPY`, `DELETE`, `MKCOL`, and in-memory `LOCK`/`UNLOCK`.
-- [ ] **Milestone 6.2: Explorer Shield, Bijective Codec & Atomic Safe-Save Buffer**
+- [x] **Milestone 6.2: Explorer Shield, Bijective Codec & Atomic Safe-Save Buffer**
   - Short-circuit Windows/macOS metadata probes (`desktop.ini`, `Thumbs.db`, `autorun.inf`, `Folder.jpg`, `.DS_Store`, `._*`) in memory with `404`.
   - Apply the single-kind projection (`storyCards/<Card>.json`, `--os-extensions`, optional `--cards-as=dirs`), bijective Windows filename codec, symlink dereferencing, and in-memory temp-swap staging buffer for atomic editor saves.
-- [ ] **Milestone 6.3: `snx serve` & `snx mount [drive:]` CLI Commands (`@schemanix/cli`)**
+- [x] **Milestone 6.3: `snx serve` & `snx mount [drive:]` CLI Commands (`@schemanix/cli`)**
   - Add `snx serve [--port 8765] [--read-only] [--os-extensions]` for standalone WebDAV access.
   - Add `snx mount [S:]` to start the loopback WebDAV server in-process and spawn `rclone mount` (`--vfs-cache-mode writes`, WinFsp backend) when `rclone` is available, unmounting cleanly on `Ctrl+C` (with `net use` / setup guidance fallback).
 

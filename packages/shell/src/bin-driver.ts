@@ -7,123 +7,500 @@ import {
   type VFSStat
 } from "@schemanix/core";
 
-export const COMMAND_MANUALS: Record<string, string> = {
-  pwd: "NAME\n  pwd - print current working directory\n\nSYNOPSIS\n  pwd\n",
-  cd:
-    "NAME\n  cd - change current working directory\n\nSYNOPSIS\n  cd [-o | --owner] [dir | - | ~ | ~user]\n\nOPTIONS\n" +
-    "  -o, --owner   jump to /home/<owner> of [dir] (or current directory if omitted)\n\nEXAMPLES\n" +
-    "  cd -o Cyber_Sprawl\n  cd -o\n  cd ~Random_Variable/scenarios\n",
-  ls:
-    "NAME\n  ls - list directory contents\n\nSYNOPSIS\n  ls [-la1hitSrTvNUd] [-O cols] [-s field] [-w expr] [path...]\n\nOPTIONS\n" +
-    "  -l  long listing (tag, id, owner, size/metric, date with year, name)\n" +
-    "  -T, --full-time  long listing with YYYY-MM-DD-HH:MM:SS.TZ timestamps\n" +
-    "  -O, --stats <c>  include stat columns (plays,actions,votes,saves,comments,rating,flags,tags,owner,all)\n" +
-    "  -v, --verbose    long listing showing all available stat columns + header\n" +
-    "  -s, --sort <f>   sort by field (name,time,size,owner,mode,type,plays,actions,votes,saves,comments,rating; prefix -/+)\n" +
-    "  -w, --where <e>  filter by attribute expression (e.g. -w 'plays>=1k' -w 'scripts && !prv' -w tags~noir -w json)\n" +
-    "  -U  unsorted (preserve underlying array/entry order)\n" +
-    "  -N  literal unquoted names (disable TTY shell quoting)\n" +
-    "  -d  list directories and j:* JSON nodes themselves rather than their contents\n" +
-    "  -a  include dotfiles and . / ..\n  -i  show shortId/id in grid mode\n" +
-    "  -1  one entry per line\n  -h  human-readable byte sizes and counts\n" +
-    "  -t  sort by modified time descending\n  -S  sort by size/metric descending\n" +
-    "  -r  reverse sort order\n",
-  cat: "NAME\n  cat - concatenate and print files\n\nSYNOPSIS\n  cat [-n] [file...]\n",
-  json:
-    "NAME\n  json - format, query, project, filter, or atomically update JSON nodes/files\n\nSYNOPSIS\n" +
-    "  json [-r | --raw] [-c | --compact] [.path | query] [file...]\n" +
-    "  json [-i | --in-place] [-s .path=val ...] [file...]\n\nEXAMPLES\n" +
-    "  json -r .keys storyCards/Molly\n  json '.[].title' ..\n  json 'select(.isPinned)' storyCards\n  json -i -s .isPinned=true -s .keys='a, b' .\n",
-  patch:
-    "NAME\n  patch - merge JSON object updates into target JSON node(s) in a single writeFile\n\nSYNOPSIS\n" +
-    "  echo '{\"k\":\"v\"}' | patch [target...]\n  patch [-f patch.json] [-n | --dry-run] [-c] [target...] ['{\"k\":\"v\"}']\n",
-  yaml:
-    "NAME\n  yaml - convert between JSON and YAML\n\nSYNOPSIS\n  yaml [-j | --json] [file...]\n\nOPTIONS\n" +
-    "  -j, --json  convert YAML input to pretty JSON\n",
-  pushd:
-    "NAME\n  pushd - push current directory onto stack and cd to directory (or swap top 2)\n\nSYNOPSIS\n  pushd [dir]\n",
-  popd:
-    "NAME\n  popd - pop directory from stack and cd into it\n\nSYNOPSIS\n  popd\n",
-  dirs:
-    "NAME\n  dirs - display directory stack\n\nSYNOPSIS\n  dirs [-cpv]\n",
-  grep:
-    "NAME\n  grep - search lines matching a pattern\n\nSYNOPSIS\n  grep [-inrRvlc] <pattern> [path...]\n",
-  head: "NAME\n  head - output the first lines of files\n\nSYNOPSIS\n  head [-n count] [file...]\n",
-  tail:
-    "NAME\n  tail - output the last lines of files (or follow updates with -f)\n\nSYNOPSIS\n" +
-    "  tail [-n count] [-f] [-s seconds] [file...]\n",
-  watch:
-    "NAME\n  watch - execute a command periodically, invalidating target VFS path cache per tick\n\nSYNOPSIS\n" +
-    "  watch [-n seconds] [-t] [-d] [-p path] <command...>\n\nOPTIONS\n" +
-    "  -n, --interval <sec>  polling interval in seconds (default: 3)\n" +
-    "  -t, --no-title        omit header line\n" +
-    "  -d, --differences     highlight changed lines between ticks\n" +
-    "  -p, --path <path>     explicit VFS path to invalidate each tick\n",
-  wc: "NAME\n  wc - print newline, word, and byte counts\n\nSYNOPSIS\n  wc [-lwc] [file...]\n",
-  diff:
-    "NAME\n  diff - compare files, directories, or j:* trees line by line\n\nSYNOPSIS\n  diff [-urq] <path1> <path2>\n",
-  sed:
-    "NAME\n  sed - stream editor with rate-limited in-place edits\n\nSYNOPSIS\n" +
-    "  sed [-inE] [-e script]... [script] [file...]\n",
-  xargs:
-    "NAME\n  xargs - build and execute commands from standard input\n\nSYNOPSIS\n" +
-    "  xargs [-I replace] [-n max] [-d delim] [-0] [-P procs] [-t] [command [args...]]\n",
-  zw:
-    "NAME\n  zw - inspect or strip invisible Unicode, zero-width, and variation-selector carriers\n\nSYNOPSIS\n" +
-    "  zw [-d | --dump] [-s | --strip] [-q | --check] [-x | --vs-bytes] [file...]\n",
-  hexdump:
-    "NAME\n  hexdump, hd - canonical hex + ASCII dump (with -u Unicode code-point mode)\n\nSYNOPSIS\n" +
-    "  hexdump [-Cu] [-n length] [-s offset] [file...]\n\nEXAMPLES\n  hexdump -n 128 card\n  hd -u card/keys\n",
-  hd: "NAME\n  hd - alias for hexdump\n\nSYNOPSIS\n  hd [-Cu] [-n length] [-s offset] [file...]\n",
-  more:
-    "NAME\n  more - paginate terminal output (Space/Enter/b, /regex, n/N, y=JSON/YAML, q=quit)\n\nSYNOPSIS\n  more [-yi] [file...]\n",
-  less:
-    "NAME\n  less - paginate terminal output (Space/Enter/b, /regex, n/N, y=JSON/YAML, q=quit)\n\nSYNOPSIS\n  less [-yi] [file...]\n",
-  alias:
-    "NAME\n  alias - define or display command aliases\n\nSYNOPSIS\n  alias [name[=value]...]\n",
-  unalias:
-    "NAME\n  unalias - remove alias definitions\n\nSYNOPSIS\n  unalias [-a] <name...>\n",
-  source:
-    "NAME\n  source, . - execute shell commands from a VFS file (e.g. ~/.bashrc)\n\nSYNOPSIS\n  source <file>\n",
-  ".":
-    "NAME\n  . - alias for source\n\nSYNOPSIS\n  . <file>\n",
-  tree:
-    "NAME\n  tree - display directory tree (does not follow symlinks)\n\nSYNOPSIS\n" +
-    "  tree [-L level] [-d] [-a] [path...]\n",
-  find:
-    "NAME\n  find - search directory hierarchy for matching entries\n\nSYNOPSIS\n" +
-    "  find [path...] [-maxdepth N] [-name glob] [-iname glob] [-type f|d|l]\n",
-  stat: "NAME\n  stat - display detailed VFS and driver metadata for a node\n\nSYNOPSIS\n  stat <path...>\n",
-  which: "NAME\n  which - locate builtin commands in $PATH (/bin)\n\nSYNOPSIS\n  which <command...>\n",
-  man: "NAME\n  man - display command reference manual\n\nSYNOPSIS\n  man <command>\n",
-  touch: "NAME\n  touch - create empty file(s) or Story Card(s)\n\nSYNOPSIS\n  touch <file...>\n",
-  mkdir: "NAME\n  mkdir - create directories (for /local mounts)\n\nSYNOPSIS\n  mkdir [-p] <dir...>\n",
-  rmdir: "NAME\n  rmdir - remove empty directories\n\nSYNOPSIS\n  rmdir <dir...>\n",
-  cp: "NAME\n  cp - copy files/cards concurrently across mounts\n\nSYNOPSIS\n  cp [-rR] <src...> <dst>\n",
-  scp: "NAME\n  scp - copy files between VFS paths and local:/path\n\nSYNOPSIS\n  scp [-rR] <src...> <dst>\n",
-  mv: "NAME\n  mv - rename or move files atomically when on same mount\n\nSYNOPSIS\n  mv <src...> <dst>\n",
-  rm: "NAME\n  rm - remove files or cards (prompts unless -f is passed)\n\nSYNOPSIS\n  rm [-fi] [-rR] <target...>\n",
-  edit: "NAME\n  edit, nano - open interactive file editor (-y starts in YAML view; Alt+Y toggles JSON<->YAML)\n\nSYNOPSIS\n  edit [-y] <file>\n",
-  nano: "NAME\n  nano - alias for edit\n\nSYNOPSIS\n  nano [-y] <file>\n",
-  echo: "NAME\n  echo - write arguments to stdout\n\nSYNOPSIS\n  echo [-n] [text...]\n",
-  export:
-    "NAME\n  export - set environment variables or export JSON/dir backup\n\nSYNOPSIS\n" +
-    "  export [KEY=VAL...]\n  export [-f json|dir] <src> [dest]\n",
-  import: "NAME\n  import - import a JSON archive, directory, or file into VFS\n\nSYNOPSIS\n  import <src> [dest]\n",
-  env: "NAME\n  env - print environment variables\n\nSYNOPSIS\n  env\n",
-  history: "NAME\n  history - show shell command history\n\nSYNOPSIS\n  history\n",
-  clear: "NAME\n  clear - clear terminal screen\n\nSYNOPSIS\n  clear\n",
-  help: "NAME\n  help - list available shell commands\n\nSYNOPSIS\n  help\n",
-  upload: "NAME\n  upload - stage local files into /local via file picker (web)\n\nSYNOPSIS\n  upload [dest]\n",
-  "mount-local":
-    "NAME\n  mount-local - attach a host folder at /local via browser picker (web)\n\nSYNOPSIS\n  mount-local\n"
+export interface CommandOptionSpec {
+  flags: string;
+  description: string;
+}
+
+export interface CommandManualSpec {
+  name: string;
+  summary: string;
+  synopsis: string | string[];
+  options?: CommandOptionSpec[];
+  notes?: string[];
+  examples?: string[];
+}
+
+export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
+  schemanix: {
+    name: "schemanix",
+    summary: "Schemanix Virtual Filesystem & POSIX Shell Overview",
+    synopsis: [
+      "cd /home/<user>/scenarios/<slug>",
+      "ls -lH /bin",
+      "<command> -h | --help [-y | --yaml]",
+      "man [-y | -j] <command>"
+    ],
+    notes: [
+      "Paths are unified under one POSIX tree: /bin (JSON command specs), /etc (system config), /home/<user> (creations, profile, settings), /search (public catalog), and /local (optional host directory).",
+      "JSON nodes (mode j:ro / j:rw) act simultaneously as files (cat, json, patch, yaml) and traversable directories (cd, ls, grep).",
+      "Command substitution $(...) and `...` defaults to newline splitting so entity names and usernames with spaces stay intact unquoted; tilde supports quoted names via ~'User Name'.",
+      "Environment variables persist via `export -s KEY=VAL` to ~/settings (falling back to ~/.bashrc). Scripts in $PATH (default /bin:/local/bin) run directly by name or path."
+    ],
+    examples: [
+      "man ls",
+      "ls --help -y",
+      "cd $(ownerof pzzlwxJzsz-N)",
+      "cd ~'Lionhearted Ricky'/scenarios",
+      "cat -y /bin/json",
+      "export -s EDITOR=nano"
+    ]
+  },
+  pwd: {
+    name: "pwd",
+    summary: "print current working directory",
+    synopsis: "pwd"
+  },
+  cd: {
+    name: "cd",
+    summary: "change current working directory",
+    synopsis: "cd [-o | --owner] [dir | id | - | ~ | ~user | ~'User Name']",
+    options: [
+      { flags: "-o, --owner", description: "jump to /home/<owner> of [dir|id] (or current directory if omitted)" }
+    ],
+    examples: [
+      "cd -o Cyber_Sprawl",
+      "cd -o pzzlwxJzsz-N",
+      "cd -o",
+      "cd ~Random_Variable/scenarios",
+      "cd ~'Lionhearted Ricky'/scenarios"
+    ]
+  },
+  ls: {
+    name: "ls",
+    summary: "list directory contents",
+    synopsis: "ls [-la1HitSrTvNUd] [-O cols] [-s field] [-w expr] [path...]",
+    options: [
+      { flags: "-l, --long", description: "long listing (tag, id, owner, size/metric, date with year, name)" },
+      { flags: "-H, --human-readable", description: "human-readable byte sizes and counts" },
+      { flags: "-T, --full-time", description: "long listing with YYYY-MM-DD-HH:MM:SS.TZ timestamps" },
+      { flags: "-O, --stats <cols>", description: "include stat columns (plays,actions,votes,saves,comments,rating,flags,tags,owner,all)" },
+      { flags: "-v, --verbose", description: "long listing showing all available stat columns + header" },
+      { flags: "-s, --sort <field>", description: "sort by field (name,time,size,owner,mode,type,plays,actions,votes,saves,comments,rating; prefix -/+)" },
+      { flags: "-w, --where <expr>", description: "filter by attribute expression (e.g. -w 'plays>=1k' -w 'scripts && !prv' -w tags~noir -w json)" },
+      { flags: "-U, --unsorted", description: "preserve underlying array/entry order" },
+      { flags: "-N, --literal", description: "literal unquoted names (disable TTY shell quoting)" },
+      { flags: "-d, --directory", description: "list directories and j:* JSON nodes themselves rather than their contents" },
+      { flags: "-a, --all", description: "include dotfiles and . / .." },
+      { flags: "-i, --inode", description: "show shortId/id in grid mode" },
+      { flags: "-1, --one", description: "one entry per line" },
+      { flags: "-t, --time", description: "sort by modified time descending" },
+      { flags: "-S, --size", description: "sort by size/metric descending" },
+      { flags: "-r, --reverse", description: "reverse sort order" }
+    ]
+  },
+  cat: {
+    name: "cat",
+    summary: "concatenate and print files (with optional YAML projection)",
+    synopsis: "cat [-ny] [file...]",
+    options: [
+      { flags: "-n, --number", description: "number all output lines" },
+      { flags: "-y, --yaml", description: "convert JSON files to YAML when printing" }
+    ]
+  },
+  json: {
+    name: "json",
+    summary: "format, query, project, filter, or atomically update JSON nodes/files",
+    synopsis: [
+      "json [-r | --raw] [-c | --compact] [.path | query] [file...]",
+      "json [-i | --in-place] [-s .path=val ...] [file...]"
+    ],
+    options: [
+      { flags: "-r, --raw", description: "output strings without quotes" },
+      { flags: "-c, --compact", description: "compact single-line JSON output" },
+      { flags: "-i, --in-place", description: "write updated JSON back to file atomically" },
+      { flags: "-s, --set <.path=val>", description: "assign a JSON path before printing or saving" }
+    ],
+    examples: [
+      "json -r .keys storyCards/Molly",
+      "json '.[].title' ..",
+      "json 'select(.isPinned)' storyCards",
+      "json -i -s .isPinned=true -s .keys='a, b' ."
+    ]
+  },
+  patch: {
+    name: "patch",
+    summary: "merge JSON object updates into target JSON node(s) in a single writeFile",
+    synopsis: [
+      "echo '{\"k\":\"v\"}' | patch [target...]",
+      "patch [-f patch.json] [-n | --dry-run] [-c] [target...] ['{\"k\":\"v\"}']"
+    ]
+  },
+  yaml: {
+    name: "yaml",
+    summary: "convert between JSON and YAML",
+    synopsis: "yaml [-j | --json] [file...]",
+    options: [
+      { flags: "-j, --json", description: "convert YAML input to pretty JSON" }
+    ]
+  },
+  pushd: {
+    name: "pushd",
+    summary: "push current directory onto stack and cd to directory (or swap top 2)",
+    synopsis: "pushd [dir]"
+  },
+  popd: {
+    name: "popd",
+    summary: "pop directory from stack and cd into it",
+    synopsis: "popd"
+  },
+  dirs: {
+    name: "dirs",
+    summary: "display directory stack",
+    synopsis: "dirs [-cpv]"
+  },
+  grep: {
+    name: "grep",
+    summary: "search lines matching a pattern",
+    synopsis: "grep [-inrRvlc] <pattern> [path...]",
+    options: [
+      { flags: "-i", description: "case-insensitive matching" },
+      { flags: "-n", description: "prefix matching lines with line numbers" },
+      { flags: "-r, -R", description: "search directories recursively" },
+      { flags: "-v", description: "invert match sense" },
+      { flags: "-l", description: "list only matching file paths" },
+      { flags: "-c", description: "print only match counts per file" }
+    ]
+  },
+  head: {
+    name: "head",
+    summary: "output the first lines of files",
+    synopsis: "head [-n count] [file...]"
+  },
+  tail: {
+    name: "tail",
+    summary: "output the last lines of files (or follow updates with -f)",
+    synopsis: "tail [-n count] [-f] [-s seconds] [file...]"
+  },
+  watch: {
+    name: "watch",
+    summary: "execute a command periodically, invalidating target VFS path cache per tick",
+    synopsis: "watch [-n seconds] [-t] [-d] [-p path] <command...>",
+    options: [
+      { flags: "-n, --interval <sec>", description: "polling interval in seconds (default: 3)" },
+      { flags: "-t, --no-title", description: "omit header line" },
+      { flags: "-d, --differences", description: "highlight changed lines between ticks" },
+      { flags: "-p, --path <path>", description: "explicit VFS path to invalidate each tick" }
+    ]
+  },
+  wc: {
+    name: "wc",
+    summary: "print newline, word, and byte counts",
+    synopsis: "wc [-lwc] [file...]"
+  },
+  diff: {
+    name: "diff",
+    summary: "compare files, directories, or j:* trees line by line",
+    synopsis: "diff [-urq] <path1> <path2>"
+  },
+  sed: {
+    name: "sed",
+    summary: "stream editor with rate-limited in-place edits",
+    synopsis: "sed [-inE] [-e script]... [script] [file...]"
+  },
+  xargs: {
+    name: "xargs",
+    summary: "build and execute commands from standard input",
+    synopsis: "xargs [-I replace] [-n max] [-d delim] [-0] [-P procs] [-t] [command [args...]]"
+  },
+  zw: {
+    name: "zw",
+    summary: "inspect or strip invisible Unicode, zero-width, and variation-selector carriers",
+    synopsis: "zw [-d | --dump] [-s | --strip] [-q | --check] [-x | --vs-bytes] [file...]"
+  },
+  hexdump: {
+    name: "hexdump",
+    summary: "canonical hex + ASCII dump (with -u Unicode code-point mode)",
+    synopsis: "hexdump [-Cu] [-n length] [-s offset] [file...]",
+    examples: [
+      "hexdump -n 128 card",
+      "hd -u card/keys"
+    ]
+  },
+  hd: {
+    name: "hd",
+    summary: "alias for hexdump",
+    synopsis: "hd [-Cu] [-n length] [-s offset] [file...]"
+  },
+  more: {
+    name: "more",
+    summary: "paginate terminal output (Space/Enter/b, /regex, n/N, y=JSON/YAML, q=quit)",
+    synopsis: "more [-yi] [file...]"
+  },
+  less: {
+    name: "less",
+    summary: "paginate terminal output (Space/Enter/b, /regex, n/N, y=JSON/YAML, q=quit)",
+    synopsis: "less [-yi] [file...]"
+  },
+  alias: {
+    name: "alias",
+    summary: "define or display command aliases",
+    synopsis: "alias [name[=value]...]"
+  },
+  unalias: {
+    name: "unalias",
+    summary: "remove alias definitions",
+    synopsis: "unalias [-a] <name...>"
+  },
+  source: {
+    name: "source",
+    summary: "execute shell commands from a VFS file (e.g. ~/.bashrc)",
+    synopsis: "source <file>"
+  },
+  ".": {
+    name: ".",
+    summary: "alias for source",
+    synopsis: ". <file>"
+  },
+  tree: {
+    name: "tree",
+    summary: "display directory tree (does not follow symlinks)",
+    synopsis: "tree [-L level] [-d] [-a] [path...]"
+  },
+  find: {
+    name: "find",
+    summary: "search directory hierarchy for matching entries",
+    synopsis: "find [path...] [-maxdepth N] [-name glob] [-iname glob] [-type f|d|l]"
+  },
+  stat: {
+    name: "stat",
+    summary: "display detailed VFS and driver metadata for a node",
+    synopsis: "stat <path...>"
+  },
+  ownerof: {
+    name: "ownerof",
+    summary: "resolve the owner home directory (/home/<owner>) or username for a path or entity ID",
+    synopsis: "ownerof [-n | --name] [path|id...]",
+    options: [
+      { flags: "-n, --name", description: "print bare owner username instead of /home/<owner>" }
+    ],
+    examples: [
+      "cd $(ownerof pzzlwxJzsz-N)",
+      "ls $(ownerof 'You, the Dark Lord')/scenarios",
+      "ownerof -n ."
+    ]
+  },
+  pathof: {
+    name: "pathof",
+    summary: "resolve canonical VFS path from a path, symlink, or entity ID",
+    synopsis: "pathof [path|id...]",
+    examples: [
+      "cd $(pathof pzzlwxJzsz-N)",
+      "pathof ~/adventures/active"
+    ]
+  },
+  realpath: {
+    name: "realpath",
+    summary: "alias for pathof",
+    synopsis: "realpath [path|id...]"
+  },
+  idof: {
+    name: "idof",
+    summary: "extract entity ID (shortId/id) from a VFS path or reference",
+    synopsis: "idof [path|id...]",
+    examples: [
+      "idof ~/adventures/active",
+      "idof 'You, the Dark Lord'"
+    ]
+  },
+  originof: {
+    name: "originof",
+    summary: "resolve the source template VFS path from an instance path or entity ID",
+    synopsis: "originof [path|id...]",
+    examples: [
+      "cd $(originof ~/adventures/active)",
+      "diff storyCards $(originof)/storyCards"
+    ]
+  },
+  which: {
+    name: "which",
+    summary: "locate commands across $PATH (/bin:/local/bin)",
+    synopsis: "which <command...>"
+  },
+  man: {
+    name: "man",
+    summary: "display command reference manual (human, YAML, or JSON)",
+    synopsis: "man [-y | --yaml | -j | --json] <command|topic>",
+    options: [
+      { flags: "-y, --yaml", description: "render manual specification as YAML" },
+      { flags: "-j, --json", description: "render manual specification as JSON" }
+    ],
+    examples: [
+      "man ls",
+      "man -y json",
+      "man schemanix"
+    ]
+  },
+  touch: {
+    name: "touch",
+    summary: "create empty file(s) or Story Card(s)",
+    synopsis: "touch <file...>"
+  },
+  mkdir: {
+    name: "mkdir",
+    summary: "create directories (for /local mounts)",
+    synopsis: "mkdir [-p] <dir...>"
+  },
+  rmdir: {
+    name: "rmdir",
+    summary: "remove empty directories",
+    synopsis: "rmdir <dir...>"
+  },
+  cp: {
+    name: "cp",
+    summary: "copy files/cards concurrently across mounts",
+    synopsis: "cp [-rR] <src...> <dst>"
+  },
+  scp: {
+    name: "scp",
+    summary: "copy files between VFS paths and local:/path",
+    synopsis: "scp [-rR] <src...> <dst>"
+  },
+  mv: {
+    name: "mv",
+    summary: "rename or move files atomically when on same mount",
+    synopsis: "mv <src...> <dst>"
+  },
+  rm: {
+    name: "rm",
+    summary: "remove files or cards (prompts unless -f is passed)",
+    synopsis: "rm [-fi] [-rR] <target...>"
+  },
+  edit: {
+    name: "edit",
+    summary: "open interactive file editor (-y starts in YAML view; Alt+Y toggles JSON<->YAML)",
+    synopsis: "edit [-y] <file>"
+  },
+  nano: {
+    name: "nano",
+    summary: "alias for edit",
+    synopsis: "nano [-y] <file>"
+  },
+  echo: {
+    name: "echo",
+    summary: "write arguments to stdout",
+    synopsis: "echo [-n] [text...]"
+  },
+  export: {
+    name: "export",
+    summary: "set/persist environment variables or export JSON/dir backup",
+    synopsis: [
+      "export [-s | --save] [KEY=VAL...]",
+      "export [-f json|dir] <src> [dest]"
+    ],
+    options: [
+      { flags: "-s, --save", description: "persist KEY=VAL environment variable(s) into ~/settings (or ~/.bashrc fallback)" },
+      { flags: "-f, --format <fmt>", description: "backup export format (json or dir)" }
+    ],
+    examples: [
+      "export PATH=/bin:/local/bin",
+      "export -s PATH=/bin:/local/bin FOO=bar",
+      "export -f json ~/scenarios/my_world /local/backup.json"
+    ]
+  },
+  import: {
+    name: "import",
+    summary: "import a JSON archive, directory, or file into VFS",
+    synopsis: "import <src> [dest]"
+  },
+  env: {
+    name: "env",
+    summary: "print environment variables",
+    synopsis: "env"
+  },
+  history: {
+    name: "history",
+    summary: "show shell command history",
+    synopsis: "history"
+  },
+  clear: {
+    name: "clear",
+    summary: "clear terminal screen",
+    synopsis: "clear"
+  },
+  help: {
+    name: "help",
+    summary: "list available shell commands",
+    synopsis: "help"
+  },
+  upload: {
+    name: "upload",
+    summary: "stage local files into /local via file picker (web)",
+    synopsis: "upload [dest]"
+  },
+  "mount-local": {
+    name: "mount-local",
+    summary: "attach a host folder at /local via browser picker (web)",
+    synopsis: "mount-local"
+  }
 };
+
+export function getCommandSpec(
+  cmdName: string,
+  registeredNames?: string[]
+): CommandManualSpec {
+  const known = COMMAND_SPECS[cmdName];
+  if (known) return known;
+  if (registeredNames && !registeredNames.includes(cmdName)) {
+    return {
+      name: cmdName,
+      summary: "shell command",
+      synopsis: cmdName
+    };
+  }
+  return {
+    name: cmdName,
+    summary: "registered shell command",
+    synopsis: cmdName
+  };
+}
+
+export function formatCommandManual(spec: CommandManualSpec): string {
+  const lines: string[] = [
+    "NAME",
+    `  ${spec.name} - ${spec.summary}`,
+    "",
+    "SYNOPSIS"
+  ];
+  const synopses = Array.isArray(spec.synopsis) ? spec.synopsis : [spec.synopsis];
+  for (const s of synopses) {
+    lines.push(`  ${s}`);
+  }
+  if (spec.options && spec.options.length > 0) {
+    lines.push("", "OPTIONS");
+    const maxFlagWidth = Math.min(
+      26,
+      Math.max(12, ...spec.options.map((o) => o.flags.length))
+    );
+    for (const opt of spec.options) {
+      const pad = opt.flags.length >= maxFlagWidth ? "  " : " ".repeat(maxFlagWidth - opt.flags.length + 2);
+      lines.push(`  ${opt.flags}${pad}${opt.description}`);
+    }
+  }
+  if (spec.notes && spec.notes.length > 0) {
+    lines.push("", "NOTES");
+    for (const note of spec.notes) {
+      lines.push(`  ${note}`);
+    }
+  }
+  if (spec.examples && spec.examples.length > 0) {
+    lines.push("", "EXAMPLES");
+    for (const ex of spec.examples) {
+      lines.push(`  ${ex}`);
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
+export const COMMAND_MANUALS: Record<string, string> = Object.fromEntries(
+  Object.entries(COMMAND_SPECS).map(([name, spec]) => [name, formatCommandManual(spec)])
+);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 /**
- * Read-only `/bin` virtual driver reflecting registered shell commands and manuals.
+ * Read-only `/bin` virtual driver reflecting registered shell commands and self-describing JSON specs.
  */
 export class ShellBinDriver implements SchemanixDriver {
   readonly id = "bin";
@@ -141,11 +518,9 @@ export class ShellBinDriver implements SchemanixDriver {
     this.getCommandNames = getCommandNames;
   }
 
-  private getManualText(cmdName: string): string {
-    return (
-      COMMAND_MANUALS[cmdName] ??
-      `NAME\n  ${cmdName} - registered shell command\n\nSYNOPSIS\n  ${cmdName}\n`
-    );
+  private getSpecJsonText(cmdName: string): string {
+    const spec = getCommandSpec(cmdName, this.getCommandNames());
+    return `${JSON.stringify(spec, null, 2)}\n`;
   }
 
   async stat(path: string): Promise<VFSStat> {
@@ -160,12 +535,12 @@ export class ShellBinDriver implements SchemanixDriver {
     }
     const name = path.replace(/^\/+/, "");
     if (!name.includes("/") && this.getCommandNames().includes(name)) {
-      const text = this.getManualText(name);
+      const text = this.getSpecJsonText(name);
       return {
         type: "file",
         size: textEncoder.encode(text).length,
         mtime: new Date(0),
-        modeTag: "f:ro",
+        modeTag: "j:ro",
         owner: "root",
         entityId: name
       };
@@ -178,22 +553,23 @@ export class ShellBinDriver implements SchemanixDriver {
   }
 
   async readdir(path: string): Promise<VFSDirEntry[]> {
-    if (path !== "/" && path !== "") {
-      const name = path.replace(/^\/+/, "");
-      if (!name.includes("/") && this.getCommandNames().includes(name)) {
+    const clean = path.replace(/^\/+/, "");
+    if (clean !== "") {
+      if (this.getCommandNames().includes(clean)) {
         throw VFSError.enotdir(path);
       }
       throw VFSError.enoent(path);
     }
+
     const names = [...this.getCommandNames()].sort((a, b) => a.localeCompare(b));
     return names.map((cmd) => {
-      const text = this.getManualText(cmd);
+      const text = this.getSpecJsonText(cmd);
       return {
         name: cmd,
         type: "file",
         size: textEncoder.encode(text).length,
         mtime: new Date(0),
-        modeTag: "f:ro",
+        modeTag: "j:ro",
         owner: "root",
         entityId: cmd
       };
@@ -206,15 +582,15 @@ export class ShellBinDriver implements SchemanixDriver {
     if (name.includes("/") || !this.getCommandNames().includes(name)) {
       throw VFSError.enoent(path);
     }
-    const text = this.getManualText(name);
+    const text = this.getSpecJsonText(name);
     if (encoding === "binary") {
       return textEncoder.encode(text);
     }
     return textDecoder.decode(textEncoder.encode(text));
   }
 
-  async readlink(linkPath: string): Promise<string> {
-    throw VFSError.einval(linkPath);
+  async readlink(path: string): Promise<string> {
+    throw VFSError.einval(path, "EINVAL: not a symbolic link");
   }
 
   async writeFile(path: string): Promise<void> {
@@ -229,11 +605,11 @@ export class ShellBinDriver implements SchemanixDriver {
     throw VFSError.erofs(path);
   }
 
-  async mkdir(path: string): Promise<void> {
+  async rmdir(path: string): Promise<void> {
     throw VFSError.erofs(path);
   }
 
-  async rmdir(path: string): Promise<void> {
+  async mkdir(path: string): Promise<void> {
     throw VFSError.erofs(path);
   }
 
