@@ -2,6 +2,11 @@
 
 ![Schemanix Hero Banner](assets/schemanix-banner.jpg)
 
+[![Version](https://img.shields.io/badge/version-v0.5.0-blue.svg)]()
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![TypeScript ESM](https://img.shields.io/badge/TypeScript-ESM_Monorepo-3178c6.svg)]()
+[![Tests](https://img.shields.io/badge/tests-100%25_passing-brightgreen.svg)]()
+
 **The Schema-Native Virtual Operating System & POSIX Filesystem**
 
 > *"In Unix, everything is a file. In Schemanix, every schema node is an operating system entity."*
@@ -10,17 +15,17 @@
 
 ## 🌟 What is Schemanix?
 
-**Schemanix** is a portable virtual operating system layer and POSIX-compliant shell that mounts structured remote backends (GraphQL schemas, REST APIs, and object graphs) as a navigable hierarchical file system.
+**Schemanix** is a portable virtual operating system layer and POSIX-compliant shell that mounts structured remote backends (GraphQL schemas, REST APIs, and object graphs) as a navigable hierarchical JSON-tree filesystem.
 
 Instead of clicking through nested web forms and rigid dashboards, Schemanix lets developers and power users manage remote platforms with standard Unix tools:
 
-* `ls -la` and `cd` to explore collections, entities, and tag/type views (projected like Gmail labels into virtual folders).
-* `cat` and `grep -i` to inspect and search across dozens of records in milliseconds.
-* `mv`, `cp -r`, and `rm` to rename, batch-clone lore/entities, or prune clutter safely.
-* Mount `/local` (or run `export` / `import`) to back up and sync remote entities directly with your local disk.
+* `ls -l`, `cd`, and `pushd`/`popd` to explore collections, verbatim-titled entities, `j:*` dual file+directory JSON-tree nodes, and virtual `by-type/` / `pinned/` symlink views.
+* `/bin/json` & `/bin/yaml` (projections `.[].title`, `select(...)`, atomic `-i -s .path=val`), `patch`, and rate-limited `sed -i` / `xargs` for single-mutation multi-field refactors.
+* `diff -r` across `j:*` trees and mounts, `less`/`more` with `/pattern` regex search and `y` JSON ⇄ YAML toggle, and `nano`/`edit` with `Alt+D` pre-save diff preview.
+* Live `watch` (`-n 3` default) and `tail -f` with per-tick target path cache invalidation, plus `/local` host sync and `export` / `import`.
 
 Schemanix is architected as a **5-package TypeScript/ESM monorepo** targeting two execution environments from one universal core:
-1. **Embedded Web Shell (`@schemanix/web`)**: Runs inside browser userscripts like **[AID-QoL-Tool](https://github.com/viosca/AID-QoL-Tool)** in a lazy-loaded, keyboard-isolated, draggable Xterm.js modal (~80 KB gzipped).
+1. **Embedded Web Shell (`@schemanix/web`)**: Runs inside browser userscripts like **[AID-QoL-Tool](https://github.com/viosca/AID-QoL-Tool)** (or standalone `schemanix.user.js`) in a lazy-loaded, keyboard-isolated, draggable Xterm.js modal.
 2. **Standalone Desktop CLI (`@schemanix/cli`)**: Runs via `snx` / `schemanix` in Node.js for terminal workflows, CI/CD automation, and direct local filesystem syncing.
 
 ---
@@ -30,37 +35,34 @@ Schemanix is architected as a **5-package TypeScript/ESM monorepo** targeting tw
 Pressing ``Alt+Ctrl+` `` in AI Dungeon (or running `snx` in your desktop terminal):
 
 ```bash
-schemanix:~$ cd /adventures/active/cards
-schemanix:~/adventures/active/cards$ ls -la
-drwxr-xr-x  1 viosca     -  Nov 24 14:00  by-type/
-drwxr-xr-x  1 viosca     -  Nov 24 14:00  pinned/
--rw-r--r--  1 viosca  420B  Nov 23 16:30  Molly.yaml
--rw-r--r--  1 viosca  180B  Nov 23 15:10  High_Keep.yaml
--rw-r--r--  1 viosca   95B  Nov 23 12:45  Sword_of_Dawn.yaml
+viosca@schemanix:~$ cd ~/adventures/active/storyCards
+viosca@schemanix:~/adventures/active/storyCards$ ls -l
+d:dir  -       viosca     -  Nov 27 2026 14:00  by-type
+d:dir  -       viosca     -  Nov 27 2026 14:00  pinned
+j:rw   c2      viosca  312B  Nov 27 2026 14:00  'Chiba Clinic'
+j:rw   c1      viosca  420B  Nov 27 2026 14:00  Molly
 
-schemanix:~/adventures/active/cards$ cat Molly.yaml
-id: "894102"
-title: Molly
-type: Person
-keys: molly, apprentice, herbalist
-isPinned: false
-value: A quiet herbalist apprentice who carries a silver satchel...
+# Traverse directly into any j:* JSON-tree node and read raw unescaped scalar leaves:
+viosca@schemanix:~/adventures/active/storyCards$ cd Molly
+viosca@schemanix:~/adventures/active/storyCards/Molly$ cat keys
+molly, herbalist, razor
 
-# Search across all story cards instantly:
-schemanix:~/adventures/active/cards$ grep -i "herbalist" *.yaml
-Molly.yaml:4:keys: molly, apprentice, herbalist
+# Self-rename atomically (preserves card ID and auto-syncs $PWD):
+viosca@schemanix:~/adventures/active/storyCards/Molly$ mv . '../Molly Prime'
+viosca@schemanix:~/adventures/active/storyCards/Molly Prime$ pwd
+/home/viosca/adventures/active/storyCards/Molly Prime
 
-# Browse cards automatically grouped by type (Gmail-label style symlinks):
-schemanix:~/adventures/active/cards$ ls by-type/Person/
-Molly.yaml
+# Query sibling records and commit multi-field updates in a single writeFile mutation:
+viosca@schemanix:~/adventures/active/storyCards/Molly Prime$ json 'select(.isPinned) | .title' ..
+[
+  "Molly Prime"
+]
+viosca@schemanix:~/adventures/active/storyCards/Molly Prime$ json -i -s .isPinned=true -s .keys='molly, razor, blade' .
 
-# Batch clone lore from a draft scenario (rate-limited automatically):
-schemanix:~/adventures/active/cards$ cp /scenarios/Fantasy_Core--s8K2mLp9/cards/*.yaml .
-[+] Copied 14 cards into active adventure.
-
-# Sync cards directly to a mounted local backup folder:
-schemanix:~/adventures/active$ cp cards/*.yaml /local/AID-Backups/
-[+] Synced 28 cards to /local/AID-Backups/.
+# Live-watch gameplay state and sync backups directly to /local:
+viosca@schemanix:~/adventures/active/storyCards$ watch cat ~/adventures/active/actionWindow
+viosca@schemanix:~/adventures/active/storyCards$ cp 'Molly Prime' /local/backup/
+[+] Copied 1 file.
 ```
 
 ---
@@ -69,10 +71,10 @@ schemanix:~/adventures/active$ cp cards/*.yaml /local/AID-Backups/
 
 Schemanix combines clean custom kernel abstractions with focused, zero-bloat open-source building blocks:
 
-* **Terminal UI ("The Glass")**: **[Xterm.js](https://xtermjs.org/)** (`@xterm/xterm` + `@xterm/addon-fit`) renders VT100/ANSI output at 60 FPS inside a keyboard-isolated container.
+* **Terminal UI ("The Glass")**: **[Xterm.js](https://xtermjs.org/)** (`@xterm/xterm` + `@xterm/addon-fit`) renders VT100/ANSI output at 60 FPS inside a keyboard-isolated container with a built-in `Alt+Y` JSON/YAML and `Alt+D` pre-save diff editor modal.
 * **Pluggable Shell Engine (`@schemanix/shell`)**: Normalizes shell syntax into a lightweight **Schemanix Shell IR** behind a swappable `ShellParser` interface—powered by **`unbash`** (0-dep POSIX/Bash AST parser), **`picomatch`** (0-dep Bash globbing), and **`aid-getopt`** (POSIX short-flag clustering & GNU long options).
-* **VFS Kernel (`@schemanix/core`)**: Async POSIX syscall layer (`stat`, `lstat`, `readdir`, `readFile`, `writeFile`, `rename`, `unlink`, `symlink`, `readlink`) with LRU inode caching, collision-safe entity ID mapping, `AbortSignal` (`Ctrl+C`) cancellation, and token-bucket rate limiting.
-* **Schema Serialization**: **`js-yaml`** provides fast, pure-JS bidirectional YAML ⟷ entity serialization across both Node.js and Tampermonkey.
+* **VFS Kernel (`@schemanix/core`)**: Async POSIX syscall layer (`stat`, `lstat`, `readdir`, `readFile`, `writeFile`, `rename`, `unlink`, `symlink`, `readlink`) with universal `j:*` JSON-tree traversal, LRU inode caching, collision-safe entity ID mapping, `AbortSignal` (`Ctrl+C`) cancellation, and token-bucket rate limiting.
+* **Schema & User-Space Views**: Universal JSON-tree lens in `@schemanix/core` paired with **`js-yaml`** user-space `JSON ⇄ YAML` conversion across `/bin/json`, `/bin/yaml`, `less -y`, and `nano -y` (`Alt+Y` + `Alt+D` diff preview) in both Node.js and browser userscripts.
 
 ---
 
