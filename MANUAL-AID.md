@@ -1,9 +1,13 @@
-# Schemanix User Manual & Getting Started Guide
+# Schemanix for AI Dungeon — User Manual & Getting Started Guide
 
-Welcome to **Schemanix (`snx`)** — a schema-native Virtual Filesystem (VFS) and POSIX-like shell that projects cloud AI Dungeon entities (scenarios, adventures, story cards, scripts, profile, and settings) alongside your local files under one unified hierarchy.
+Welcome to **Schemanix (`snx`)** — a general-purpose, schema-native Virtual Filesystem (VFS) and POSIX-like shell. This guide covers using Schemanix with the **AI Dungeon driver (`@schemanix/driver-aid`)** to project your cloud scenarios, adventures, story cards, scripts, profile, and settings alongside your local files under one unified hierarchy.
+
+> [!TIP]
+> **You do not need to set up everything in this manual!** Schemanix offers several ways to work depending on how tightly you want AI Dungeon integrated with your local machine. Pick the single workflow below that matches what you want, and skip the rest until you need them.
 
 ## Table of Contents
 
+* [Choose Your Workflow](#choose-your-workflow)
 * [1. Unified VFS Overview](#1-unified-vfs-overview)
 * [2. Getting Started: Built-in Browser Web Shell (`@schemanix/web`)](#2-getting-started-built-in-browser-web-shell-schemanixweb)
 * [3. Getting Started: Windows `npm` & `npx snx` CLI](#3-getting-started-windows-npm--npx-snx-cli)
@@ -14,7 +18,23 @@ Welcome to **Schemanix (`snx`)** — a schema-native Virtual Filesystem (VFS) an
 
 ---
 
+## Choose Your Workflow
+
+| If you want to... | Follow these sections | What you need |
+| --- | --- | --- |
+| **Run an interactive shell directly inside AI Dungeon** | **[Section 2](#2-getting-started-built-in-browser-web-shell-schemanixweb)** | Only Tampermonkey + 1-click `schemanix.user.js`. No Node.js, no CLI, no manual API token. |
+| **Use a standalone desktop terminal / CLI & local scripts** | **[Section 3](#3-getting-started-windows-npm--npx-snx-cli)** | Node.js 20+, Git, and your AI Dungeon token in `.env`. |
+| **Browse & edit remote Story Cards/scripts in File Explorer, VS Code, or Notepad++** | **[Section 3](#3-getting-started-windows-npm--npx-snx-cli)** + **[Section 5](#5-setting-up-webdav-winfsp--rclone-snx-serve--snx-mount)** | Node.js/CLI + WinFsp + `rclone` (lets you mount `S:\` without needing to live in a shell). |
+| **Copy backups & files between your PC and AI Dungeon inside the shell** | Add **[Section 4](#4-setting-up--using-local)** | Uses `/local` (`mount-local` / `upload` in browser, or automatic cwd mount in CLI). |
+
+*(Once you're up and running, **[Section 1](#1-unified-vfs-overview)** explains the folder layout, and **[Section 6](#6-environment-variables-path-scripts--self-describing-bin)** + **[Section 7](#7-command-substitution-quoted-tildes--entity-resolvers)** cover optional power features.)*
+
+---
+
 ## 1. Unified VFS Overview
+
+* **What this is for:** A quick reference map showing where your adventures, scenarios, Story Cards, scripts, settings, and public search results live inside Schemanix.
+* **Applies to:** Everyone — whether you browse from the web shell, desktop CLI, or a mounted Windows Explorer drive (`S:\`).
 
 | Mount Point | Purpose | Mode / Notes |
 | --- | --- | --- |
@@ -35,26 +55,19 @@ Nodes marked `j:ro` or `j:rw` work **both as JSON files and as directories**:
 
 ## 2. Getting Started: Built-in Browser Web Shell (`@schemanix/web`)
 
-The browser terminal runs directly inside AI Dungeon (`play.aidungeon.com`) over the page's authenticated session — no manual API token copy required. It is packaged as a standalone Tampermonkey userscript (`packages/web/dist/schemanix.user.js`) and is **not** bundled inside `AID-QoL-Tool.user.js`.
+* **What this is for:** Opening an interactive terminal (`Alt+Ctrl+\``) directly inside `play.aidungeon.com` using your active browser session — zero Node.js, zero CLI setup, and zero manual API tokens required.
+* **Skip this section if:** You only want the Windows CLI (`snx`) or Windows Explorer WebDAV drive (`S:\`).
+
+Schemanix's browser terminal is packaged as a standalone Tampermonkey userscript (`dist/schemanix.user.js`) and is **not** bundled inside `AID-QoL-Tool.user.js`.
 
 ### Step 1: Install Tampermonkey
 1. Download the **Tampermonkey** extension for your browser from [tampermonkey.net](https://www.tampermonkey.net/) (Chrome, Edge, Brave, Opera, or Firefox).
 2. **Chrome / Edge / Chromium (Manifest V3 note)**: Open `chrome://extensions` (or `edge://extensions`), open **Details** on Tampermonkey, and enable **Allow User Scripts** (or Developer Mode if prompted) so the browser permits local/userscript execution.
 
 ### Step 2: Install `schemanix.user.js` (Required)
-**Option 1 — Prebuilt 1-Click Install (No Node.js / `npm` required):**
-1. Install directly from GitHub via [schemanix.user.js](https://github.com/viosca/schemanix/raw/main/dist/schemanix.user.js) *(Tampermonkey intercepts `.user.js` links and prompts **Install**; it also receives automatic updates via `@updateURL`)*.
-2. Or import the prebuilt [dist/schemanix.user.js](dist/schemanix.user.js) file from a local checkout via Tampermonkey **Dashboard -> Utilities -> Import from file** (or paste it into **+** -> *Create a new script* and press `Ctrl+S`).
-
-**Option 2 — Open in AI Dungeon:**
-* Open [play.aidungeon.com](https://play.aidungeon.com) and press **`Alt+Ctrl+\``** (or click **`⌨️ Toggle Schemanix Terminal (Alt+Ctrl+\`)`** in the Tampermonkey extension menu) to open or hide the terminal modal.
-
-### Local Development Mode (Run Directly from Git Checkout)
-If you want Tampermonkey to load your local build directly from disk without re-importing after every edit, use the tracked dev loader [packages/web/schemanix.dev.user.js](packages/web/schemanix.dev.user.js):
-1. Run `npm install` and `npm run build` in `c:\git\schemanix` (or `npm run build -w @schemanix/web` on subsequent edits).
-2. In `chrome://extensions` (or `edge://extensions`) -> **Details** on Tampermonkey, enable **Allow access to file URLs** (in addition to **Allow User Scripts**).
-3. Import [packages/web/schemanix.dev.user.js](packages/web/schemanix.dev.user.js) into Tampermonkey (update the `@require file:///C:/git/schemanix/packages/web/dist/schemanix.user.js` line if your repo lives at a different path), and disable any non-dev copy of `Schemanix Terminal` so it isn't loaded twice.
-4. Refresh [play.aidungeon.com](https://play.aidungeon.com) after rebuilding — Tampermonkey will execute the updated `dist/schemanix.user.js` straight from your working tree.
+1. **1-Click Install (No Node.js / `npm` required):** Open [schemanix.user.js](https://github.com/viosca/schemanix/raw/main/dist/schemanix.user.js) *(Tampermonkey intercepts `.user.js` links, prompts **Install**, and automatically receives updates via `@updateURL`)*.
+   * *(Offline alternative: import [dist/schemanix.user.js](dist/schemanix.user.js) from a local checkout via Tampermonkey **Dashboard -> Utilities -> Import from file**, or paste it into **+** -> Create a new script and press `Ctrl+S`.)*
+2. Open [play.aidungeon.com](https://play.aidungeon.com) and press **`Alt+Ctrl+\``** (or click **`⌨️ Toggle Schemanix Terminal (Alt+Ctrl+\`)`** in the Tampermonkey extension menu) to open or hide the terminal modal.
 
 ### Step 3: Optional Companion — `AID-QoL-Tool`
 If you also install [AID-QoL-Tool](https://github.com/viosca/AID-QoL-Tool) (`AID-QoL-Tool.user.js`) in Tampermonkey alongside `schemanix.user.js`, both scripts coordinate automatically via `window.Schemanix`:
@@ -68,9 +81,19 @@ If you also install [AID-QoL-Tool](https://github.com/viosca/AID-QoL-Tool) (`AID
 * **Built-in Editor**: `nano card` or `nano -y card` opens in-browser (`Alt+Y` toggles JSON ⇄ YAML, `Alt+D` previews diffs before saving).
 * **Live Synchronization**: Mutations saved inside Schemanix notify the AI Dungeon UI bridge (`useActiveAdventureSync`) and clear target cache entries.
 
+### Local Development Mode *(Optional — Contributors Modifying Schemanix Source)*
+Skip this unless you are editing `@schemanix/web` source code and want Tampermonkey to load your local build directly from disk without re-importing after every rebuild using [packages/web/schemanix.dev.user.js](packages/web/schemanix.dev.user.js):
+1. Run `npm install` and `npm run build` in `c:\git\schemanix` (or `npm run build -w @schemanix/web` on subsequent edits).
+2. In `chrome://extensions` (or `edge://extensions`) -> **Details** on Tampermonkey, enable **Allow access to file URLs** (in addition to **Allow User Scripts**).
+3. Import [packages/web/schemanix.dev.user.js](packages/web/schemanix.dev.user.js) into Tampermonkey (update the `@require file:///C:/git/schemanix/packages/web/dist/schemanix.user.js` line if your repo lives at a different path), and disable any non-dev copy of `Schemanix Terminal` so it isn't loaded twice.
+4. Refresh [play.aidungeon.com](https://play.aidungeon.com) after rebuilding — Tampermonkey will execute the updated `dist/schemanix.user.js` straight from your working tree.
+
 ---
 
 ## 3. Getting Started: Windows `npm` & `npx snx` CLI
+
+* **What this is for:** Running Schemanix from PowerShell / Windows Terminal, executing one-off automation commands, or running the local WebDAV / drive mounter in [Section 5](#5-setting-up-webdav-winfsp--rclone-snx-serve--snx-mount).
+* **Skip this section if:** You only want the in-browser Tampermonkey web shell ([Section 2](#2-getting-started-built-in-browser-web-shell-schemanixweb)).
 
 ### Prerequisites & Installation
 1. Install **Node.js 20+** and **Git**.
@@ -113,7 +136,8 @@ npx snx -l C:\my-worlds -a <shortId>
 
 ## 4. Setting Up & Using `/local`
 
-The `/local` mount bridges your machine's real files with the VFS so you can run `cp`, `scp`, `export`, `import`, `diff`, and `$PATH` scripts across local disk and cloud creations.
+* **What this is for:** Moving files, JSON exports, and folder backups between your PC and AI Dungeon directly from inside the Schemanix shell (`cp`, `scp`, `export`, `import`, `diff`, and `$PATH` scripts).
+* **Skip this section if:** You only edit AI Dungeon creations in place inside the shell, or you use the Windows Explorer drive (`S:\` in [Section 5](#5-setting-up-webdav-winfsp--rclone-snx-serve--snx-mount)) to drag-and-drop files directly.
 
 ### On Windows CLI (`snx`)
 * `/local` automatically mounts your **current working directory** by default.
@@ -148,7 +172,8 @@ import /local/fantasy-core.json ~/scenarios/Fantasy_Core
 
 ## 5. Setting Up WebDAV, WinFsp & `rclone` (`snx serve` / `snx mount`)
 
-Schemanix can expose the entire VFS as a local WebDAV share (`snx serve`) or mount it directly as a native Windows drive letter like `S:` (`snx mount S:`), allowing VS Code, Notepad++, File Explorer, or `git` to edit Story Cards, Scripts, and `gameState` directly.
+* **What this is for:** Browsing and editing your AI Dungeon scenarios, Story Cards, scripts, and `gameState` as a real Windows folder or drive letter (`S:\`) so you can use **File Explorer, VS Code, Notepad++, or `git`** instead of shell commands. *(Requires the CLI in [Section 3](#3-getting-started-windows-npm--npx-snx-cli).)*
+* **Skip this section if:** You are happy working inside the browser or CLI shell and don't need a Windows drive letter.
 
 ### Installing WinFsp & `rclone` on Windows
 1. **Install WinFsp** *(provides the Windows kernel FUSE/filesystem driver required by `rclone mount`)*:
@@ -199,6 +224,9 @@ npx snx mount S: --cards-as dirs --json-as dirs -r
 
 ## 6. Environment Variables, `$PATH` Scripts & Self-Describing `/bin`
 
+* **What this is for:** Looking up command help (`-h` / `man`), saving persistent shell variables across sessions (`export -s`), and running your own reusable scripts from `$PATH`.
+* **Skip this section if:** You only need basic browsing/editing commands (`ls`, `cd`, `cat`, `nano`, or `S:\` drive access).
+
 ### Universal `-h` / `--help` & `ls -H`
 * Every builtin supports **`-h`** or **`--help`** (combine with **`-y`** for YAML or **`-j`** for JSON, e.g. `ls --help -y`). *(Exception: `echo -h` prints `-h`.)*
 * Because `-h` is universal help, **`ls` uses capital `-H`** (`--human-readable`) for human-formatted sizes/counts (`ls -lH ~/scenarios`).
@@ -239,6 +267,9 @@ export -s EDITOR=nano MY_WORLD=/home/user/scenarios/Fantasy_Core
 ---
 
 ## 7. Command Substitution, Quoted Tildes & Entity Resolvers
+
+* **What this is for:** Power-navigation shortcuts — e.g., seeing a scenario ID in `ls -l /search/scenarios/popular` and jumping straight to its creator's profile or an adventure's parent scenario in one command.
+* **Skip this section if:** You prefer navigating manually with `cd`, `ls`, or Windows File Explorer.
 
 ### Command Substitution & Space-Safe Usernames
 * Standard Bash command substitution **`$(command ...)`** and backticks **`` `command ...` ``** expand inside unquoted words, double-quoted strings, assignments (`ID=$(idof)`), and redirects.
