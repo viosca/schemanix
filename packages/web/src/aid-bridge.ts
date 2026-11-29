@@ -1,11 +1,11 @@
-import { FetchGraphQLTransport, SchemanixVFS, type GraphQLTransport } from "@schemanix/core";
+import { FetchGraphQLTransport, type GraphQLTransport, type SchemanixVFS } from "@schemanix/core";
 import { AidDriver, type AidMutationEvent } from "@schemanix/driver-aid";
-import { ShellSession, type KeyValuePersistence } from "@schemanix/shell";
-import { BrowserAidAuth } from "aid-connector/browser-auth";
-import { BrowserLocalFsDriver } from "./local-fs-driver.js";
-import { SchemanixModalHost } from "./modal.js";
-import { XtermReadlineController } from "./readline.js";
-import { SCHEMANIX_WEB_VERSION, resolveWebConfig } from "./index.js";
+import type { ShellSession } from "@schemanix/shell";
+import { BrowserAidAuth, type BrowserAidAuthOptions } from "aid-connector/browser-auth";
+import { createWebSchemanixHost, type WebSchemanixHost } from "./host.js";
+import type { BrowserLocalFsDriver } from "./local-fs-driver.js";
+import type { SchemanixModalHost } from "./modal.js";
+import type { XtermReadlineController } from "./readline.js";
 
 export interface AidUrlContext {
   adventureShortId?: string;
@@ -66,6 +66,15 @@ export interface WebSchemanixApp {
   toggle(): Promise<void>;
   dispose(): void;
 }
+
+/**
+ * Creates a browser-safe AI Dungeon token resolver backed by `aid-connector/browser-auth`.
+ */
+export function createBrowserAidAuth(options?: BrowserAidAuthOptions): BrowserAidAuth {
+  return new BrowserAidAuth(options);
+}
+
+export { BrowserAidAuth, type BrowserAidAuthOptions };
 
 export function parseAidUrlContext(urlOrPathname: string): AidUrlContext {
   let pathname = urlOrPathname || "/";
@@ -151,15 +160,10 @@ export function trySyncApolloCache(win: unknown, _contentType: "adventure" | "sc
 }
 
 /**
- * Instantiates the full browser Schemanix runtime wired to AI Dungeon's GraphQL API,
- * `/local` BrowserLocalFsDriver, dynamic URL shortId binding, and AID-QoL-Tool bridge hooks.
+ * Instantiates the AI Dungeon browser Schemanix runtime on top of `createWebSchemanixHost`,
+ * wiring AI Dungeon's GraphQL API, dynamic URL shortId binding, and AID-QoL-Tool bridge hooks.
  */
 export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): WebSchemanixApp {
-  const cfg = resolveWebConfig({
-    hotkey: options.hotkey,
-    trapKeyboardEvents: options.trapKeyboardEvents
-  });
-
   const rawUnsafeWin = (globalThis as unknown as { unsafeWindow?: Window }).unsafeWindow;
   const win =
     options.windowObj ??
@@ -217,6 +221,7 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
       if (!inner) {
         inner = new FetchGraphQLTransport({
           endpoint: activeEndpoint,
+          operationNameHeader: "x-gql-operation-name",
           fetchImpl: options.fetchImpl ?? (win?.fetch ? win.fetch.bind(win) : undefined),
           getAuthHeader
         });
@@ -226,8 +231,7 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
     }
   };
 
-  let readline!: XtermReadlineController;
-  let modal!: SchemanixModalHost;
+  let host!: WebSchemanixHost;
 
   const aidDriver = new AidDriver({
     transport,
@@ -250,123 +254,14 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
         : detectOpenAidDrawers(doc, bridge);
 
       if (drawerState.open) {
-        readline?.writeNotice(
+        host?.readline.writeNotice(
           `\x1b[33m[!] Warning: AI Dungeon UI (${drawerState.surfaces.join(", ")}) is open for '${event.shortId}'. Close/reopen the drawer before saving in UI to avoid overwriting Schemanix edits.\x1b[0m`
         );
       } else if (currentContext.isPlayPage && !syncedApollo) {
-        readline?.writeNotice(
+        host?.readline.writeNotice(
           `\x1b[33m[i] Live adventure '${event.shortId}' updated via API; Apollo cache hook not exposed, refresh UI drawer if stale.\x1b[0m`
         );
       }
-    }
-  });
-
-  const localDriver = new BrowserLocalFsDriver();
-  const vfs = new SchemanixVFS();
-  vfs.mount("/", aidDriver);
-  vfs.mount("/local", localDriver);
-
-  const memoryFallback = new Map<string, string>();
-  const persistence: KeyValuePersistence = {
-    getItem(key: string): string | null {
-      try {
-        const storage = win?.localStorage;
-        if (storage) {
-          const val = storage.getItem(key);
-          if (val !== null) return val;
-        }
-      } catch {
-        // Fall back cleanly if localStorage is restricted
-      }
-      return memoryFallback.get(key) ?? null;
-    },
-    setItem(key: string, value: string): void {
-      memoryFallback.set(key, value);
-      try {
-        win?.localStorage?.setItem(key, value);
-      } catch {
-        // Ignore quota / security errors
-      }
-    },
-    removeItem(key: string): void {
-      memoryFallback.delete(key);
-      try {
-        win?.localStorage?.removeItem(key);
-      } catch {
-        // Ignore storage errors
-      }
-    }
-  };
-
-  const session = new ShellSession({
-    vfs,
-    color: true,
-    persistence,
-    onClear: () => readline.clearScreen(),
-    onProgress: (ev) => {
-      readline.writeNotice(`[${ev.operation}] ${ev.completed}/${ev.total} ${ev.currentPath}`);
-    },
-    onDownloadArchive: (payload) => {
-      localDriver.triggerBrowserDownload(payload.filename, payload.content, payload.mimeType);
-    },
-    getTerminalSize: () => readline.getDimensions(),
-    readPagerAction: (promptText, signal) => readline.readPagerKey(promptText, signal),
-    confirm: (promptText, signal) => readline.confirmPrompt(promptText, signal),
-    openEditor: (filePath, initialContent, signal, options) =>
-      modal.openEditor(filePath, initialContent, signal, options)
-  });
-
-  const triggerUploadDialog = async (targetDir = "/local"): Promise<number> => {
-    const destSubPath = targetDir.startsWith("/local/")
-      ? targetDir.slice("/local".length)
-      : targetDir === "/local"
-        ? "/"
-        : targetDir;
-
-    if (options.pickUploadFiles) {
-      const files = await options.pickUploadFiles();
-      return localDriver.importFiles(files, destSubPath);
-    }
-
-    if (!doc) return 0;
-    return new Promise<number>((resolve) => {
-      const input = doc.createElement("input");
-      input.type = "file";
-      input.multiple = true;
-      input.style.display = "none";
-      input.addEventListener("change", async () => {
-        try {
-          const picked = Array.from(input.files ?? []);
-          const staged: Array<{ path: string; content: Uint8Array }> = [];
-          for (const f of picked) {
-            staged.push({ path: f.name, content: new Uint8Array(await f.arrayBuffer()) });
-          }
-          const count = await localDriver.importFiles(staged, destSubPath);
-          resolve(count);
-        } finally {
-          input.remove();
-        }
-      });
-      doc.body?.appendChild(input);
-      input.click();
-    });
-  };
-
-  session.registerCommand("upload", async (args, ctx) => {
-    const dest = args[0] || "/local";
-    const count = await triggerUploadDialog(dest);
-    ctx.writeOut(`[+] Staged ${count} file${count === 1 ? "" : "s"} into /local.\n`);
-    return 0;
-  });
-
-  session.registerCommand("mount-local", async (_args, ctx) => {
-    try {
-      const handle = await localDriver.pickDirectory();
-      ctx.writeOut(`[+] Mounted host directory '${handle.name}' at /local.\n`);
-      return 0;
-    } catch (err) {
-      ctx.writeErr(`mount-local: ${err instanceof Error ? err.message : String(err)}\n`);
-      return 1;
     }
   });
 
@@ -376,108 +271,56 @@ export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): Web
     return "global";
   };
 
-  readline = new XtermReadlineController({
-    session,
-    greeting: `Schemanix VFS Shell v${SCHEMANIX_WEB_VERSION} (${cfg.hotkey} to toggle) — type 'help' for commands.`,
-    onExitRequest: () => modal.close()
-  });
-
-  let homeInitialized = false;
-  const refreshActiveContext = (): AidUrlContext => {
+  const syncContext = (): AidUrlContext => {
     const next = getUrlContext();
     const changed = next.adventureShortId !== currentContext.adventureShortId;
     currentContext = next;
     aidDriver.setActiveAdventureShortId(next.adventureShortId);
-    if (changed) {
-      vfs.cache.invalidatePath("/home");
-      vfs.cache.invalidatePath(`${session.env.HOME}/adventures/active`);
+    if (changed && host) {
+      host.vfs.cache.invalidatePath("/home");
+      host.vfs.cache.invalidatePath(`${host.session.env.HOME}/adventures/active`);
     }
-    modal.setBadge(formatBadge(next));
     return next;
   };
 
-  modal = new SchemanixModalHost({
-    readline,
-    hotkey: cfg.hotkey,
-    trapKeyboardEvents: cfg.trapKeyboardEvents,
-    title: `Schemanix VFS Shell v${SCHEMANIX_WEB_VERSION}`,
+  host = createWebSchemanixHost({
+    driver: aidDriver,
+    hotkey: options.hotkey,
+    trapKeyboardEvents: options.trapKeyboardEvents,
+    windowObj: win,
+    documentObj: doc,
+    pickUploadFiles: options.pickUploadFiles,
     initialBadge: formatBadge(currentContext),
-    onBeforeOpen: async () => {
-      refreshActiveContext();
-      if (!homeInitialized) {
-        homeInitialized = true;
-        try {
-          const home = await aidDriver.resolveHomeDirectory();
-          session.setHomeUser(home.username);
-        } catch {
-          // Keep default cwd if user query fails before first auth
-        }
-        await session.loadStartupFiles();
+    adapter: {
+      getBadge: () => formatBadge(currentContext),
+      onBeforeOpen: () => {
+        syncContext();
+      },
+      onUrlChange: () => {
+        syncContext();
       }
-    },
-    onMountLocalClick: async () => {
-      try {
-        const handle = await localDriver.pickDirectory();
-        readline.writeNotice(`[+] Mounted '${handle.name}' at /local.`);
-      } catch (err) {
-        readline.writeNotice(
-          `[!] mount-local: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    },
-    onUploadClick: async () => {
-      const count = await triggerUploadDialog("/local");
-      readline.writeNotice(`[+] Uploaded ${count} file(s) to /local.`);
-    },
-    onDropFiles: async (files) => {
-      const count = await localDriver.importFiles(files, "/");
-      readline.writeNotice(`[+] Dropped ${count} file(s) into /local.`);
     }
   });
 
-  const cleanups: Array<() => void> = [];
-  if (win) {
-    const onUrlChange = (): void => {
-      refreshActiveContext();
-    };
-    win.addEventListener("popstate", onUrlChange);
-    cleanups.push(() => win.removeEventListener("popstate", onUrlChange));
-
-    const hist = win.history;
-    if (hist && typeof hist.pushState === "function" && typeof hist.replaceState === "function") {
-      const origPush = hist.pushState.bind(hist);
-      const origReplace = hist.replaceState.bind(hist);
-      hist.pushState = (...args: Parameters<History["pushState"]>) => {
-        origPush(...args);
-        onUrlChange();
-      };
-      hist.replaceState = (...args: Parameters<History["replaceState"]>) => {
-        origReplace(...args);
-        onUrlChange();
-      };
-      cleanups.push(() => {
-        hist.pushState = origPush;
-        hist.replaceState = origReplace;
-      });
-    }
-  }
+  const refreshActiveContext = (): AidUrlContext => {
+    const next = syncContext();
+    host.modal.setBadge(formatBadge(next));
+    return next;
+  };
 
   return {
-    version: SCHEMANIX_WEB_VERSION,
-    vfs,
+    version: host.version,
+    vfs: host.vfs,
     aidDriver,
-    localDriver,
-    session,
-    readline,
-    modal,
+    localDriver: host.localDriver,
+    session: host.session,
+    readline: host.readline,
+    modal: host.modal,
     getUrlContext,
     refreshActiveContext,
-    open: () => modal.open(),
-    close: () => modal.close(),
-    toggle: () => modal.toggle(),
-    dispose: () => {
-      for (const fn of cleanups) fn();
-      modal.uninstall();
-    }
+    open: () => host.open(),
+    close: () => host.close(),
+    toggle: () => host.toggle(),
+    dispose: () => host.dispose()
   };
 }

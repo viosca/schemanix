@@ -26,13 +26,13 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     name: "schemanix",
     summary: "Schemanix Virtual Filesystem & POSIX Shell Overview",
     synopsis: [
-      "cd /home/<user>/scenarios/<slug>",
+      "cd /home/<user>/workspace",
       "ls -lH /bin",
       "<command> -h | --help [-y | --yaml]",
-      "man [-y | -j] <command>"
+      "man [-y | -j] <command|topic>"
     ],
     notes: [
-      "Paths are unified under one POSIX tree: /bin (JSON command specs), /etc (system config), /home/<user> (creations, profile, settings), /search (public catalog), and /local (optional host directory).",
+      "Paths are unified under one POSIX tree: /bin (JSON command specs), /etc (system config), /home/<user> (workspace, profile, settings), /search (public catalog), and /local (optional host directory).",
       "JSON nodes (mode j:ro / j:rw) act simultaneously as files (cat, json, patch, yaml) and traversable directories (cd, ls, grep).",
       "Command substitution $(...) and `...` defaults to newline splitting so entity names and usernames with spaces stay intact unquoted; tilde supports quoted names via ~'User Name'.",
       "Environment variables persist via `export -s KEY=VAL` to ~/settings (falling back to ~/.bashrc). Scripts in $PATH (default /bin:/local/bin) run directly by name or path."
@@ -40,8 +40,8 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     examples: [
       "man ls",
       "ls --help -y",
-      "cd $(ownerof pzzlwxJzsz-N)",
-      "cd ~'Lionhearted Ricky'/scenarios",
+      "cd $(ownerof item_42)",
+      "cd ~'Ada Lovelace'/projects",
       "cat -y /bin/json",
       "export -s EDITOR=nano"
     ]
@@ -59,11 +59,11 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
       { flags: "-o, --owner", description: "jump to /home/<owner> of [dir|id] (or current directory if omitted)" }
     ],
     examples: [
-      "cd -o Cyber_Sprawl",
-      "cd -o pzzlwxJzsz-N",
+      "cd -o project_alpha",
+      "cd -o item_42",
       "cd -o",
-      "cd ~Random_Variable/scenarios",
-      "cd ~'Lionhearted Ricky'/scenarios"
+      "cd ~ada/projects",
+      "cd ~'Ada Lovelace'/projects"
     ]
   },
   ls: {
@@ -74,10 +74,10 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
       { flags: "-l, --long", description: "long listing (tag, id, owner, size/metric, date with year, name)" },
       { flags: "-H, --human-readable", description: "human-readable byte sizes and counts" },
       { flags: "-T, --full-time", description: "long listing with YYYY-MM-DD-HH:MM:SS.TZ timestamps" },
-      { flags: "-O, --stats <cols>", description: "include stat columns (plays,actions,votes,saves,comments,rating,flags,tags,owner,all)" },
+      { flags: "-O, --stats <cols>", description: "include stat columns (owner,type,flags,tags,all, or driver columns)" },
       { flags: "-v, --verbose", description: "long listing showing all available stat columns + header" },
-      { flags: "-s, --sort <field>", description: "sort by field (name,time,size,owner,mode,type,plays,actions,votes,saves,comments,rating; prefix -/+)" },
-      { flags: "-w, --where <expr>", description: "filter by attribute expression (e.g. -w 'plays>=1k' -w 'scripts && !prv' -w tags~noir -w json)" },
+      { flags: "-s, --sort <field>", description: "sort by field (name,time,size,owner,mode,type, or metadata key; prefix -/+)" },
+      { flags: "-w, --where <expr>", description: "filter by attribute expression (e.g. -w 'size>=1k' -w 'pin && !prv' -w tags~featured -w json)" },
       { flags: "-U, --unsorted", description: "preserve underlying array/entry order" },
       { flags: "-N, --literal", description: "literal unquoted names (disable TTY shell quoting)" },
       { flags: "-d, --directory", description: "list directories and j:* JSON nodes themselves rather than their contents" },
@@ -112,10 +112,10 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
       { flags: "-s, --set <.path=val>", description: "assign a JSON path before printing or saving" }
     ],
     examples: [
-      "json -r .keys storyCards/Molly",
+      "json -r .title records/alpha",
       "json '.[].title' ..",
-      "json 'select(.isPinned)' storyCards",
-      "json -i -s .isPinned=true -s .keys='a, b' ."
+      "json 'select(.pinned)' records",
+      "json -i -s .pinned=true -s .tags='[\"core\"]' ."
     ]
   },
   patch: {
@@ -213,8 +213,8 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     summary: "canonical hex + ASCII dump (with -u Unicode code-point mode)",
     synopsis: "hexdump [-Cu] [-n length] [-s offset] [file...]",
     examples: [
-      "hexdump -n 128 card",
-      "hd -u card/keys"
+      "hexdump -n 128 record",
+      "hd -u record/title"
     ]
   },
   hd: {
@@ -275,8 +275,8 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
       { flags: "-n, --name", description: "print bare owner username instead of /home/<owner>" }
     ],
     examples: [
-      "cd $(ownerof pzzlwxJzsz-N)",
-      "ls $(ownerof 'You, the Dark Lord')/scenarios",
+      "cd $(ownerof item_42)",
+      "ls $(ownerof 'Project Alpha')/projects",
       "ownerof -n ."
     ]
   },
@@ -285,8 +285,8 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     summary: "resolve canonical VFS path from a path, symlink, or entity ID",
     synopsis: "pathof [path|id...]",
     examples: [
-      "cd $(pathof pzzlwxJzsz-N)",
-      "pathof ~/adventures/active"
+      "cd $(pathof item_42)",
+      "pathof ~/workspace/active"
     ]
   },
   realpath: {
@@ -299,8 +299,8 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     summary: "extract entity ID (shortId/id) from a VFS path or reference",
     synopsis: "idof [path|id...]",
     examples: [
-      "idof ~/adventures/active",
-      "idof 'You, the Dark Lord'"
+      "idof ~/workspace/active",
+      "idof 'Project Alpha'"
     ]
   },
   originof: {
@@ -308,8 +308,8 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     summary: "resolve the source template VFS path from an instance path or entity ID",
     synopsis: "originof [path|id...]",
     examples: [
-      "cd $(originof ~/adventures/active)",
-      "diff storyCards $(originof)/storyCards"
+      "cd $(originof ~/workspace/active)",
+      "diff records $(originof)/records"
     ]
   },
   which: {
@@ -333,7 +333,7 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
   },
   touch: {
     name: "touch",
-    summary: "create empty file(s) or Story Card(s)",
+    summary: "create empty file(s) or schema record(s)",
     synopsis: "touch <file...>"
   },
   mkdir: {
@@ -348,7 +348,7 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
   },
   cp: {
     name: "cp",
-    summary: "copy files/cards concurrently across mounts",
+    summary: "copy files or records concurrently across mounts",
     synopsis: "cp [-rR] <src...> <dst>"
   },
   scp: {
@@ -363,7 +363,7 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
   },
   rm: {
     name: "rm",
-    summary: "remove files or cards (prompts unless -f is passed)",
+    summary: "remove files or records (prompts unless -f is passed)",
     synopsis: "rm [-fi] [-rR] <target...>"
   },
   edit: {
@@ -395,7 +395,7 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     examples: [
       "export PATH=/bin:/local/bin",
       "export -s PATH=/bin:/local/bin FOO=bar",
-      "export -f json ~/scenarios/my_world /local/backup.json"
+      "export -f json ~/projects/demo /local/backup.json"
     ]
   },
   import: {

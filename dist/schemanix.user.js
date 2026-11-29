@@ -1050,6 +1050,171 @@
     }
   });
 
+  // ../../submodules/aid-connector/src/browser-auth.js
+  var require_browser_auth = __commonJS({
+    "../../submodules/aid-connector/src/browser-auth.js"(exports, module) {
+      "use strict";
+      var { stripAuthPrefix, formatFirebaseHeader, isJwtExpired } = require_jwt();
+      var BrowserAidAuth2 = class {
+        constructor(options = {}) {
+          this.activeToken = null;
+          this.apiEndpoint = options.endpoint || "https://api.aidungeon.com/graphql";
+          this.storageCache = options.storageCache || null;
+          this.targetWindow = options.targetWindow || (typeof globalThis !== "undefined" ? globalThis : null);
+          this.onTokenChange = options.onTokenChange || null;
+        }
+        setToken(token) {
+          const clean = stripAuthPrefix(token);
+          if (!clean || clean.length <= 20) return null;
+          const changed = this.activeToken !== clean;
+          this.activeToken = clean;
+          try {
+            this.storageCache?.set("aid_last_auth_token", clean);
+          } catch (_) {
+          }
+          if (changed && typeof this.onTokenChange === "function") {
+            try {
+              this.onTokenChange(clean);
+            } catch (_) {
+            }
+          }
+          return clean;
+        }
+        getTokenFromStorage() {
+          const win = this.targetWindow;
+          if (!win) return null;
+          const storages = [];
+          try {
+            if (win.localStorage) storages.push(win.localStorage);
+          } catch (_) {
+          }
+          try {
+            if (win.sessionStorage) storages.push(win.sessionStorage);
+          } catch (_) {
+          }
+          for (const st of storages) {
+            try {
+              for (let i = 0; i < st.length; i++) {
+                const key = st.key(i);
+                if (key && (key.startsWith("firebase:authUser:") || key.includes("authUser") || key === "sessionTransferToken")) {
+                  const raw = st.getItem(key);
+                  if (!raw) continue;
+                  try {
+                    const data = JSON.parse(raw);
+                    const tok = data?.stsTokenManager?.accessToken || data?.accessToken || data?.token;
+                    if (tok && typeof tok === "string" && tok.length > 20 && !isJwtExpired(tok)) {
+                      return tok;
+                    }
+                  } catch (_) {
+                    if (typeof raw === "string" && raw.length > 30 && raw.startsWith("eyJ") && !isJwtExpired(raw)) {
+                      return raw;
+                    }
+                  }
+                }
+              }
+            } catch (_) {
+            }
+          }
+          return null;
+        }
+        async getTokenFromIndexedDb() {
+          const win = this.targetWindow;
+          const idb = win?.indexedDB || (typeof indexedDB !== "undefined" ? indexedDB : null);
+          if (!idb) return null;
+          try {
+            return await new Promise((resolve) => {
+              const req = idb.open("firebaseLocalStorageDb");
+              req.onsuccess = () => {
+                try {
+                  const db = req.result;
+                  if (!db.objectStoreNames.contains("firebaseLocalStorage")) return resolve(null);
+                  const tx = db.transaction("firebaseLocalStorage", "readonly");
+                  const store = tx.objectStore("firebaseLocalStorage");
+                  const getAll = store.getAll();
+                  getAll.onsuccess = () => {
+                    const items = getAll.result || [];
+                    for (const item of items) {
+                      const tok = item?.value?.stsTokenManager?.accessToken;
+                      if (tok && !isJwtExpired(tok)) {
+                        return resolve(tok);
+                      }
+                    }
+                    resolve(null);
+                  };
+                  getAll.onerror = () => resolve(null);
+                } catch (_) {
+                  resolve(null);
+                }
+              };
+              req.onerror = () => resolve(null);
+            });
+          } catch (_) {
+            return null;
+          }
+        }
+        async retrieveToken() {
+          if (this.activeToken && !isJwtExpired(this.activeToken)) {
+            return this.activeToken;
+          }
+          const stToken = this.getTokenFromStorage();
+          if (stToken) {
+            return this.setToken(stToken);
+          }
+          try {
+            const cached = this.storageCache?.get("aid_last_auth_token");
+            if (cached && !isJwtExpired(cached)) {
+              return this.setToken(cached);
+            }
+          } catch (_) {
+          }
+          const idbToken = await this.getTokenFromIndexedDb();
+          if (idbToken) {
+            return this.setToken(idbToken);
+          }
+          return this.activeToken;
+        }
+        async getAuthHeader() {
+          const tok = await this.retrieveToken();
+          return formatFirebaseHeader(tok);
+        }
+        installFetchObserver(win = this.targetWindow) {
+          if (!win || typeof win.fetch !== "function") return () => {
+          };
+          const origFetch = win.fetch;
+          const self2 = this;
+          win.fetch = async function(...args) {
+            try {
+              const [res, init] = args;
+              const url = typeof res === "string" ? res : res?.url;
+              if (url && url.includes("graphql")) {
+                self2.apiEndpoint = url;
+              }
+              if (init && init.headers) {
+                let auth = null;
+                if (typeof init.headers.get === "function") {
+                  auth = init.headers.get("Authorization") || init.headers.get("authorization");
+                } else if (typeof init.headers === "object") {
+                  auth = init.headers["Authorization"] || init.headers["authorization"];
+                }
+                if (auth && typeof auth === "string") {
+                  self2.setToken(auth);
+                }
+              }
+            } catch (_) {
+            }
+            return origFetch.apply(this, args);
+          };
+          return () => {
+            win.fetch = origFetch;
+          };
+        }
+      };
+      module.exports = {
+        BrowserAidAuth: BrowserAidAuth2
+      };
+    }
+  });
+
   // ../../submodules/aid-getopt/src/aid-getopt.js
   var require_aid_getopt = __commonJS({
     "../../submodules/aid-getopt/src/aid-getopt.js"(exports, module) {
@@ -3585,171 +3750,6 @@
       }
       Object.assign(picomatch2, pico);
       module.exports = picomatch2;
-    }
-  });
-
-  // ../../submodules/aid-connector/src/browser-auth.js
-  var require_browser_auth = __commonJS({
-    "../../submodules/aid-connector/src/browser-auth.js"(exports, module) {
-      "use strict";
-      var { stripAuthPrefix, formatFirebaseHeader, isJwtExpired } = require_jwt();
-      var BrowserAidAuth3 = class {
-        constructor(options = {}) {
-          this.activeToken = null;
-          this.apiEndpoint = options.endpoint || "https://api.aidungeon.com/graphql";
-          this.storageCache = options.storageCache || null;
-          this.targetWindow = options.targetWindow || (typeof globalThis !== "undefined" ? globalThis : null);
-          this.onTokenChange = options.onTokenChange || null;
-        }
-        setToken(token) {
-          const clean = stripAuthPrefix(token);
-          if (!clean || clean.length <= 20) return null;
-          const changed = this.activeToken !== clean;
-          this.activeToken = clean;
-          try {
-            this.storageCache?.set("aid_last_auth_token", clean);
-          } catch (_) {
-          }
-          if (changed && typeof this.onTokenChange === "function") {
-            try {
-              this.onTokenChange(clean);
-            } catch (_) {
-            }
-          }
-          return clean;
-        }
-        getTokenFromStorage() {
-          const win = this.targetWindow;
-          if (!win) return null;
-          const storages = [];
-          try {
-            if (win.localStorage) storages.push(win.localStorage);
-          } catch (_) {
-          }
-          try {
-            if (win.sessionStorage) storages.push(win.sessionStorage);
-          } catch (_) {
-          }
-          for (const st of storages) {
-            try {
-              for (let i = 0; i < st.length; i++) {
-                const key = st.key(i);
-                if (key && (key.startsWith("firebase:authUser:") || key.includes("authUser") || key === "sessionTransferToken")) {
-                  const raw = st.getItem(key);
-                  if (!raw) continue;
-                  try {
-                    const data = JSON.parse(raw);
-                    const tok = data?.stsTokenManager?.accessToken || data?.accessToken || data?.token;
-                    if (tok && typeof tok === "string" && tok.length > 20 && !isJwtExpired(tok)) {
-                      return tok;
-                    }
-                  } catch (_) {
-                    if (typeof raw === "string" && raw.length > 30 && raw.startsWith("eyJ") && !isJwtExpired(raw)) {
-                      return raw;
-                    }
-                  }
-                }
-              }
-            } catch (_) {
-            }
-          }
-          return null;
-        }
-        async getTokenFromIndexedDb() {
-          const win = this.targetWindow;
-          const idb = win?.indexedDB || (typeof indexedDB !== "undefined" ? indexedDB : null);
-          if (!idb) return null;
-          try {
-            return await new Promise((resolve) => {
-              const req = idb.open("firebaseLocalStorageDb");
-              req.onsuccess = () => {
-                try {
-                  const db = req.result;
-                  if (!db.objectStoreNames.contains("firebaseLocalStorage")) return resolve(null);
-                  const tx = db.transaction("firebaseLocalStorage", "readonly");
-                  const store = tx.objectStore("firebaseLocalStorage");
-                  const getAll = store.getAll();
-                  getAll.onsuccess = () => {
-                    const items = getAll.result || [];
-                    for (const item of items) {
-                      const tok = item?.value?.stsTokenManager?.accessToken;
-                      if (tok && !isJwtExpired(tok)) {
-                        return resolve(tok);
-                      }
-                    }
-                    resolve(null);
-                  };
-                  getAll.onerror = () => resolve(null);
-                } catch (_) {
-                  resolve(null);
-                }
-              };
-              req.onerror = () => resolve(null);
-            });
-          } catch (_) {
-            return null;
-          }
-        }
-        async retrieveToken() {
-          if (this.activeToken && !isJwtExpired(this.activeToken)) {
-            return this.activeToken;
-          }
-          const stToken = this.getTokenFromStorage();
-          if (stToken) {
-            return this.setToken(stToken);
-          }
-          try {
-            const cached = this.storageCache?.get("aid_last_auth_token");
-            if (cached && !isJwtExpired(cached)) {
-              return this.setToken(cached);
-            }
-          } catch (_) {
-          }
-          const idbToken = await this.getTokenFromIndexedDb();
-          if (idbToken) {
-            return this.setToken(idbToken);
-          }
-          return this.activeToken;
-        }
-        async getAuthHeader() {
-          const tok = await this.retrieveToken();
-          return formatFirebaseHeader(tok);
-        }
-        installFetchObserver(win = this.targetWindow) {
-          if (!win || typeof win.fetch !== "function") return () => {
-          };
-          const origFetch = win.fetch;
-          const self2 = this;
-          win.fetch = async function(...args) {
-            try {
-              const [res, init] = args;
-              const url = typeof res === "string" ? res : res?.url;
-              if (url && url.includes("graphql")) {
-                self2.apiEndpoint = url;
-              }
-              if (init && init.headers) {
-                let auth = null;
-                if (typeof init.headers.get === "function") {
-                  auth = init.headers.get("Authorization") || init.headers.get("authorization");
-                } else if (typeof init.headers === "object") {
-                  auth = init.headers["Authorization"] || init.headers["authorization"];
-                }
-                if (auth && typeof auth === "string") {
-                  self2.setToken(auth);
-                }
-              }
-            } catch (_) {
-            }
-            return origFetch.apply(this, args);
-          };
-          return () => {
-            win.fetch = origFetch;
-          };
-        }
-      };
-      module.exports = {
-        BrowserAidAuth: BrowserAidAuth3
-      };
     }
   });
 
@@ -10163,11 +10163,13 @@ WARNING: This link could potentially be dangerous`)) {
     endpoint;
     getAuthHeader;
     extraHeaders;
+    operationNameHeader;
     fetchImpl;
     constructor(options) {
       this.endpoint = options.endpoint;
       this.getAuthHeader = options.getAuthHeader;
       this.extraHeaders = options.headers ?? {};
+      this.operationNameHeader = options.operationNameHeader === void 0 ? "x-gql-operation-name" : options.operationNameHeader;
       this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     }
     async request(operationName, query, variables = {}, signal) {
@@ -10176,7 +10178,7 @@ WARNING: This link could potentially be dangerous`)) {
       }
       const headers = {
         "Content-Type": "application/json",
-        "x-gql-operation-name": operationName,
+        ...this.operationNameHeader ? { [this.operationNameHeader]: operationName } : {},
         ...this.extraHeaders
       };
       if (this.getAuthHeader) {
@@ -10523,6 +10525,9 @@ WARNING: This link could potentially be dangerous`)) {
     }
     getMounts() {
       return [...this.mounts];
+    }
+    getDriverForPath(path) {
+      return this.matchMount(path)?.driver ?? null;
     }
     resolveCachedSymlinkPrefix(virtualPath) {
       const segments = splitPath(virtualPath);
@@ -11281,6 +11286,30 @@ WARNING: This link could potentially be dangerous`)) {
         }
       }
       return null;
+    }
+    async resolveHomeDirectory(signal) {
+      const ordered = [];
+      const rootMount = this.mounts.find((m) => m.mountPoint === "/");
+      if (rootMount) ordered.push(rootMount);
+      for (const m of this.mounts) {
+        if (m !== rootMount) ordered.push(m);
+      }
+      for (const m of ordered) {
+        if (typeof m.driver.resolveHomeDirectory !== "function") continue;
+        const res = await m.driver.resolveHomeDirectory(signal);
+        if (!res) return null;
+        const homePath = m.mountPoint === "/" || res.homePath.startsWith(m.mountPoint) ? normalizePath(res.homePath) : joinPath(m.mountPoint, res.homePath);
+        return { username: res.username, homePath };
+      }
+      return null;
+    }
+    async completePath(dirPath, prefix, signal) {
+      const norm = normalizePath(dirPath);
+      const resolved = await this.resolveDriverTarget(norm, true, signal);
+      if (!resolved.mount || typeof resolved.mount.driver.completePath !== "function") {
+        return null;
+      }
+      return resolved.mount.driver.completePath(resolved.mount.subPath, prefix, signal);
     }
   };
   var VFSError = class _VFSError extends Error {
@@ -14689,6 +14718,49 @@ WARNING: This link could potentially be dangerous`)) {
       supportsMkdir: false,
       maxRequestsPerSecond: 5
     };
+    statColumns = [
+      { key: "plays", header: "PLAYS", align: "right", unit: "p", defaultSortDesc: true },
+      { key: "actions", aliases: ["acts"], header: "ACTS", align: "right", unit: "a", defaultSortDesc: true },
+      { key: "votes", header: "VOTES", align: "right", unit: "v", defaultSortDesc: true },
+      { key: "saves", header: "SAVES", align: "right", unit: "s", defaultSortDesc: true },
+      { key: "comments", aliases: ["cmts"], header: "CMTS", align: "right", unit: "c", defaultSortDesc: true },
+      {
+        key: "rating",
+        aliases: ["rate"],
+        header: "RATE",
+        align: "left",
+        sortOrder: { everyone: 1, teen: 2, mature: 3, unrated: 4 },
+        defaultSortDesc: false
+      }
+    ];
+    flagBadges = [
+      { metadataKey: "usesScripts", badge: "+scr", aliases: ["scripts", "usesscripts"] },
+      { metadataKey: "thirdPerson", badge: "3p", aliases: ["3p", "thirdperson"] },
+      { metadataKey: "pinned", badge: "pin", aliases: ["pin", "pinned"] },
+      { metadataKey: "characterCreation", badge: "cc", aliases: ["cc", "charactercreation"] }
+    ];
+    manualTopics = [
+      {
+        name: "aid",
+        summary: "AI Dungeon GraphQL Schema Driver VFS layout and workflows",
+        synopsis: [
+          "cd ~/adventures/active",
+          "ls -lH -O plays,actions,votes,flags ~/scenarios",
+          "cd /search/scenarios/popular"
+        ],
+        notes: [
+          "Authenticated user creations live under /home/<user>/adventures and /home/<user>/scenarios, with ~/adventures/active symlinked to the active or continue adventure.",
+          "Story Cards are projected under storyCards/ as j:rw JSON records with pinned/ and by-type/<Type>/ symlink views.",
+          "Public publishing is blocked by default; edits target safe draft state unless explicitly allowed."
+        ],
+        examples: [
+          "ls -lH -O plays,votes,flags ~/scenarios",
+          "ls -1 -w 'plays>=1k' -w scripts /search/scenarios/popular",
+          "json -r .keys ~/adventures/active/storyCards/Molly",
+          "cd $(originof ~/adventures/active)"
+        ]
+      }
+    ];
     sdk;
     activeAdventureShortId;
     getActiveAdventureShortIdFn;
@@ -15280,6 +15352,7 @@ WARNING: This link could potentially be dangerous`)) {
             owner,
             metadata: {
               id: String(item.card.id),
+              kind: "record",
               type: item.card.type ?? "Custom",
               pinned: Boolean(item.card.isPinned),
               characterCreation: Boolean(item.card.useForCharacterCreation),
@@ -15416,6 +15489,7 @@ WARNING: This link could potentially be dangerous`)) {
           owner,
           metadata: {
             id: String(match.card.id),
+            kind: "record",
             type: match.card.type ?? "Custom",
             pinned: Boolean(match.card.isPinned),
             characterCreation: Boolean(match.card.useForCharacterCreation),
@@ -17102,6 +17176,9 @@ WARNING: This link could potentially be dangerous`)) {
     }
     return normalizeStoryCardObject(parsed);
   }
+
+  // src/aid-bridge.ts
+  var import_browser_auth = __toESM(require_browser_auth(), 1);
 
   // ../shell/dist/index.js
   var import_aid_getopt = __toESM(require_aid_getopt(), 1);
@@ -24097,13 +24174,13 @@ WARNING: This link could potentially be dangerous`)) {
       name: "schemanix",
       summary: "Schemanix Virtual Filesystem & POSIX Shell Overview",
       synopsis: [
-        "cd /home/<user>/scenarios/<slug>",
+        "cd /home/<user>/workspace",
         "ls -lH /bin",
         "<command> -h | --help [-y | --yaml]",
-        "man [-y | -j] <command>"
+        "man [-y | -j] <command|topic>"
       ],
       notes: [
-        "Paths are unified under one POSIX tree: /bin (JSON command specs), /etc (system config), /home/<user> (creations, profile, settings), /search (public catalog), and /local (optional host directory).",
+        "Paths are unified under one POSIX tree: /bin (JSON command specs), /etc (system config), /home/<user> (workspace, profile, settings), /search (public catalog), and /local (optional host directory).",
         "JSON nodes (mode j:ro / j:rw) act simultaneously as files (cat, json, patch, yaml) and traversable directories (cd, ls, grep).",
         "Command substitution $(...) and `...` defaults to newline splitting so entity names and usernames with spaces stay intact unquoted; tilde supports quoted names via ~'User Name'.",
         "Environment variables persist via `export -s KEY=VAL` to ~/settings (falling back to ~/.bashrc). Scripts in $PATH (default /bin:/local/bin) run directly by name or path."
@@ -24111,8 +24188,8 @@ WARNING: This link could potentially be dangerous`)) {
       examples: [
         "man ls",
         "ls --help -y",
-        "cd $(ownerof pzzlwxJzsz-N)",
-        "cd ~'Lionhearted Ricky'/scenarios",
+        "cd $(ownerof item_42)",
+        "cd ~'Ada Lovelace'/projects",
         "cat -y /bin/json",
         "export -s EDITOR=nano"
       ]
@@ -24130,11 +24207,11 @@ WARNING: This link could potentially be dangerous`)) {
         { flags: "-o, --owner", description: "jump to /home/<owner> of [dir|id] (or current directory if omitted)" }
       ],
       examples: [
-        "cd -o Cyber_Sprawl",
-        "cd -o pzzlwxJzsz-N",
+        "cd -o project_alpha",
+        "cd -o item_42",
         "cd -o",
-        "cd ~Random_Variable/scenarios",
-        "cd ~'Lionhearted Ricky'/scenarios"
+        "cd ~ada/projects",
+        "cd ~'Ada Lovelace'/projects"
       ]
     },
     ls: {
@@ -24145,10 +24222,10 @@ WARNING: This link could potentially be dangerous`)) {
         { flags: "-l, --long", description: "long listing (tag, id, owner, size/metric, date with year, name)" },
         { flags: "-H, --human-readable", description: "human-readable byte sizes and counts" },
         { flags: "-T, --full-time", description: "long listing with YYYY-MM-DD-HH:MM:SS.TZ timestamps" },
-        { flags: "-O, --stats <cols>", description: "include stat columns (plays,actions,votes,saves,comments,rating,flags,tags,owner,all)" },
+        { flags: "-O, --stats <cols>", description: "include stat columns (owner,type,flags,tags,all, or driver columns)" },
         { flags: "-v, --verbose", description: "long listing showing all available stat columns + header" },
-        { flags: "-s, --sort <field>", description: "sort by field (name,time,size,owner,mode,type,plays,actions,votes,saves,comments,rating; prefix -/+)" },
-        { flags: "-w, --where <expr>", description: "filter by attribute expression (e.g. -w 'plays>=1k' -w 'scripts && !prv' -w tags~noir -w json)" },
+        { flags: "-s, --sort <field>", description: "sort by field (name,time,size,owner,mode,type, or metadata key; prefix -/+)" },
+        { flags: "-w, --where <expr>", description: "filter by attribute expression (e.g. -w 'size>=1k' -w 'pin && !prv' -w tags~featured -w json)" },
         { flags: "-U, --unsorted", description: "preserve underlying array/entry order" },
         { flags: "-N, --literal", description: "literal unquoted names (disable TTY shell quoting)" },
         { flags: "-d, --directory", description: "list directories and j:* JSON nodes themselves rather than their contents" },
@@ -24183,10 +24260,10 @@ WARNING: This link could potentially be dangerous`)) {
         { flags: "-s, --set <.path=val>", description: "assign a JSON path before printing or saving" }
       ],
       examples: [
-        "json -r .keys storyCards/Molly",
+        "json -r .title records/alpha",
         "json '.[].title' ..",
-        "json 'select(.isPinned)' storyCards",
-        "json -i -s .isPinned=true -s .keys='a, b' ."
+        "json 'select(.pinned)' records",
+        `json -i -s .pinned=true -s .tags='["core"]' .`
       ]
     },
     patch: {
@@ -24284,8 +24361,8 @@ WARNING: This link could potentially be dangerous`)) {
       summary: "canonical hex + ASCII dump (with -u Unicode code-point mode)",
       synopsis: "hexdump [-Cu] [-n length] [-s offset] [file...]",
       examples: [
-        "hexdump -n 128 card",
-        "hd -u card/keys"
+        "hexdump -n 128 record",
+        "hd -u record/title"
       ]
     },
     hd: {
@@ -24346,8 +24423,8 @@ WARNING: This link could potentially be dangerous`)) {
         { flags: "-n, --name", description: "print bare owner username instead of /home/<owner>" }
       ],
       examples: [
-        "cd $(ownerof pzzlwxJzsz-N)",
-        "ls $(ownerof 'You, the Dark Lord')/scenarios",
+        "cd $(ownerof item_42)",
+        "ls $(ownerof 'Project Alpha')/projects",
         "ownerof -n ."
       ]
     },
@@ -24356,8 +24433,8 @@ WARNING: This link could potentially be dangerous`)) {
       summary: "resolve canonical VFS path from a path, symlink, or entity ID",
       synopsis: "pathof [path|id...]",
       examples: [
-        "cd $(pathof pzzlwxJzsz-N)",
-        "pathof ~/adventures/active"
+        "cd $(pathof item_42)",
+        "pathof ~/workspace/active"
       ]
     },
     realpath: {
@@ -24370,8 +24447,8 @@ WARNING: This link could potentially be dangerous`)) {
       summary: "extract entity ID (shortId/id) from a VFS path or reference",
       synopsis: "idof [path|id...]",
       examples: [
-        "idof ~/adventures/active",
-        "idof 'You, the Dark Lord'"
+        "idof ~/workspace/active",
+        "idof 'Project Alpha'"
       ]
     },
     originof: {
@@ -24379,8 +24456,8 @@ WARNING: This link could potentially be dangerous`)) {
       summary: "resolve the source template VFS path from an instance path or entity ID",
       synopsis: "originof [path|id...]",
       examples: [
-        "cd $(originof ~/adventures/active)",
-        "diff storyCards $(originof)/storyCards"
+        "cd $(originof ~/workspace/active)",
+        "diff records $(originof)/records"
       ]
     },
     which: {
@@ -24404,7 +24481,7 @@ WARNING: This link could potentially be dangerous`)) {
     },
     touch: {
       name: "touch",
-      summary: "create empty file(s) or Story Card(s)",
+      summary: "create empty file(s) or schema record(s)",
       synopsis: "touch <file...>"
     },
     mkdir: {
@@ -24419,7 +24496,7 @@ WARNING: This link could potentially be dangerous`)) {
     },
     cp: {
       name: "cp",
-      summary: "copy files/cards concurrently across mounts",
+      summary: "copy files or records concurrently across mounts",
       synopsis: "cp [-rR] <src...> <dst>"
     },
     scp: {
@@ -24434,7 +24511,7 @@ WARNING: This link could potentially be dangerous`)) {
     },
     rm: {
       name: "rm",
-      summary: "remove files or cards (prompts unless -f is passed)",
+      summary: "remove files or records (prompts unless -f is passed)",
       synopsis: "rm [-fi] [-rR] <target...>"
     },
     edit: {
@@ -24466,7 +24543,7 @@ WARNING: This link could potentially be dangerous`)) {
       examples: [
         "export PATH=/bin:/local/bin",
         "export -s PATH=/bin:/local/bin FOO=bar",
-        "export -f json ~/scenarios/my_world /local/backup.json"
+        "export -f json ~/projects/demo /local/backup.json"
       ]
     },
     import: {
@@ -24680,7 +24757,7 @@ WARNING: This link could potentially be dangerous`)) {
     "# ~/.bashrc \u2014 Personal Schemanix startup file (persisted locally)",
     "# Examples:",
     "#   alias l='ls -laT'",
-    "#   alias lsa='ls -l -O plays,actions,votes'",
+    "#   alias lsv='ls -vH'",
     ""
   ].join("\n");
   var textEncoder22 = new TextEncoder();
@@ -27204,35 +27281,98 @@ WARNING: This link could potentially be dangerous`)) {
     if (entry.type === "symlink") return "link ";
     return "f:rw ";
   }
-  function normalizeStatCol(raw) {
+  var INTERNAL_METADATA_KEYS = /* @__PURE__ */ new Set([
+    "id",
+    "shortId",
+    "canonicalPath",
+    "originId",
+    "originPath",
+    "published",
+    "unlisted",
+    "pinned",
+    "deletedAt",
+    "kind",
+    "extension",
+    "mimeType",
+    "type",
+    "flags",
+    "tags"
+  ]);
+  function buildDriverLsSchema(primaryDriver, allDrivers) {
+    const orderedDrivers = [];
+    if (primaryDriver) orderedDrivers.push(primaryDriver);
+    for (const drv of allDrivers) {
+      if (drv !== primaryDriver) orderedDrivers.push(drv);
+    }
+    const statColumns = [];
+    const seenCols = /* @__PURE__ */ new Set();
+    const colByToken = /* @__PURE__ */ new Map();
+    for (const drv of orderedDrivers) {
+      for (const col of drv.statColumns ?? []) {
+        const kLower = col.key.toLowerCase();
+        if (!seenCols.has(kLower)) {
+          seenCols.add(kLower);
+          statColumns.push(col);
+        }
+        if (!colByToken.has(kLower)) colByToken.set(kLower, col);
+        for (const alias of col.aliases ?? []) {
+          const aLower = alias.toLowerCase();
+          if (!colByToken.has(aLower)) colByToken.set(aLower, col);
+        }
+      }
+    }
+    const flagBadges = [];
+    const seenBadges = /* @__PURE__ */ new Set();
+    const badgeByToken = /* @__PURE__ */ new Map();
+    const badgeMetaKeys = /* @__PURE__ */ new Set();
+    for (const drv of orderedDrivers) {
+      for (const b of drv.flagBadges ?? []) {
+        const mkLower = b.metadataKey.toLowerCase();
+        if (!seenBadges.has(mkLower)) {
+          seenBadges.add(mkLower);
+          flagBadges.push(b);
+        }
+        badgeMetaKeys.add(b.metadataKey);
+        if (!badgeByToken.has(mkLower)) badgeByToken.set(mkLower, b);
+        const badgeClean = b.badge.replace(/^\+/, "").toLowerCase();
+        if (badgeClean && !badgeByToken.has(badgeClean)) badgeByToken.set(badgeClean, b);
+        for (const alias of b.aliases ?? []) {
+          const aLower = alias.toLowerCase();
+          if (!badgeByToken.has(aLower)) badgeByToken.set(aLower, b);
+        }
+      }
+    }
+    return { statColumns, flagBadges, colByToken, badgeByToken, badgeMetaKeys };
+  }
+  function normalizeStatCol(raw, schema2) {
     const clean = raw.trim().toLowerCase();
     switch (clean) {
       case "owner":
         return { key: "owner", header: "OWNER", align: "left" };
-      case "plays":
-        return { key: "plays", header: "PLAYS", align: "right" };
-      case "actions":
-      case "acts":
-        return { key: "actions", header: "ACTS", align: "right" };
-      case "votes":
-        return { key: "votes", header: "VOTES", align: "right" };
-      case "saves":
-        return { key: "saves", header: "SAVES", align: "right" };
-      case "comments":
-      case "cmts":
-        return { key: "comments", header: "CMTS", align: "right" };
-      case "rating":
-      case "rate":
-        return { key: "rating", header: "RATE", align: "left" };
       case "type":
         return { key: "type", header: "TYPE", align: "left" };
       case "flags":
-      case "scripts":
         return { key: "flags", header: "FLAGS", align: "left" };
       case "tags":
         return { key: "tags", header: "TAGS", align: "left" };
-      default:
+      default: {
+        const drvSpec = schema2.colByToken.get(clean);
+        if (drvSpec) {
+          return {
+            key: drvSpec.key,
+            header: drvSpec.header,
+            align: drvSpec.align ?? (drvSpec.unit ? "right" : "left"),
+            unit: drvSpec.unit,
+            sortOrder: drvSpec.sortOrder,
+            defaultSortDesc: drvSpec.defaultSortDesc
+          };
+        }
+        const badgeSpec = schema2.badgeByToken.get(clean);
+        if (badgeSpec) {
+          return { key: "flags", header: "FLAGS", align: "left" };
+        }
         return { key: raw.trim(), header: raw.trim().toUpperCase(), align: "left" };
+      }
     }
   }
   function formatScaledCount(val, unit, human) {
@@ -27241,63 +27381,59 @@ WARNING: This link could potentially be dangerous`)) {
     if (val >= 1e3) return `${(val / 1e3).toFixed(1)}K${unit}`;
     return `${val}${unit}`;
   }
-  function formatStatCell(entry, key, human) {
+  function formatStatCell(entry, col, human, schema2) {
+    const key = col.key;
     if (key === "owner") return entry.owner ?? "-";
     const md = entry.metadata;
     if (!md) return "-";
-    switch (key) {
-      case "plays":
-        return typeof md.plays === "number" ? formatScaledCount(md.plays, "p", human) : "-";
-      case "actions":
-        return typeof md.actions === "number" ? formatScaledCount(md.actions, "a", human) : "-";
-      case "votes":
-        return typeof md.votes === "number" ? formatScaledCount(md.votes, "v", human) : "-";
-      case "saves":
-        return typeof md.saves === "number" ? formatScaledCount(md.saves, "s", human) : "-";
-      case "comments":
-        return typeof md.comments === "number" ? formatScaledCount(md.comments, "c", human) : "-";
-      case "rating":
-        return md.rating !== void 0 && md.rating !== null && md.rating !== "" ? String(md.rating) : "-";
-      case "type":
-        return md.type !== void 0 && md.type !== null && md.type !== "" ? String(md.type) : "-";
-      case "flags": {
-        const badges = [];
-        if (md.usesScripts === true) badges.push("+scr");
-        if (md.thirdPerson === true) badges.push("3p");
-        if (md.pinned === true) badges.push("pin");
-        if (md.characterCreation === true) badges.push("cc");
-        return badges.length > 0 ? badges.join(",") : "-";
-      }
-      case "tags": {
-        if (Array.isArray(md.tags) && md.tags.length > 0) {
-          const joined = md.tags.join(",");
-          return joined.length > 24 ? `${joined.slice(0, 22)}..` : joined;
-        }
-        if (typeof md.tags === "string" && md.tags) {
-          return md.tags.length > 24 ? `${md.tags.slice(0, 22)}..` : md.tags;
-        }
-        return "-";
-      }
-      default: {
-        const raw = md[key];
-        if (raw === void 0 || raw === null || raw === "") return "-";
-        if (Array.isArray(raw)) return raw.join(",");
-        return String(raw);
-      }
+    if (key === "type") {
+      return md.type !== void 0 && md.type !== null && md.type !== "" ? String(md.type) : "-";
     }
+    if (key === "flags") {
+      const badges = [];
+      const seen = /* @__PURE__ */ new Set();
+      const addBadge = (b) => {
+        const trimmed = b.trim();
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          badges.push(trimmed);
+        }
+      };
+      if (Array.isArray(md.flags)) {
+        for (const fl of md.flags) addBadge(String(fl));
+      } else if (typeof md.flags === "string" && md.flags.trim()) {
+        for (const fl of md.flags.split(",")) addBadge(fl);
+      }
+      for (const spec of schema2.flagBadges) {
+        if (md[spec.metadataKey] === true) {
+          addBadge(spec.badge);
+        }
+      }
+      if (md.pinned === true) {
+        addBadge("pin");
+      }
+      return badges.length > 0 ? badges.join(",") : "-";
+    }
+    if (key === "tags") {
+      if (Array.isArray(md.tags) && md.tags.length > 0) {
+        const joined = md.tags.join(",");
+        return joined.length > 24 ? `${joined.slice(0, 22)}..` : joined;
+      }
+      if (typeof md.tags === "string" && md.tags) {
+        return md.tags.length > 24 ? `${md.tags.slice(0, 22)}..` : md.tags;
+      }
+      return "-";
+    }
+    const raw = md[key];
+    if (raw === void 0 || raw === null || raw === "") return "-";
+    if (typeof raw === "number" && col.unit !== void 0) {
+      return formatScaledCount(raw, col.unit, human);
+    }
+    if (Array.isArray(raw)) return raw.join(",");
+    return String(raw);
   }
-  var ALL_VERBOSE_CANDIDATES = [
-    "plays",
-    "actions",
-    "votes",
-    "saves",
-    "comments",
-    "rating",
-    "type",
-    "flags",
-    "tags"
-  ];
-  function resolveStatColumns(entries, verbose, rawStats, includeOwnerAlready) {
+  var UNIVERSAL_VERBOSE_CANDIDATES = ["type", "flags", "tags"];
+  function resolveStatColumns(entries, verbose, rawStats, includeOwnerAlready, schema2) {
     const cols = [];
     const seen = /* @__PURE__ */ new Set();
     const addCol = (col) => {
@@ -27310,31 +27446,62 @@ WARNING: This link could potentially be dangerous`)) {
     const expandAll = verbose || tokens.some((t) => t.toLowerCase() === "all");
     for (const tok of tokens) {
       if (tok.toLowerCase() === "all") continue;
-      addCol(normalizeStatCol(tok));
+      addCol(normalizeStatCol(tok, schema2));
     }
     if (expandAll) {
-      for (const candidate of ALL_VERBOSE_CANDIDATES) {
-        const hasData = entries.some((e) => formatStatCell(e, candidate, false) !== "-");
-        if (hasData) {
-          addCol(normalizeStatCol(candidate));
+      for (const spec of schema2.statColumns) {
+        const col = normalizeStatCol(spec.key, schema2);
+        if (entries.some((e) => formatStatCell(e, col, false, schema2) !== "-")) {
+          addCol(col);
         }
+      }
+      for (const candidate of UNIVERSAL_VERBOSE_CANDIDATES) {
+        const col = normalizeStatCol(candidate, schema2);
+        if (entries.some((e) => formatStatCell(e, col, false, schema2) !== "-")) {
+          addCol(col);
+        }
+      }
+      const dynamicKeys = /* @__PURE__ */ new Set();
+      for (const e of entries) {
+        if (!e.metadata) continue;
+        for (const [k, v] of Object.entries(e.metadata)) {
+          if (INTERNAL_METADATA_KEYS.has(k) || schema2.badgeMetaKeys.has(k) || seen.has(k)) {
+            continue;
+          }
+          if (v === void 0 || v === null || v === "" || v === false) continue;
+          if (Array.isArray(v) && v.length === 0) continue;
+          dynamicKeys.add(k);
+        }
+      }
+      for (const k of dynamicKeys) {
+        const allNumeric = entries.every((e) => {
+          const v = e.metadata?.[k];
+          return v === void 0 || v === null || typeof v === "number";
+        });
+        addCol({
+          key: k,
+          header: k.toUpperCase(),
+          align: allNumeric ? "right" : "left"
+        });
       }
     }
     return cols;
   }
   function formatLongEntries(entries, options) {
     if (entries.length === 0) return "";
-    const { showInode, human, useColor, fullTime, verbose, rawStats, isPiped, literal, tzEnv } = options;
+    const { showInode, human, useColor, fullTime, verbose, rawStats, isPiped, literal, tzEnv, schema: schema2 } = options;
     const includeId = showInode || entries.some((e) => Boolean(e.entityId));
     const includeOwner = true;
-    const extraCols = resolveStatColumns(entries, verbose, rawStats, includeOwner);
+    const extraCols = resolveStatColumns(entries, verbose, rawStats, includeOwner, schema2);
     const showHeader = (verbose || extraCols.length > 0) && !isPiped;
     const tags = entries.map((e) => formatModeTag(e));
     const ids = entries.map((e) => e.entityId ?? "-");
     const owners = entries.map((e) => e.owner ?? "-");
     const sizes = entries.map((e) => formatMetricOrSize(e, human));
     const dates = entries.map((e) => formatDate(e.mtime, fullTime, tzEnv));
-    const extraMatrix = extraCols.map((col) => entries.map((e) => formatStatCell(e, col.key, human)));
+    const extraMatrix = extraCols.map(
+      (col) => entries.map((e) => formatStatCell(e, col, human, schema2))
+    );
     const maxTagWidth = Math.max(showHeader ? 4 : 0, ...tags.map((t) => t.length));
     const maxIdWidth = includeId ? Math.max(showHeader ? 2 : 1, ...ids.map((id) => id.length)) : 0;
     const maxOwnerWidth = includeOwner ? Math.max(showHeader ? 5 : 1, ...owners.map((o) => o.length)) : 0;
@@ -27444,7 +27611,7 @@ WARNING: This link could potentially be dangerous`)) {
     const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
     return new RegExp(`^${escaped}$`, "i");
   }
-  function getEntryFieldValue(entry, rawField) {
+  function getEntryFieldValue(entry, rawField, schema2) {
     const f = rawField.trim().toLowerCase();
     switch (f) {
       case "name":
@@ -27464,31 +27631,19 @@ WARNING: This link could potentially be dangerous`)) {
       case "size":
       case "metric":
         return entry.metric?.value ?? entry.size ?? 0;
-      case "plays":
-        return entry.metadata?.plays;
-      case "actions":
-      case "acts":
-        return entry.metadata?.actions;
-      case "votes":
-        return entry.metadata?.votes;
-      case "saves":
-        return entry.metadata?.saves;
-      case "comments":
-      case "cmts":
-        return entry.metadata?.comments;
-      case "rating":
-      case "rate":
-        return entry.metadata?.rating;
       case "tag":
       case "tags":
         return entry.metadata?.tags;
-      case "keys":
-        return entry.metadata?.keys;
-      default:
+      default: {
+        const colSpec = schema2.colByToken.get(f);
+        if (colSpec) {
+          return entry.metadata?.[colSpec.key];
+        }
         return entry.metadata?.[rawField.trim()];
+      }
     }
   }
-  function evalBooleanShorthand(entry, token) {
+  function evalBooleanShorthand(entry, token, schema2) {
     const f = token.trim().toLowerCase();
     const md = entry.metadata;
     const tag = (entry.modeTag ?? "").trim();
@@ -27508,18 +27663,9 @@ WARNING: This link could potentially be dangerous`)) {
         return { matched: md?.unlisted === true || tag === "d:unl" || tag === "j:unl", valid: true };
       case "json":
         return { matched: isJsonModeTag(entry.modeTag), valid: true };
-      case "scripts":
-      case "usesscripts":
-        return { matched: md?.usesScripts === true, valid: true };
-      case "3p":
-      case "thirdperson":
-        return { matched: md?.thirdPerson === true, valid: true };
       case "pin":
       case "pinned":
         return { matched: md?.pinned === true, valid: true };
-      case "cc":
-      case "charactercreation":
-        return { matched: md?.characterCreation === true, valid: true };
       case "dir":
       case "directory":
         return { matched: entry.type === "directory", valid: true };
@@ -27529,14 +27675,21 @@ WARNING: This link could potentially be dangerous`)) {
       case "symlink":
         return { matched: entry.type === "symlink", valid: true };
       default: {
-        if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(token.trim())) {
+        const badgeSpec = schema2.badgeByToken.get(f);
+        if (badgeSpec) {
+          return { matched: md?.[badgeSpec.metadataKey] === true, valid: true };
+        }
+        if (!/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(token.trim())) {
           return { matched: false, valid: false };
+        }
+        if (Array.isArray(md?.flags) && md.flags.some((fl) => String(fl).toLowerCase() === f)) {
+          return { matched: true, valid: true };
         }
         return { matched: Boolean(md?.[token.trim()]), valid: true };
       }
     }
   }
-  function compileEntryPredicates(rawFilters) {
+  function compileEntryPredicates(rawFilters, schema2) {
     const predicates = [];
     for (const rawExpr of rawFilters) {
       const clauses = rawExpr.split(/\s*&&\s*/).map((s) => s.trim()).filter(Boolean);
@@ -27552,7 +27705,7 @@ WARNING: This link could potentially be dangerous`)) {
           const rawVal = opMatch[4].trim().replace(/^(['"])(.*)\1$/, "$2");
           const normField = field.toLowerCase();
           predicates.push((entry) => {
-            const val = getEntryFieldValue(entry, field);
+            const val = getEntryFieldValue(entry, field, schema2);
             let pass = false;
             if (op === ">" || op === ">=" || op === "<" || op === "<=") {
               const rhsNum = parseFilterNumber(rawVal);
@@ -27615,25 +27768,19 @@ WARNING: This link could potentially be dangerous`)) {
         }
         const negate = bareMatch[1] === "!";
         const flagToken = bareMatch[2];
-        const check = evalBooleanShorthand({ name: "", type: "file" }, flagToken);
+        const check = evalBooleanShorthand({ name: "", type: "file" }, flagToken, schema2);
         if (!check.valid) {
           return { predicates: [], error: `invalid filter token '${clause}'` };
         }
         predicates.push((entry) => {
-          const res = evalBooleanShorthand(entry, flagToken).matched;
+          const res = evalBooleanShorthand(entry, flagToken, schema2).matched;
           return negate ? !res : res;
         });
       }
     }
     return { predicates };
   }
-  var RATING_ORDER = {
-    everyone: 1,
-    teen: 2,
-    mature: 3,
-    unrated: 4
-  };
-  function compareSortField(a, b, sortKey) {
+  function compareSortField(a, b, sortKey, schema2) {
     const k = sortKey.toLowerCase();
     if (k === "name") {
       return { cmp: a.name.localeCompare(b.name), defaultDesc: false };
@@ -27657,26 +27804,31 @@ WARNING: This link could potentially be dangerous`)) {
     if (k === "mode" || k === "visibility") {
       return { cmp: formatModeTag(a).localeCompare(formatModeTag(b)), defaultDesc: false };
     }
-    if (k === "rating" || k === "rate") {
-      const ar = String(a.metadata?.rating ?? "").toLowerCase();
-      const br = String(b.metadata?.rating ?? "").toLowerCase();
-      const ao = RATING_ORDER[ar] ?? 99;
-      const bo = RATING_ORDER[br] ?? 99;
-      if (ao !== bo) return { cmp: ao - bo, defaultDesc: false };
-      return { cmp: ar.localeCompare(br), defaultDesc: false };
+    const colSpec = schema2.colByToken.get(k);
+    if (colSpec?.sortOrder) {
+      const av2 = String(a.metadata?.[colSpec.key] ?? "").toLowerCase();
+      const bv2 = String(b.metadata?.[colSpec.key] ?? "").toLowerCase();
+      const ao = colSpec.sortOrder[av2] ?? 99;
+      const bo = colSpec.sortOrder[bv2] ?? 99;
+      const defaultDesc = Boolean(colSpec.defaultSortDesc);
+      if (ao !== bo) return { cmp: ao - bo, defaultDesc };
+      return { cmp: av2.localeCompare(bv2), defaultDesc };
     }
-    const av = getEntryFieldValue(a, sortKey);
-    const bv = getEntryFieldValue(b, sortKey);
+    const av = getEntryFieldValue(a, sortKey, schema2);
+    const bv = getEntryFieldValue(b, sortKey, schema2);
     if (typeof av === "number" || typeof bv === "number") {
       const an = typeof av === "number" ? av : -1;
       const bn = typeof bv === "number" ? bv : -1;
-      return { cmp: an - bn, defaultDesc: true };
+      return { cmp: an - bn, defaultDesc: colSpec?.defaultSortDesc ?? true };
     }
     const as = Array.isArray(av) ? av.join(",") : String(av ?? "");
     const bs = Array.isArray(bv) ? bv.join(",") : String(bv ?? "");
-    return { cmp: as.toLowerCase().localeCompare(bs.toLowerCase()), defaultDesc: false };
+    return {
+      cmp: as.toLowerCase().localeCompare(bs.toLowerCase()),
+      defaultDesc: colSpec?.defaultSortDesc ?? false
+    };
   }
-  function sortDirEntries(entries, flags) {
+  function sortDirEntries(entries, flags, schema2) {
     const rawSort = String(flags.sort || "").trim();
     const byTime = Boolean(flags.time);
     const bySize = Boolean(flags.size);
@@ -27702,7 +27854,7 @@ WARNING: This link could potentially be dangerous`)) {
     }
     const sorted = [...entries].sort((a, b) => {
       if (sortField) {
-        const { cmp, defaultDesc } = compareSortField(a, b, sortField);
+        const { cmp, defaultDesc } = compareSortField(a, b, sortField, schema2);
         if (cmp !== 0) {
           const desc = explicitDir ? explicitDir === "desc" : defaultDesc;
           return desc ? -cmp : cmp;
@@ -27718,6 +27870,10 @@ WARNING: This link could potentially be dangerous`)) {
   async function listTarget(targetArg, flags, predicates, ctx, showHeader) {
     const { session, signal } = ctx;
     const resolved = resolvePath(session.cwd, targetArg ?? ".", session.env.HOME);
+    const schema2 = buildDriverLsSchema(
+      session.getDriverForPath(resolved),
+      session.getMountedDrivers()
+    );
     const linkStat = await session.vfs.lstat(resolved, signal);
     let targetStat = linkStat;
     if (linkStat.type === "symlink") {
@@ -27778,7 +27934,8 @@ WARNING: This link could potentially be dangerous`)) {
           rawStats,
           isPiped: ctx.isPiped,
           literal,
-          tzEnv
+          tzEnv,
+          schema: schema2
         });
       }
       const quotedName = !ctx.isPiped && !literal ? shellQuoteName(entry.name) : entry.name;
@@ -27791,7 +27948,7 @@ WARNING: This link could potentially be dangerous`)) {
       if (!showAll && e.name.startsWith(".")) return false;
       return predicates.every((fn) => fn(e));
     });
-    const visible = sortDirEntries(filtered, flags);
+    const visible = sortDirEntries(filtered, flags, schema2);
     const dirOwner = targetStat.owner ?? session.env.USER ?? "-";
     const entries = showAll && predicates.length === 0 ? [
       { name: ".", type: "directory", size: 0, mtime: targetStat.mtime, modeTag: "d:dir", owner: dirOwner },
@@ -27811,7 +27968,8 @@ WARNING: This link could potentially be dangerous`)) {
         rawStats,
         isPiped: ctx.isPiped,
         literal,
-        tzEnv
+        tzEnv,
+        schema: schema2
       });
     }
     const formattedItems = entries.map((e) => {
@@ -28085,7 +28243,11 @@ WARNING: This link could potentially be dangerous`)) {
         return 2;
       }
       const rawFilters = Array.isArray(parsed.flags.filter) ? parsed.flags.filter : parsed.flags.filter ? [String(parsed.flags.filter)] : [];
-      const compiled = compileEntryPredicates(rawFilters);
+      const filterSchema = buildDriverLsSchema(
+        ctx.session.getDriverForPath(ctx.session.cwd),
+        ctx.session.getMountedDrivers()
+      );
+      const compiled = compileEntryPredicates(rawFilters, filterSchema);
       if (compiled.error) {
         ctx.writeErr(`ls: ${compiled.error}
 `);
@@ -29034,7 +29196,7 @@ WARNING: This link could potentially be dangerous`)) {
         return 1;
       }
       const name = parsed.operands[0];
-      let spec = name in COMMAND_SPECS ? COMMAND_SPECS[name] : null;
+      let spec = ctx.session.getManualTopic(name);
       if (!spec) {
         try {
           const content = await ctx.session.vfs.readFile(`/bin/${name}`, "utf-8", ctx.signal);
@@ -29653,13 +29815,21 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
     map2.set("source", sourceHandler);
     map2.set(".", sourceHandler);
     map2.set("help", async (_args, ctx) => {
+      const rootDriver = ctx.session.getDriverForPath("/");
+      const scopes = {
+        "/bin": "Builtin command executables & manuals",
+        "/etc": "Persistent defaults (/etc/bashrc, /etc/motd)",
+        "/home/<user> (~)": "User workspace, profile, settings, and ~/.bashrc",
+        "/local": "Host disk (CLI) or browser filesystem staging",
+        "/search": "Public catalog & discovery queries",
+        ...rootDriver?.scopeDescriptions ?? {}
+      };
+      const scopeLines = Object.entries(scopes).map(
+        ([scopePath, desc]) => `  ${scopePath.padEnd(25, " ")}${desc}`
+      );
       const lines = [
         "Schemanix VFS Scopes:",
-        "  /bin                     Builtin command executables & manuals",
-        "  /etc                     Persistent defaults (/etc/bashrc, /etc/motd)",
-        "  /home/<user> (~)         User adventures, scenarios, creators, and ~/.bashrc",
-        "  /local                   Host disk (CLI) or browser filesystem staging",
-        "  /search                  Global public scenario catalog (popular, trending, query)",
+        ...scopeLines,
         "",
         "Navigation & Listing:",
         "  pwd                      Print current working directory",
@@ -29915,6 +30085,64 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
     }
     hasCommand(name) {
       return this.builtins.has(name);
+    }
+    getMountedDrivers() {
+      const drivers = [];
+      const seen = /* @__PURE__ */ new Set();
+      const add = (drv) => {
+        if (drv && typeof drv === "object" && "id" in drv && "capabilities" in drv && !seen.has(drv)) {
+          seen.add(drv);
+          drivers.push(drv);
+        }
+      };
+      const mountable = this.vfs;
+      if (typeof mountable.getMounts === "function") {
+        for (const m of mountable.getMounts()) {
+          add(m.driver);
+        }
+      }
+      add(this.vfs);
+      return drivers;
+    }
+    getDriverForPath(targetPath) {
+      const norm = normalizePath(targetPath);
+      const mountable = this.vfs;
+      if (typeof mountable.getDriverForPath === "function") {
+        return mountable.getDriverForPath(norm);
+      }
+      if (typeof mountable.getMounts === "function") {
+        const sorted = [...mountable.getMounts()].sort(
+          (a, b) => b.mountPoint.length - a.mountPoint.length
+        );
+        for (const m of sorted) {
+          if (m.mountPoint === "/" || norm === m.mountPoint || norm.startsWith(`${m.mountPoint}/`)) {
+            return m.driver;
+          }
+        }
+      }
+      if ("id" in this.vfs && "capabilities" in this.vfs) {
+        return this.vfs;
+      }
+      return null;
+    }
+    getManualTopic(name) {
+      if (name in COMMAND_SPECS) {
+        return COMMAND_SPECS[name];
+      }
+      for (const driver of this.getMountedDrivers()) {
+        const match = driver.manualTopics?.find((t) => t.name === name);
+        if (match) {
+          return {
+            name: match.name,
+            summary: match.summary,
+            synopsis: match.synopsis,
+            options: match.options,
+            notes: match.notes,
+            examples: match.examples
+          };
+        }
+      }
+      return null;
     }
     async resolveCommandTarget(name, signal) {
       if (!name) return null;
@@ -30612,8 +30840,16 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         this.env.HOME
       ) : this.cwd;
       try {
-        const entries = await this.vfs.readdir(targetDir, signal);
+        let entries = [];
+        try {
+          entries = await this.vfs.readdir(targetDir, signal);
+        } catch (err) {
+          if (!(err instanceof VFSError && err.code === "E2BIG" && typeof this.vfs.completePath === "function")) {
+            throw err;
+          }
+        }
         const completions = [];
+        const seenNames = /* @__PURE__ */ new Set();
         for (const entry of entries) {
           if (!logicalBasePrefix.startsWith(".") && entry.name.startsWith(".")) continue;
           if (!entry.name.startsWith(logicalBasePrefix)) continue;
@@ -30630,9 +30866,34 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
             }
           }
           const suffix = isNavigable ? "/" : "";
+          seenNames.add(entry.name);
           completions.push(
             formatCompletedToken(rawDirPrefix, logicalDirPrefix, entry.name, suffix, quoteMode)
           );
+        }
+        if (logicalBasePrefix.length > 0 && typeof this.vfs.completePath === "function") {
+          try {
+            const dynamic = await this.vfs.completePath(targetDir, logicalBasePrefix, signal);
+            if (Array.isArray(dynamic)) {
+              for (const item of dynamic) {
+                const isDir = item.endsWith("/");
+                const entryName = isDir ? item.slice(0, -1) : item;
+                if (!entryName || seenNames.has(entryName)) continue;
+                if (!logicalBasePrefix.startsWith(".") && entryName.startsWith(".")) continue;
+                seenNames.add(entryName);
+                completions.push(
+                  formatCompletedToken(
+                    rawDirPrefix,
+                    logicalDirPrefix,
+                    entryName,
+                    isDir ? "/" : "",
+                    quoteMode
+                  )
+                );
+              }
+            }
+          } catch {
+          }
         }
         completions.sort();
         return { completions, token };
@@ -31020,9 +31281,6 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
     const matcher = (0, import_picomatch.default)(pattern, { dot: false });
     return candidates.filter((name) => matcher(name));
   }
-
-  // src/aid-bridge.ts
-  var import_browser_auth2 = __toESM(require_browser_auth(), 1);
 
   // src/local-fs-driver.ts
   var textEncoder4 = new TextEncoder();
@@ -31490,9 +31748,6 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
       return true;
     }
   };
-
-  // src/index.ts
-  var import_browser_auth = __toESM(require_browser_auth(), 1);
 
   // src/styles.ts
   var SCHEMANIX_MODAL_ROOT_CLASS = "schemanix-modal-root";
@@ -33461,6 +33716,218 @@ ${completions.join("  ")}\r
     }
   };
 
+  // src/host.ts
+  function createWebSchemanixHost(options) {
+    const cfg = resolveWebConfig({
+      hotkey: options.hotkey,
+      trapKeyboardEvents: options.trapKeyboardEvents,
+      mountRoot: options.mountRoot,
+      driver: options.driver
+    });
+    const rawUnsafeWin = globalThis.unsafeWindow;
+    const win = options.windowObj ?? (rawUnsafeWin ?? (typeof window !== "undefined" ? window : void 0));
+    const doc = options.documentObj ?? (typeof document !== "undefined" ? document : void 0);
+    const localDriver = options.localDriver ?? new BrowserLocalFsDriver();
+    const vfs = options.vfs ?? new SchemanixVFS();
+    vfs.mount(cfg.mountRoot, options.driver);
+    if (options.mountLocal !== false) {
+      vfs.mount("/local", localDriver);
+    }
+    const memoryFallback = /* @__PURE__ */ new Map();
+    const persistence = {
+      getItem(key) {
+        try {
+          const storage = win?.localStorage;
+          if (storage) {
+            const val = storage.getItem(key);
+            if (val !== null) return val;
+          }
+        } catch {
+        }
+        return memoryFallback.get(key) ?? null;
+      },
+      setItem(key, value) {
+        memoryFallback.set(key, value);
+        try {
+          win?.localStorage?.setItem(key, value);
+        } catch {
+        }
+      },
+      removeItem(key) {
+        memoryFallback.delete(key);
+        try {
+          win?.localStorage?.removeItem(key);
+        } catch {
+        }
+      }
+    };
+    let readline;
+    let modal;
+    const session = new ShellSession({
+      vfs,
+      color: true,
+      persistence,
+      onClear: () => readline.clearScreen(),
+      onProgress: (ev) => {
+        readline.writeNotice(`[${ev.operation}] ${ev.completed}/${ev.total} ${ev.currentPath}`);
+      },
+      onDownloadArchive: (payload) => {
+        localDriver.triggerBrowserDownload(payload.filename, payload.content, payload.mimeType);
+      },
+      getTerminalSize: () => readline.getDimensions(),
+      readPagerAction: (promptText, signal) => readline.readPagerKey(promptText, signal),
+      confirm: (promptText, signal) => readline.confirmPrompt(promptText, signal),
+      openEditor: (filePath, initialContent, signal, editOpts) => modal.openEditor(filePath, initialContent, signal, editOpts)
+    });
+    const triggerUploadDialog = async (targetDir = "/local") => {
+      const destSubPath = targetDir.startsWith("/local/") ? targetDir.slice("/local".length) : targetDir === "/local" ? "/" : targetDir;
+      if (options.pickUploadFiles) {
+        const files = await options.pickUploadFiles();
+        return localDriver.importFiles(files, destSubPath);
+      }
+      if (!doc) return 0;
+      return new Promise((resolve) => {
+        const input = doc.createElement("input");
+        input.type = "file";
+        input.multiple = true;
+        input.style.display = "none";
+        input.addEventListener("change", async () => {
+          try {
+            const picked = Array.from(input.files ?? []);
+            const staged = [];
+            for (const f of picked) {
+              staged.push({ path: f.name, content: new Uint8Array(await f.arrayBuffer()) });
+            }
+            const count = await localDriver.importFiles(staged, destSubPath);
+            resolve(count);
+          } finally {
+            input.remove();
+          }
+        });
+        doc.body?.appendChild(input);
+        input.click();
+      });
+    };
+    session.registerCommand("upload", async (args, ctx) => {
+      const dest = args[0] || "/local";
+      const count = await triggerUploadDialog(dest);
+      ctx.writeOut(`[+] Staged ${count} file${count === 1 ? "" : "s"} into /local.
+`);
+      return 0;
+    });
+    session.registerCommand("mount-local", async (_args, ctx) => {
+      try {
+        const handle = await localDriver.pickDirectory();
+        ctx.writeOut(`[+] Mounted host directory '${handle.name}' at /local.
+`);
+        return 0;
+      } catch (err) {
+        ctx.writeErr(`mount-local: ${err instanceof Error ? err.message : String(err)}
+`);
+        return 1;
+      }
+    });
+    readline = new XtermReadlineController({
+      session,
+      greeting: options.greeting ?? options.adapter?.greeting ?? `Schemanix VFS Shell v${SCHEMANIX_WEB_VERSION} (${cfg.hotkey} to toggle) \u2014 type 'help' for commands.`,
+      onExitRequest: () => modal.close()
+    });
+    const refreshContext = () => {
+      options.adapter?.onUrlChange?.();
+      const badge = options.adapter?.getBadge?.();
+      if (badge !== void 0) {
+        modal.setBadge(badge);
+      }
+    };
+    let homeInitialized = false;
+    modal = new SchemanixModalHost({
+      readline,
+      hotkey: cfg.hotkey,
+      trapKeyboardEvents: cfg.trapKeyboardEvents,
+      title: options.title ?? options.adapter?.title ?? `Schemanix VFS Shell v${SCHEMANIX_WEB_VERSION}`,
+      initialBadge: options.initialBadge ?? options.adapter?.getBadge?.() ?? "ready",
+      onBeforeOpen: async () => {
+        await options.adapter?.onBeforeOpen?.();
+        const badge = options.adapter?.getBadge?.();
+        if (badge !== void 0) {
+          modal.setBadge(badge);
+        }
+        if (!homeInitialized) {
+          homeInitialized = true;
+          try {
+            const home = await vfs.resolveHomeDirectory?.();
+            if (home?.username) {
+              session.setHomeUser(home.username);
+            }
+          } catch {
+          }
+          await session.loadStartupFiles();
+        }
+      },
+      onMountLocalClick: async () => {
+        try {
+          const handle = await localDriver.pickDirectory();
+          readline.writeNotice(`[+] Mounted '${handle.name}' at /local.`);
+        } catch (err) {
+          readline.writeNotice(
+            `[!] mount-local: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      },
+      onUploadClick: async () => {
+        const count = await triggerUploadDialog("/local");
+        readline.writeNotice(`[+] Uploaded ${count} file(s) to /local.`);
+      },
+      onDropFiles: async (files) => {
+        const count = await localDriver.importFiles(files, "/");
+        readline.writeNotice(`[+] Dropped ${count} file(s) into /local.`);
+      }
+    });
+    const cleanups = [];
+    if (win && (options.adapter?.onUrlChange || options.adapter?.getBadge)) {
+      const onUrlChange = () => {
+        refreshContext();
+      };
+      win.addEventListener("popstate", onUrlChange);
+      cleanups.push(() => win.removeEventListener("popstate", onUrlChange));
+      const hist = win.history;
+      if (hist && typeof hist.pushState === "function" && typeof hist.replaceState === "function") {
+        const origPush = hist.pushState.bind(hist);
+        const origReplace = hist.replaceState.bind(hist);
+        hist.pushState = (...args) => {
+          origPush(...args);
+          onUrlChange();
+        };
+        hist.replaceState = (...args) => {
+          origReplace(...args);
+          onUrlChange();
+        };
+        cleanups.push(() => {
+          hist.pushState = origPush;
+          hist.replaceState = origReplace;
+        });
+      }
+    }
+    return {
+      version: SCHEMANIX_WEB_VERSION,
+      vfs,
+      driver: options.driver,
+      localDriver,
+      session,
+      readline,
+      modal,
+      refreshContext,
+      open: () => modal.open(),
+      close: () => modal.close(),
+      toggle: () => modal.toggle(),
+      dispose: () => {
+        for (const fn of cleanups) fn();
+        options.adapter?.dispose?.();
+        modal.uninstall();
+      }
+    };
+  }
+
   // src/aid-bridge.ts
   function parseAidUrlContext(urlOrPathname) {
     let pathname = urlOrPathname || "/";
@@ -33521,10 +33988,6 @@ ${completions.join("  ")}\r
     return false;
   }
   function createWebSchemanixApp(options = {}) {
-    const cfg = resolveWebConfig({
-      hotkey: options.hotkey,
-      trapKeyboardEvents: options.trapKeyboardEvents
-    });
     const rawUnsafeWin = globalThis.unsafeWindow;
     const win = options.windowObj ?? (rawUnsafeWin ?? (typeof window !== "undefined" ? window : void 0));
     const doc = options.documentObj ?? (typeof document !== "undefined" ? document : void 0);
@@ -33547,7 +34010,7 @@ ${completions.join("  ")}\r
       return parseAidUrlContext(rawPath);
     };
     let currentContext = getUrlContext();
-    const browserAuth = new import_browser_auth2.BrowserAidAuth({
+    const browserAuth = new import_browser_auth.BrowserAidAuth({
       endpoint: options.endpoint ?? getBridge()?.getEndpoint?.()
     });
     const getAuthHeader = async () => {
@@ -33567,6 +34030,7 @@ ${completions.join("  ")}\r
         if (!inner) {
           inner = new FetchGraphQLTransport({
             endpoint: activeEndpoint,
+            operationNameHeader: "x-gql-operation-name",
             fetchImpl: options.fetchImpl ?? (win?.fetch ? win.fetch.bind(win) : void 0),
             getAuthHeader
           });
@@ -33575,8 +34039,7 @@ ${completions.join("  ")}\r
         return inner.request(operationName, query, variables, signal);
       }
     };
-    let readline;
-    let modal;
+    let host;
     const aidDriver = new AidDriver({
       transport,
       getActiveAdventureShortId: () => currentContext.adventureShortId,
@@ -33587,110 +34050,14 @@ ${completions.join("  ")}\r
         const bridge = getBridge();
         const drawerState = bridge?.notifyMutation ? bridge.notifyMutation(event) : detectOpenAidDrawers(doc, bridge);
         if (drawerState.open) {
-          readline?.writeNotice(
+          host?.readline.writeNotice(
             `\x1B[33m[!] Warning: AI Dungeon UI (${drawerState.surfaces.join(", ")}) is open for '${event.shortId}'. Close/reopen the drawer before saving in UI to avoid overwriting Schemanix edits.\x1B[0m`
           );
         } else if (currentContext.isPlayPage && !syncedApollo) {
-          readline?.writeNotice(
+          host?.readline.writeNotice(
             `\x1B[33m[i] Live adventure '${event.shortId}' updated via API; Apollo cache hook not exposed, refresh UI drawer if stale.\x1B[0m`
           );
         }
-      }
-    });
-    const localDriver = new BrowserLocalFsDriver();
-    const vfs = new SchemanixVFS();
-    vfs.mount("/", aidDriver);
-    vfs.mount("/local", localDriver);
-    const memoryFallback = /* @__PURE__ */ new Map();
-    const persistence = {
-      getItem(key) {
-        try {
-          const storage = win?.localStorage;
-          if (storage) {
-            const val = storage.getItem(key);
-            if (val !== null) return val;
-          }
-        } catch {
-        }
-        return memoryFallback.get(key) ?? null;
-      },
-      setItem(key, value) {
-        memoryFallback.set(key, value);
-        try {
-          win?.localStorage?.setItem(key, value);
-        } catch {
-        }
-      },
-      removeItem(key) {
-        memoryFallback.delete(key);
-        try {
-          win?.localStorage?.removeItem(key);
-        } catch {
-        }
-      }
-    };
-    const session = new ShellSession({
-      vfs,
-      color: true,
-      persistence,
-      onClear: () => readline.clearScreen(),
-      onProgress: (ev) => {
-        readline.writeNotice(`[${ev.operation}] ${ev.completed}/${ev.total} ${ev.currentPath}`);
-      },
-      onDownloadArchive: (payload) => {
-        localDriver.triggerBrowserDownload(payload.filename, payload.content, payload.mimeType);
-      },
-      getTerminalSize: () => readline.getDimensions(),
-      readPagerAction: (promptText, signal) => readline.readPagerKey(promptText, signal),
-      confirm: (promptText, signal) => readline.confirmPrompt(promptText, signal),
-      openEditor: (filePath, initialContent, signal, options2) => modal.openEditor(filePath, initialContent, signal, options2)
-    });
-    const triggerUploadDialog = async (targetDir = "/local") => {
-      const destSubPath = targetDir.startsWith("/local/") ? targetDir.slice("/local".length) : targetDir === "/local" ? "/" : targetDir;
-      if (options.pickUploadFiles) {
-        const files = await options.pickUploadFiles();
-        return localDriver.importFiles(files, destSubPath);
-      }
-      if (!doc) return 0;
-      return new Promise((resolve) => {
-        const input = doc.createElement("input");
-        input.type = "file";
-        input.multiple = true;
-        input.style.display = "none";
-        input.addEventListener("change", async () => {
-          try {
-            const picked = Array.from(input.files ?? []);
-            const staged = [];
-            for (const f of picked) {
-              staged.push({ path: f.name, content: new Uint8Array(await f.arrayBuffer()) });
-            }
-            const count = await localDriver.importFiles(staged, destSubPath);
-            resolve(count);
-          } finally {
-            input.remove();
-          }
-        });
-        doc.body?.appendChild(input);
-        input.click();
-      });
-    };
-    session.registerCommand("upload", async (args, ctx) => {
-      const dest = args[0] || "/local";
-      const count = await triggerUploadDialog(dest);
-      ctx.writeOut(`[+] Staged ${count} file${count === 1 ? "" : "s"} into /local.
-`);
-      return 0;
-    });
-    session.registerCommand("mount-local", async (_args, ctx) => {
-      try {
-        const handle = await localDriver.pickDirectory();
-        ctx.writeOut(`[+] Mounted host directory '${handle.name}' at /local.
-`);
-        return 0;
-      } catch (err) {
-        ctx.writeErr(`mount-local: ${err instanceof Error ? err.message : String(err)}
-`);
-        return 1;
       }
     });
     const formatBadge = (ctx) => {
@@ -33698,103 +34065,54 @@ ${completions.join("  ")}\r
       if (ctx.scenarioShortId) return `scenario: ${ctx.scenarioShortId}`;
       return "global";
     };
-    readline = new XtermReadlineController({
-      session,
-      greeting: `Schemanix VFS Shell v${SCHEMANIX_WEB_VERSION} (${cfg.hotkey} to toggle) \u2014 type 'help' for commands.`,
-      onExitRequest: () => modal.close()
-    });
-    let homeInitialized = false;
-    const refreshActiveContext = () => {
+    const syncContext = () => {
       const next = getUrlContext();
       const changed = next.adventureShortId !== currentContext.adventureShortId;
       currentContext = next;
       aidDriver.setActiveAdventureShortId(next.adventureShortId);
-      if (changed) {
-        vfs.cache.invalidatePath("/home");
-        vfs.cache.invalidatePath(`${session.env.HOME}/adventures/active`);
+      if (changed && host) {
+        host.vfs.cache.invalidatePath("/home");
+        host.vfs.cache.invalidatePath(`${host.session.env.HOME}/adventures/active`);
       }
-      modal.setBadge(formatBadge(next));
       return next;
     };
-    modal = new SchemanixModalHost({
-      readline,
-      hotkey: cfg.hotkey,
-      trapKeyboardEvents: cfg.trapKeyboardEvents,
-      title: `Schemanix VFS Shell v${SCHEMANIX_WEB_VERSION}`,
+    host = createWebSchemanixHost({
+      driver: aidDriver,
+      hotkey: options.hotkey,
+      trapKeyboardEvents: options.trapKeyboardEvents,
+      windowObj: win,
+      documentObj: doc,
+      pickUploadFiles: options.pickUploadFiles,
       initialBadge: formatBadge(currentContext),
-      onBeforeOpen: async () => {
-        refreshActiveContext();
-        if (!homeInitialized) {
-          homeInitialized = true;
-          try {
-            const home = await aidDriver.resolveHomeDirectory();
-            session.setHomeUser(home.username);
-          } catch {
-          }
-          await session.loadStartupFiles();
+      adapter: {
+        getBadge: () => formatBadge(currentContext),
+        onBeforeOpen: () => {
+          syncContext();
+        },
+        onUrlChange: () => {
+          syncContext();
         }
-      },
-      onMountLocalClick: async () => {
-        try {
-          const handle = await localDriver.pickDirectory();
-          readline.writeNotice(`[+] Mounted '${handle.name}' at /local.`);
-        } catch (err) {
-          readline.writeNotice(
-            `[!] mount-local: ${err instanceof Error ? err.message : String(err)}`
-          );
-        }
-      },
-      onUploadClick: async () => {
-        const count = await triggerUploadDialog("/local");
-        readline.writeNotice(`[+] Uploaded ${count} file(s) to /local.`);
-      },
-      onDropFiles: async (files) => {
-        const count = await localDriver.importFiles(files, "/");
-        readline.writeNotice(`[+] Dropped ${count} file(s) into /local.`);
       }
     });
-    const cleanups = [];
-    if (win) {
-      const onUrlChange = () => {
-        refreshActiveContext();
-      };
-      win.addEventListener("popstate", onUrlChange);
-      cleanups.push(() => win.removeEventListener("popstate", onUrlChange));
-      const hist = win.history;
-      if (hist && typeof hist.pushState === "function" && typeof hist.replaceState === "function") {
-        const origPush = hist.pushState.bind(hist);
-        const origReplace = hist.replaceState.bind(hist);
-        hist.pushState = (...args) => {
-          origPush(...args);
-          onUrlChange();
-        };
-        hist.replaceState = (...args) => {
-          origReplace(...args);
-          onUrlChange();
-        };
-        cleanups.push(() => {
-          hist.pushState = origPush;
-          hist.replaceState = origReplace;
-        });
-      }
-    }
+    const refreshActiveContext = () => {
+      const next = syncContext();
+      host.modal.setBadge(formatBadge(next));
+      return next;
+    };
     return {
-      version: SCHEMANIX_WEB_VERSION,
-      vfs,
+      version: host.version,
+      vfs: host.vfs,
       aidDriver,
-      localDriver,
-      session,
-      readline,
-      modal,
+      localDriver: host.localDriver,
+      session: host.session,
+      readline: host.readline,
+      modal: host.modal,
       getUrlContext,
       refreshActiveContext,
-      open: () => modal.open(),
-      close: () => modal.close(),
-      toggle: () => modal.toggle(),
-      dispose: () => {
-        for (const fn of cleanups) fn();
-        modal.uninstall();
-      }
+      open: () => host.open(),
+      close: () => host.close(),
+      toggle: () => host.toggle(),
+      dispose: () => host.dispose()
     };
   }
 

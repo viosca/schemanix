@@ -1,11 +1,10 @@
 import type { SchemanixDriver } from "@schemanix/core";
-import { BrowserAidAuth, type BrowserAidAuthOptions } from "aid-connector/browser-auth";
 
 export * from "./local-fs-driver.js";
 export * from "./styles.js";
 export * from "./readline.js";
 export * from "./modal.js";
-export * from "./aid-bridge.js";
+export * from "./host.js";
 
 export const SCHEMANIX_WEB_VERSION = "0.6.1";
 export const DEFAULT_TOGGLE_HOTKEY = "Alt+Ctrl+`";
@@ -30,12 +29,3 @@ export function resolveWebConfig(config: SchemanixWebConfig = {}): Required<Omit
     driver: config.driver
   };
 }
-
-/**
- * Creates a browser-safe AI Dungeon token resolver backed by `aid-connector/browser-auth`.
- */
-export function createBrowserAidAuth(options?: BrowserAidAuthOptions): BrowserAidAuth {
-  return new BrowserAidAuth(options);
-}
-
-export { BrowserAidAuth, type BrowserAidAuthOptions };

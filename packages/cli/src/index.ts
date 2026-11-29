@@ -3,8 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { SchemanixVFS } from "@schemanix/core";
-import { AidDriver } from "@schemanix/driver-aid";
+import { SchemanixVFS, type SchemanixDriver } from "@schemanix/core";
 import {
   ShellSession,
   parsePosixFlags,
@@ -13,7 +12,8 @@ import {
   type KeyValuePersistence,
   type PagerAction
 } from "@schemanix/shell";
-import { createAidClient, loadCliEnv } from "./auth.js";
+import { loadCliEnv } from "./auth.js";
+import { resolveCliDriver } from "./driver-registry.js";
 import { NodeLocalFsDriver } from "./local-fs-driver.js";
 import {
   SchemanixWebDavServer,
@@ -21,10 +21,12 @@ import {
   type CardsProjectionMode,
   type JsonProjectionMode,
   type RcloneDetectionResult,
+  type RecordsProjectionMode,
   type SpawnedMountProcess
 } from "./webdav/index.js";
 
 export * from "./auth.js";
+export * from "./driver-registry.js";
 export * from "./local-fs-driver.js";
 export * from "./webdav/index.js";
 
@@ -37,6 +39,8 @@ export interface CliRunResult {
 }
 
 export interface CreateCliSessionOptions {
+  driver?: SchemanixDriver | string;
+  site?: string;
   token?: string;
   endpoint?: string;
   activeAdventureShortId?: string;
@@ -115,19 +119,16 @@ export function createDefaultProgressReporter(
 
 export function createCliSession(options: CreateCliSessionOptions = {}): ShellSession {
   loadCliEnv();
-  const client = createAidClient({
-    endpoint: options.endpoint,
-    token: options.token
-  });
-
-  const activeAdventureShortId =
-    options.activeAdventureShortId || process.env.AID_DEFAULT_ADVENTURE_ID || undefined;
-
-  const driver = new AidDriver({
-    transport: client,
-    endpoint: client.endpoint,
-    activeAdventureShortId
-  });
+  const driver: SchemanixDriver =
+    options.driver && typeof options.driver !== "string"
+      ? options.driver
+      : resolveCliDriver({
+          driver: typeof options.driver === "string" ? options.driver : undefined,
+          site: options.site,
+          endpoint: options.endpoint,
+          token: options.token,
+          activeAdventureShortId: options.activeAdventureShortId
+        }).driver;
 
   const vfs = new SchemanixVFS();
   vfs.mount("/", driver);
@@ -163,11 +164,13 @@ function getHelpText(): string {
     "",
     "Options:",
     "  -c, --command <cmd>     Execute command string and exit",
-    "  -a, --adventure <id>    Override /adventures/active shortId",
+    "      --driver <id>       Select schema driver (default: aid or SNX_DRIVER)",
+    "      --site <preset|url> Target site preset or URL (e.g. wikipedia, aid)",
+    "  -a, --adventure <id>    Override active adventure shortId (aid driver)",
     "  -l, --local <dir>       Mount host directory at /local (default: cwd)",
     "      --no-local          Disable /local host directory mount",
-    "      --endpoint <url>    Custom GraphQL endpoint",
-    "      --token <jwt>       Explicit Firebase/Bearer token",
+    "      --endpoint <url>    Custom API/GraphQL endpoint",
+    "      --token <tok>       Explicit auth/Bearer token",
     "      --no-color          Disable ANSI color output",
     "  -h, --help              Display help",
     "  -v, --version           Display version"
@@ -183,14 +186,17 @@ function getServeHelpText(): string {
     "  -r, --read-only         Mount WebDAV server in read-only mode",
     "      --os-extensions     Project .json/.js/.txt extensions (default: enabled)",
     "      --no-os-extensions  Keep raw extensionless VFS names",
-    "      --cards-as <mode>   Project StoryCards as 'files' (default) or 'dirs'",
+    "      --records-as <mode> Project record nodes as 'files' (default) or 'dirs'",
+    "      --cards-as <mode>   Alias for --records-as",
     "      --json-as <mode>    Project all j:* JSON nodes as 'files' (default) or 'dirs'",
     "      --show-fields       List virtual .fields/ directories in Explorer/rclone",
-    "  -a, --adventure <id>    Override /adventures/active shortId",
+    "      --driver <id>       Select schema driver (default: aid or SNX_DRIVER)",
+    "      --site <preset|url> Target site preset or URL",
+    "  -a, --adventure <id>    Override active adventure shortId (aid driver)",
     "  -l, --local <dir>       Mount host directory at /local (default: cwd)",
     "      --no-local          Disable /local host directory mount",
-    "      --endpoint <url>    Custom GraphQL endpoint",
-    "      --token <jwt>       Explicit Firebase/Bearer token",
+    "      --endpoint <url>    Custom API/GraphQL endpoint",
+    "      --token <tok>       Explicit auth/Bearer token",
     "  -h, --help              Display serve help"
   ].join("\n");
 }
@@ -205,15 +211,18 @@ function getMountHelpText(): string {
     "  -r, --read-only         Mount filesystem in read-only mode",
     "      --os-extensions     Project .json/.js/.txt extensions (default: enabled)",
     "      --no-os-extensions  Keep raw extensionless VFS names",
-    "      --cards-as <mode>   Project StoryCards as 'files' (default) or 'dirs'",
+    "      --records-as <mode> Project record nodes as 'files' (default) or 'dirs'",
+    "      --cards-as <mode>   Alias for --records-as",
     "      --json-as <mode>    Project all j:* JSON nodes as 'files' (default) or 'dirs'",
     "      --show-fields       List virtual .fields/ directories in Explorer/rclone",
     "      --rclone-bin <path> Custom path to rclone binary",
-    "  -a, --adventure <id>    Override /adventures/active shortId",
+    "      --driver <id>       Select schema driver (default: aid or SNX_DRIVER)",
+    "      --site <preset|url> Target site preset or URL",
+    "  -a, --adventure <id>    Override active adventure shortId (aid driver)",
     "  -l, --local <dir>       Mount host directory at /local (default: cwd)",
     "      --no-local          Disable /local host directory mount",
-    "      --endpoint <url>    Custom GraphQL endpoint",
-    "      --token <jwt>       Explicit Firebase/Bearer token",
+    "      --endpoint <url>    Custom API/GraphQL endpoint",
+    "      --token <tok>       Explicit auth/Bearer token",
     "  -h, --help              Display mount help"
   ].join("\n");
 }
@@ -239,6 +248,8 @@ export interface RunCliDependencies {
 const VALUE_TAKING_FLAGS = new Set([
   "-c",
   "--command",
+  "--driver",
+  "--site",
   "-a",
   "--adventure",
   "-l",
@@ -247,6 +258,7 @@ const VALUE_TAKING_FLAGS = new Set([
   "--token",
   "-p",
   "--port",
+  "--records-as",
   "--cards-as",
   "--json-as",
   "--rclone-bin"
@@ -277,6 +289,13 @@ function extractSubcommand(
 
 async function resolveSessionHomeUser(session: ShellSession): Promise<void> {
   try {
+    if (typeof session.vfs.resolveHomeDirectory === "function") {
+      const resolved = await session.vfs.resolveHomeDirectory();
+      if (resolved?.username) {
+        session.setHomeUser(resolved.username);
+      }
+      return;
+    }
     const rootMount = (
       session.vfs as unknown as {
         getMounts?: () => ReadonlyArray<{ mountPoint: string; driver: unknown }>;
@@ -284,12 +303,14 @@ async function resolveSessionHomeUser(session: ShellSession): Promise<void> {
     )
       .getMounts?.()
       .find((m) => m.mountPoint === "/");
-    const aidDrv = rootMount?.driver as
-      | { resolveHomeDirectory?: () => Promise<{ username: string }> }
+    const rootDrv = rootMount?.driver as
+      | { resolveHomeDirectory?: () => Promise<{ username: string } | null> }
       | undefined;
-    if (aidDrv?.resolveHomeDirectory) {
-      const { username } = await aidDrv.resolveHomeDirectory();
-      session.setHomeUser(username);
+    if (rootDrv?.resolveHomeDirectory) {
+      const resolved = await rootDrv.resolveHomeDirectory();
+      if (resolved?.username) {
+        session.setHomeUser(resolved.username);
+      }
     }
   } catch {
     // Keep default '/' if auth token or user query is unavailable
@@ -303,9 +324,12 @@ function parseWebDavSubcommandFlags(argv: string[], extraSpec: Record<string, un
     "read-only|r": false,
     "os-extensions": true,
     "no-os-extensions": false,
+    "records-as=s": "files",
     "cards-as=s": "files",
     "json-as=s": "files",
     "show-fields": false,
+    "driver=s": "",
+    "site=s": "",
     "adventure|a=s": "",
     "local|l=s": "",
     "no-local": false,
@@ -322,6 +346,7 @@ function validateWebDavSubcommandFlags(
   port: number;
   readOnly: boolean;
   osExtensions: boolean;
+  recordsAs: RecordsProjectionMode;
   cardsAs: CardsProjectionMode;
   jsonAs: JsonProjectionMode;
   showFields: boolean;
@@ -332,6 +357,7 @@ function validateWebDavSubcommandFlags(
       port: 8765,
       readOnly: false,
       osExtensions: true,
+      recordsAs: "files",
       cardsAs: "files",
       jsonAs: "files",
       showFields: false
@@ -344,18 +370,25 @@ function validateWebDavSubcommandFlags(
       port: 8765,
       readOnly: false,
       osExtensions: true,
+      recordsAs: "files",
       cardsAs: "files",
       jsonAs: "files",
       showFields: false
     };
   }
-  const cardsAsRaw = String(parsed.flags["cards-as"] ?? "files").toLowerCase();
-  if (cardsAsRaw !== "files" && cardsAsRaw !== "dirs") {
+  const hasRecordsAs = parsed.hasFlag("records-as");
+  const hasCardsAs = parsed.hasFlag("cards-as");
+  const recordsAsFlagName = hasRecordsAs ? "--records-as" : "--cards-as";
+  const recordsAsRaw = String(
+    hasRecordsAs ? parsed.flags["records-as"] : hasCardsAs ? parsed.flags["cards-as"] : "files"
+  ).toLowerCase();
+  if (recordsAsRaw !== "files" && recordsAsRaw !== "dirs") {
     return {
-      error: `Invalid --cards-as value '${cardsAsRaw}'. Expected 'files' or 'dirs'.`,
+      error: `Invalid ${recordsAsFlagName} value '${recordsAsRaw}'. Expected 'files' or 'dirs'.`,
       port: rawPort,
       readOnly: false,
       osExtensions: true,
+      recordsAs: "files",
       cardsAs: "files",
       jsonAs: "files",
       showFields: false
@@ -368,7 +401,8 @@ function validateWebDavSubcommandFlags(
       port: rawPort,
       readOnly: false,
       osExtensions: true,
-      cardsAs: cardsAsRaw as CardsProjectionMode,
+      recordsAs: recordsAsRaw as RecordsProjectionMode,
+      cardsAs: recordsAsRaw as CardsProjectionMode,
       jsonAs: "files",
       showFields: false
     };
@@ -380,7 +414,8 @@ function validateWebDavSubcommandFlags(
     port: rawPort,
     readOnly: Boolean(parsed.flags["read-only"]),
     osExtensions,
-    cardsAs: cardsAsRaw as CardsProjectionMode,
+    recordsAs: recordsAsRaw as RecordsProjectionMode,
+    cardsAs: recordsAsRaw as CardsProjectionMode,
     jsonAs: jsonAsRaw as JsonProjectionMode,
     showFields: Boolean(parsed.flags["show-fields"])
   };
@@ -393,6 +428,8 @@ async function initSubcommandSession(
   const session =
     deps.session ??
     createCliSession({
+      driver: (parsed.flags.driver as string) || undefined,
+      site: (parsed.flags.site as string) || undefined,
       token: (parsed.flags.token as string) || undefined,
       endpoint: (parsed.flags.endpoint as string) || undefined,
       activeAdventureShortId: (parsed.flags.adventure as string) || undefined,
@@ -430,13 +467,21 @@ export async function runServeCommand(
     return { exitCode: 2, stdout: "", stderr };
   }
 
-  const session = await initSubcommandSession(parsed, deps);
+  let session: ShellSession;
+  try {
+    session = await initSubcommandSession(parsed, deps);
+  } catch (err) {
+    const stderr = `${err instanceof Error ? err.message : String(err)}\n`;
+    writeErr(stderr);
+    return { exitCode: 2, stdout: "", stderr };
+  }
 
   const server = new SchemanixWebDavServer({
     vfs: session.vfs,
     port: validated.port,
     readOnly: validated.readOnly,
     osExtensions: validated.osExtensions,
+    recordsAs: validated.recordsAs,
     cardsAs: validated.cardsAs,
     jsonAs: validated.jsonAs,
     showFields: validated.showFields
@@ -445,7 +490,7 @@ export async function runServeCommand(
   const info = await server.start();
   const banner = [
     `Schemanix WebDAV server listening on ${info.url}`,
-    `Mode: ${validated.readOnly ? "read-only" : "read-write"} | OS extensions: ${validated.osExtensions ? "on" : "off"} | Cards: ${validated.cardsAs} | JSON: ${validated.jsonAs}${validated.showFields ? " | .fields: shown" : ""}`,
+    `Mode: ${validated.readOnly ? "read-only" : "read-write"} | OS extensions: ${validated.osExtensions ? "on" : "off"} | Records: ${validated.recordsAs} | JSON: ${validated.jsonAs}${validated.showFields ? " | .fields: shown" : ""}`,
     "Press Ctrl+C to stop."
   ].join("\n") + "\n";
   writeOut(banner);
@@ -503,7 +548,14 @@ export async function runMountCommand(
     return { exitCode: 2, stdout: "", stderr };
   }
 
-  const session = await initSubcommandSession(parsed, deps);
+  let session: ShellSession;
+  try {
+    session = await initSubcommandSession(parsed, deps);
+  } catch (err) {
+    const stderr = `${err instanceof Error ? err.message : String(err)}\n`;
+    writeErr(stderr);
+    return { exitCode: 2, stdout: "", stderr };
+  }
 
   let stdout = "";
   let stderr = "";
@@ -513,6 +565,7 @@ export async function runMountCommand(
     port: parsed.hasFlag("port") ? validated.port : undefined,
     readOnly: validated.readOnly,
     osExtensions: validated.osExtensions,
+    recordsAs: validated.recordsAs,
     cardsAs: validated.cardsAs,
     jsonAs: validated.jsonAs,
     showFields: validated.showFields,
@@ -554,6 +607,8 @@ export async function runCli(
     "version|v": false,
     "help|h": false,
     "command|c=s": "",
+    "driver=s": "",
+    "site=s": "",
     "adventure|a=s": "",
     "local|l=s": "",
     "no-local": false,
@@ -584,16 +639,25 @@ export async function runCli(
   }
 
   const useColor = !parsed.flags["no-color"] && Boolean(process.stdout.isTTY);
-  const session =
-    deps.session ??
-    createCliSession({
-      token: (parsed.flags.token as string) || undefined,
-      endpoint: (parsed.flags.endpoint as string) || undefined,
-      activeAdventureShortId: (parsed.flags.adventure as string) || undefined,
-      localDir: (parsed.flags.local as string) || undefined,
-      mountLocal: !parsed.flags["no-local"],
-      color: useColor
-    });
+  let session: ShellSession;
+  try {
+    session =
+      deps.session ??
+      createCliSession({
+        driver: (parsed.flags.driver as string) || undefined,
+        site: (parsed.flags.site as string) || undefined,
+        token: (parsed.flags.token as string) || undefined,
+        endpoint: (parsed.flags.endpoint as string) || undefined,
+        activeAdventureShortId: (parsed.flags.adventure as string) || undefined,
+        localDir: (parsed.flags.local as string) || undefined,
+        mountLocal: !parsed.flags["no-local"],
+        color: useColor
+      });
+  } catch (err) {
+    const stderr = `${err instanceof Error ? err.message : String(err)}\n`;
+    writeErr(stderr);
+    return { exitCode: 2, stdout: "", stderr };
+  }
 
   if (!deps.session) {
     await resolveSessionHomeUser(session);

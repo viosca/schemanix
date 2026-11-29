@@ -7,10 +7,11 @@ import {
   type SchemanixFileSystem
 } from "@schemanix/core";
 import {
-  COMMAND_MANUALS,
+  COMMAND_SPECS,
   ShellBinDriver,
   formatCommandManual,
-  getCommandSpec
+  getCommandSpec,
+  type CommandManualSpec
 } from "./bin-driver.js";
 import { createDefaultBuiltins } from "./builtins.js";
 import { convertJsonYaml } from "./utils.js";
@@ -263,6 +264,78 @@ export class ShellSession {
 
   hasCommand(name: string): boolean {
     return this.builtins.has(name);
+  }
+
+  getMountedDrivers(): SchemanixDriver[] {
+    const drivers: SchemanixDriver[] = [];
+    const seen = new Set<SchemanixDriver>();
+    const add = (drv: unknown): void => {
+      if (
+        drv &&
+        typeof drv === "object" &&
+        "id" in drv &&
+        "capabilities" in drv &&
+        !seen.has(drv as SchemanixDriver)
+      ) {
+        seen.add(drv as SchemanixDriver);
+        drivers.push(drv as SchemanixDriver);
+      }
+    };
+    const mountable = this.vfs as SchemanixFileSystem & {
+      getMounts?: () => ReadonlyArray<{ mountPoint: string; driver: SchemanixDriver }>;
+    };
+    if (typeof mountable.getMounts === "function") {
+      for (const m of mountable.getMounts()) {
+        add(m.driver);
+      }
+    }
+    add(this.vfs);
+    return drivers;
+  }
+
+  getDriverForPath(targetPath: string): SchemanixDriver | null {
+    const norm = normalizePath(targetPath);
+    const mountable = this.vfs as SchemanixFileSystem & {
+      getDriverForPath?: (p: string) => SchemanixDriver | null;
+      getMounts?: () => ReadonlyArray<{ mountPoint: string; driver: SchemanixDriver }>;
+    };
+    if (typeof mountable.getDriverForPath === "function") {
+      return mountable.getDriverForPath(norm);
+    }
+    if (typeof mountable.getMounts === "function") {
+      const sorted = [...mountable.getMounts()].sort(
+        (a, b) => b.mountPoint.length - a.mountPoint.length
+      );
+      for (const m of sorted) {
+        if (m.mountPoint === "/" || norm === m.mountPoint || norm.startsWith(`${m.mountPoint}/`)) {
+          return m.driver;
+        }
+      }
+    }
+    if ("id" in this.vfs && "capabilities" in this.vfs) {
+      return this.vfs as unknown as SchemanixDriver;
+    }
+    return null;
+  }
+
+  getManualTopic(name: string): CommandManualSpec | null {
+    if (name in COMMAND_SPECS) {
+      return COMMAND_SPECS[name];
+    }
+    for (const driver of this.getMountedDrivers()) {
+      const match = driver.manualTopics?.find((t) => t.name === name);
+      if (match) {
+        return {
+          name: match.name,
+          summary: match.summary,
+          synopsis: match.synopsis,
+          options: match.options,
+          notes: match.notes,
+          examples: match.examples
+        };
+      }
+    }
+    return null;
   }
 
   async resolveCommandTarget(
@@ -1116,8 +1189,23 @@ export class ShellSession {
       : this.cwd;
 
     try {
-      const entries = await this.vfs.readdir(targetDir, signal);
+      let entries: Awaited<ReturnType<SchemanixFileSystem["readdir"]>> = [];
+      try {
+        entries = await this.vfs.readdir(targetDir, signal);
+      } catch (err) {
+        if (
+          !(
+            err instanceof VFSError &&
+            err.code === "E2BIG" &&
+            typeof this.vfs.completePath === "function"
+          )
+        ) {
+          throw err;
+        }
+      }
+
       const completions: string[] = [];
+      const seenNames = new Set<string>();
 
       for (const entry of entries) {
         if (!logicalBasePrefix.startsWith(".") && entry.name.startsWith(".")) continue;
@@ -1138,9 +1226,36 @@ export class ShellSession {
           }
         }
         const suffix = isNavigable ? "/" : "";
+        seenNames.add(entry.name);
         completions.push(
           formatCompletedToken(rawDirPrefix, logicalDirPrefix, entry.name, suffix, quoteMode)
         );
+      }
+
+      if (logicalBasePrefix.length > 0 && typeof this.vfs.completePath === "function") {
+        try {
+          const dynamic = await this.vfs.completePath(targetDir, logicalBasePrefix, signal);
+          if (Array.isArray(dynamic)) {
+            for (const item of dynamic) {
+              const isDir = item.endsWith("/");
+              const entryName = isDir ? item.slice(0, -1) : item;
+              if (!entryName || seenNames.has(entryName)) continue;
+              if (!logicalBasePrefix.startsWith(".") && entryName.startsWith(".")) continue;
+              seenNames.add(entryName);
+              completions.push(
+                formatCompletedToken(
+                  rawDirPrefix,
+                  logicalDirPrefix,
+                  entryName,
+                  isDir ? "/" : "",
+                  quoteMode
+                )
+              );
+            }
+          }
+        } catch {
+          // Ignore driver completion errors and return static matches
+        }
       }
 
       completions.sort();

@@ -6,13 +6,24 @@ const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
   resolve: {
-    alias: {
-      "@schemanix/core": path.join(rootDir, "packages/core/src/index.ts"),
-      "@schemanix/shell": path.join(rootDir, "packages/shell/src/index.ts"),
-      "@schemanix/driver-aid": path.join(rootDir, "packages/driver-aid/src/index.ts"),
-      "@schemanix/cli": path.join(rootDir, "packages/cli/src/index.ts"),
-      "@schemanix/web": path.join(rootDir, "packages/web/src/index.ts")
-    }
+    alias: [
+      { find: "@schemanix/core", replacement: path.join(rootDir, "packages/core/src/index.ts") },
+      { find: "@schemanix/shell", replacement: path.join(rootDir, "packages/shell/src/index.ts") },
+      {
+        find: "@schemanix/driver-aid",
+        replacement: path.join(rootDir, "packages/driver-aid/src/index.ts")
+      },
+      { find: "@schemanix/cli", replacement: path.join(rootDir, "packages/cli/src/index.ts") },
+      {
+        find: "@schemanix/web/aid",
+        replacement: path.join(rootDir, "packages/web/src/aid-bridge.ts")
+      },
+      {
+        find: "@schemanix/web/mediawiki",
+        replacement: path.join(rootDir, "packages/web/src/mediawiki-bridge.ts")
+      },
+      { find: "@schemanix/web", replacement: path.join(rootDir, "packages/web/src/index.ts") }
+    ]
   },
   test: {
     include: ["packages/*/test/**/*.test.ts"]

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   FetchGraphQLTransport,
+  FetchHttpTransport,
   InodeCache,
   SchemanixVFS,
   TokenBucketLimiter,
@@ -485,5 +486,91 @@ describe("@schemanix/core", () => {
     expect(vfs.cache.getLink("/adventures/active")).toBe("/adventures/adv1");
     await vfs.rename("/adventures/adv1", "/adventures/adv1_renamed");
     expect(vfs.cache.getLink("/adventures/active")).toBeUndefined();
+  });
+
+  it("supports configurable operationNameHeader in FetchGraphQLTransport and FetchHttpTransport headers/cookies/abort", async () => {
+    let gqlHeaders: Record<string, string> = {};
+    const corsSafeGql = new FetchGraphQLTransport({
+      endpoint: "https://api.example.test/graphql",
+      operationNameHeader: false,
+      fetchImpl: async (_url, init) => {
+        gqlHeaders = (init?.headers ?? {}) as Record<string, string>;
+        return new Response(JSON.stringify({ data: { ok: 1 } }), { status: 200 });
+      }
+    });
+    expect(await corsSafeGql.request<{ ok: number }>("Viewer", "query Viewer { ok }")).toEqual({ ok: 1 });
+    expect("x-gql-operation-name" in gqlHeaders).toBe(false);
+
+    let customGqlHeaders: Record<string, string> = {};
+    const customGql = new FetchGraphQLTransport({
+      endpoint: "https://api.example.test/graphql",
+      operationNameHeader: "x-apollo-operation-name",
+      fetchImpl: async (_url, init) => {
+        customGqlHeaders = (init?.headers ?? {}) as Record<string, string>;
+        return new Response(JSON.stringify({ data: { ok: 2 } }), { status: 200 });
+      }
+    });
+    expect(await customGql.request<{ ok: number }>("Viewer", "query Viewer { ok }")).toEqual({ ok: 2 });
+    expect(customGqlHeaders["x-apollo-operation-name"]).toBe("Viewer");
+
+    let seenHttpHeaders: Headers | null = null;
+    const savedCookies: string[] = [];
+    const http = new FetchHttpTransport({
+      userAgent: "SchemanixTest/0.6.1",
+      apiUserAgent: "SchemanixApi/0.6.1",
+      getAuthHeaders: async () => ({ Authorization: "Bearer tok-123" }),
+      getCookieHeader: () => "session=abc",
+      onSetCookie: (_url, cookies) => {
+        savedCookies.push(...cookies);
+      },
+      fetchImpl: async (_url, init) => {
+        seenHttpHeaders = new Headers(init?.headers);
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "set-cookie": "session=xyz; Path=/" }
+        });
+      }
+    });
+
+    const res = await http.fetch("https://wiki.example.test/w/api.php");
+    expect(res.status).toBe(200);
+    expect(seenHttpHeaders!.get("user-agent")).toBe("SchemanixTest/0.6.1");
+    expect(seenHttpHeaders!.get("api-user-agent")).toBe("SchemanixApi/0.6.1");
+    expect(seenHttpHeaders!.get("authorization")).toBe("Bearer tok-123");
+    expect(seenHttpHeaders!.get("cookie")).toBe("session=abc");
+    expect(savedCookies).toEqual(["session=xyz; Path=/"]);
+
+    const aborted = new AbortController();
+    aborted.abort(new Error("cancelled"));
+    await expect(
+      http.fetch("https://wiki.example.test/w/api.php", { signal: aborted.signal })
+    ).rejects.toThrow("cancelled");
+  });
+
+  it("delegates resolveHomeDirectory (authenticated & anonymous) and completePath through SchemanixVFS", async () => {
+    const authDriver = new MemoryMockDriver("auth-root");
+    (authDriver as SchemanixDriver).resolveHomeDirectory = async () => ({
+      username: "ada",
+      homePath: "/home/ada"
+    });
+    authDriver.addDir("/pages");
+    (authDriver as SchemanixDriver).completePath = async (dirPath, prefix) => {
+      if (dirPath === "/pages" && prefix === "Alan") {
+        return ["Alan Turing/", "Alan Kay/"];
+      }
+      return null;
+    };
+
+    const vfs = new SchemanixVFS();
+    vfs.mount("/", authDriver);
+    expect(await vfs.resolveHomeDirectory()).toEqual({ username: "ada", homePath: "/home/ada" });
+    expect(await vfs.completePath("/pages", "Alan")).toEqual(["Alan Turing/", "Alan Kay/"]);
+    expect(vfs.getDriverForPath("/pages")).toBe(authDriver);
+
+    const anonDriver = new MemoryMockDriver("anon-root");
+    (anonDriver as SchemanixDriver).resolveHomeDirectory = async () => null;
+    const anonVfs = new SchemanixVFS();
+    anonVfs.mount("/", anonDriver);
+    expect(await anonVfs.resolveHomeDirectory()).toBeNull();
   });
 });

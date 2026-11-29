@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SchemanixVFS, type GraphQLTransport } from "@schemanix/core";
+import { SchemanixVFS, VFSError, type GraphQLTransport } from "@schemanix/core";
 import { AidDriver, parseStoryCardJson } from "@schemanix/driver-aid";
 import {
   NodeLocalFsDriver,
@@ -838,5 +838,86 @@ describe("@schemanix/cli WebDAV server", () => {
     const localLeafGet = await fetch(`${jsonDirsUrl}/local/notes.json/ok.txt`);
     expect(localLeafGet.status).toBe(200);
     expect(await localLeafGet.text()).toBe("true");
+  });
+
+  it("expands generic metadata.kind === 'record' files under recordsAs: 'dirs' on non-AID paths", async () => {
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    const recordJson = JSON.stringify({ title: "Quantum", summary: "Physics" }, null, 2) + "\n";
+    vfs.mount("/", {
+      id: "generic-records",
+      name: "Generic Records Driver",
+      capabilities: { readOnly: true },
+      async stat(p) {
+        if (p === "/" || p === "/items") {
+          return { type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" };
+        }
+        if (p === "/items/Quantum") {
+          return {
+            type: "file",
+            size: recordJson.length,
+            mtime: new Date(0),
+            modeTag: "j:ro",
+            metadata: { kind: "record" }
+          };
+        }
+        throw VFSError.enoent(p);
+      },
+      async lstat(p) {
+        return this.stat(p);
+      },
+      async readdir(p) {
+        if (p === "/") return [{ name: "items", type: "directory", size: 0, modeTag: "d:dir" }];
+        if (p === "/items") {
+          return [
+            {
+              name: "Quantum",
+              type: "file",
+              size: recordJson.length,
+              mtime: new Date(0),
+              modeTag: "j:ro",
+              metadata: { kind: "record" }
+            }
+          ];
+        }
+        throw VFSError.enotdir(p);
+      },
+      async readFile(p) {
+        if (p === "/items/Quantum") return recordJson;
+        throw VFSError.enoent(p);
+      },
+      async writeFile(p) {
+        throw VFSError.erofs(p);
+      },
+      async rename(p) {
+        throw VFSError.erofs(p);
+      },
+      async unlink(p) {
+        throw VFSError.erofs(p);
+      },
+      async mkdir(p) {
+        throw VFSError.erofs(p);
+      },
+      async rmdir(p) {
+        throw VFSError.erofs(p);
+      },
+      async symlink(_t, p) {
+        throw VFSError.erofs(p);
+      },
+      async readlink(p) {
+        throw VFSError.einval(p);
+      }
+    });
+
+    const srv = createWebDavServer({ vfs, port: 0, osExtensions: false, recordsAs: "dirs" });
+    serversToClose.push(srv);
+    const { url } = await srv.start();
+
+    const prop = await fetch(`${url}/items/`, { method: "PROPFIND", headers: { Depth: "1" } });
+    expect(prop.status).toBe(207);
+    expect(await prop.text()).toContain("<D:href>/items/Quantum/</D:href>");
+
+    const fieldGet = await fetch(`${url}/items/Quantum/summary`);
+    expect(fieldGet.status).toBe(200);
+    expect(await fieldGet.text()).toBe("Physics");
   });
 });

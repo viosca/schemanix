@@ -1,6 +1,6 @@
 import { defineConfig } from "tsup";
 
-const USERSCRIPT_BANNER = `// ==UserScript==
+const AID_USERSCRIPT_BANNER = `// ==UserScript==
 // @name         Schemanix Terminal for AI Dungeon
 // @version      0.6.1
 // @description  Lazy-loaded scoped Xterm.js POSIX & JSON-tree virtual filesystem shell over AI Dungeon (companion to AID-QoL-Tool or standalone).
@@ -17,9 +17,37 @@ const USERSCRIPT_BANNER = `// ==UserScript==
 // ==/UserScript==
 `;
 
+const MEDIAWIKI_USERSCRIPT_BANNER = `// ==UserScript==
+// @name         Schemanix Terminal for Wikipedia & MediaWiki
+// @version      0.6.1
+// @description  Lazy-loaded scoped Xterm.js POSIX & JSON-tree virtual filesystem shell over Wikipedia and MediaWiki sites.
+// @author       Randy Viosca
+// @match        https://*.wikipedia.org/*
+// @match        https://*.wiktionary.org/*
+// @match        https://*.wikisource.org/*
+// @match        https://*.wikidata.org/*
+// @match        https://*.wikimedia.org/*
+// @match        https://*.uesp.net/*
+// @match        https://*.wiki.gg/*
+// @match        https://*.miraheze.org/*
+// @match        https://*.fandom.com/*
+// @grant        unsafeWindow
+// @grant        GM_registerMenuCommand
+// @license      MIT
+// @namespace    https://github.com/viosca/schemanix
+// @downloadURL  https://github.com/viosca/schemanix/raw/main/dist/schemanix-mediawiki.user.js
+// @updateURL    https://github.com/viosca/schemanix/raw/main/dist/schemanix-mediawiki.user.js
+// @run-at       document-idle
+// ==/UserScript==
+`;
+
 export default defineConfig([
   {
-    entry: ["src/index.ts"],
+    entry: {
+      index: "src/index.ts",
+      "aid-bridge": "src/aid-bridge.ts",
+      "mediawiki-bridge": "src/mediawiki-bridge.ts"
+    },
     format: ["esm"],
     dts: {
       compilerOptions: {
@@ -47,7 +75,20 @@ export default defineConfig([
     clean: false,
     outExtension: () => ({ js: ".user.js" }),
     banner: {
-      js: USERSCRIPT_BANNER
+      js: AID_USERSCRIPT_BANNER
+    }
+  },
+  {
+    entry: {
+      "schemanix-mediawiki": "src/userscript-mediawiki.ts"
+    },
+    format: ["iife"],
+    platform: "browser",
+    noExternal: [/.*/],
+    clean: false,
+    outExtension: () => ({ js: ".user.js" }),
+    banner: {
+      js: MEDIAWIKI_USERSCRIPT_BANNER
     }
   }
 ]);

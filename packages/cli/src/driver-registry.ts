@@ -1,0 +1,184 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { SchemanixDriver } from "@schemanix/core";
+import { AidDriver } from "@schemanix/driver-aid";
+import { createAidClient, loadCliEnv } from "./auth.js";
+
+export interface CliDriverFactoryContext {
+  driverId: string;
+  site?: string;
+  endpoint?: string;
+  token?: string;
+  activeAdventureShortId?: string;
+  env: NodeJS.ProcessEnv;
+}
+
+export type CliDriverFactory = (ctx: CliDriverFactoryContext) => SchemanixDriver;
+
+export interface CliDriverRegistration {
+  id: string;
+  aliases?: string[];
+  description: string;
+  matchesSite?: (site: string) => boolean;
+  createDriver: CliDriverFactory;
+}
+
+export interface ResolveCliDriverOptions {
+  driver?: string;
+  site?: string;
+  endpoint?: string;
+  token?: string;
+  activeAdventureShortId?: string;
+  env?: NodeJS.ProcessEnv;
+  configPath?: string;
+}
+
+interface CliConfigFile {
+  defaultDriver?: string;
+  defaultSite?: string;
+}
+
+const registry = new Map<string, CliDriverRegistration>();
+
+function normalizeId(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+function readCliConfig(
+  configPath = path.join(os.homedir(), ".config", "schemanix", "config.json")
+): CliConfigFile {
+  try {
+    if (!fs.existsSync(configPath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>;
+    return {
+      defaultDriver: typeof parsed.defaultDriver === "string" ? parsed.defaultDriver.trim() : undefined,
+      defaultSite: typeof parsed.defaultSite === "string" ? parsed.defaultSite.trim() : undefined
+    };
+  } catch {
+    return {};
+  }
+}
+
+function findRegistrationByName(name: string): CliDriverRegistration | undefined {
+  const needle = normalizeId(name);
+  if (!needle) return undefined;
+  const direct = registry.get(needle);
+  if (direct) return direct;
+  for (const reg of registry.values()) {
+    if (reg.aliases?.some((a) => normalizeId(a) === needle)) {
+      return reg;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Registers (or overrides) a CLI schema driver in the global `@schemanix/cli` registry.
+ */
+export function registerCliDriver(registration: CliDriverRegistration): void {
+  const key = normalizeId(registration.id);
+  if (!key) {
+    throw new Error("Driver registration requires a non-empty id.");
+  }
+  registry.set(key, {
+    ...registration,
+    id: key
+  });
+}
+
+/**
+ * Removes a registered CLI driver by ID.
+ */
+export function unregisterCliDriver(id: string): boolean {
+  return registry.delete(normalizeId(id));
+}
+
+/**
+ * Returns all currently registered CLI drivers.
+ */
+export function getCliDriverRegistrations(): ReadonlyArray<CliDriverRegistration> {
+  return Array.from(registry.values());
+}
+
+/**
+ * Resolves and instantiates a `SchemanixDriver` using `--driver`, `--site`, `SNX_DRIVER` / `SNX_SITE`,
+ * optional `~/.config/schemanix/config.json`, or the default `"aid"` driver.
+ */
+export function resolveCliDriver(options: ResolveCliDriverOptions = {}): {
+  registration: CliDriverRegistration;
+  driver: SchemanixDriver;
+} {
+  loadCliEnv();
+  const env = options.env ?? process.env;
+  const config = readCliConfig(options.configPath);
+
+  const requestedDriver = options.driver?.trim() || env.SNX_DRIVER?.trim() || "";
+  const requestedSite = options.site?.trim() || env.SNX_SITE?.trim() || "";
+
+  let registration: CliDriverRegistration | undefined;
+
+  if (requestedDriver) {
+    registration = findRegistrationByName(requestedDriver);
+    if (!registration) {
+      const available = Array.from(registry.keys()).join(", ");
+      throw new Error(
+        `Unknown Schemanix CLI driver '${requestedDriver}'. Registered drivers: ${available || "(none)"}`
+      );
+    }
+  } else if (requestedSite) {
+    registration =
+      Array.from(registry.values()).find((reg) => reg.matchesSite?.(requestedSite)) ??
+      findRegistrationByName(requestedSite);
+    if (!registration) {
+      const available = Array.from(registry.keys()).join(", ");
+      throw new Error(
+        `No registered Schemanix CLI driver matches site '${requestedSite}'. Registered drivers: ${available || "(none)"}`
+      );
+    }
+  } else if (config.defaultDriver) {
+    registration = findRegistrationByName(config.defaultDriver);
+  } else if (config.defaultSite) {
+    registration =
+      Array.from(registry.values()).find((reg) => reg.matchesSite?.(config.defaultSite!)) ??
+      findRegistrationByName(config.defaultSite);
+  }
+
+  if (!registration) {
+    registration = registry.get("aid") ?? Array.from(registry.values())[0];
+  }
+  if (!registration) {
+    throw new Error("No Schemanix CLI drivers are registered.");
+  }
+
+  const driver = registration.createDriver({
+    driverId: registration.id,
+    site: requestedSite || config.defaultSite || undefined,
+    endpoint: options.endpoint || undefined,
+    token: options.token || undefined,
+    activeAdventureShortId:
+      options.activeAdventureShortId || env.AID_DEFAULT_ADVENTURE_ID || undefined,
+    env
+  });
+
+  return { registration, driver };
+}
+
+// Built-in default AI Dungeon driver registration
+registerCliDriver({
+  id: "aid",
+  aliases: ["aidungeon", "ai-dungeon"],
+  description: "AI Dungeon GraphQL schema driver",
+  matchesSite: (site) => /^(aid|aidungeon|ai-dungeon)$/i.test(site.trim()) || /aidungeon\.com/i.test(site),
+  createDriver: (ctx) => {
+    const client = createAidClient({
+      endpoint: ctx.endpoint,
+      token: ctx.token
+    });
+    return new AidDriver({
+      transport: client,
+      endpoint: client.endpoint,
+      activeAdventureShortId: ctx.activeAdventureShortId
+    });
+  }
+});

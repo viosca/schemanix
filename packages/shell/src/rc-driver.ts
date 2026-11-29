@@ -32,7 +32,7 @@ export const DEFAULT_USER_BASHRC = [
   "# ~/.bashrc — Personal Schemanix startup file (persisted locally)",
   "# Examples:",
   "#   alias l='ls -laT'",
-  "#   alias lsa='ls -l -O plays,actions,votes'",
+  "#   alias lsv='ls -vH'",
   ""
 ].join("\n");
 

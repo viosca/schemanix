@@ -5,6 +5,9 @@ import {
   normalizePath,
   splitPath,
   type DriverCapabilities,
+  type DriverFlagBadgeSpec,
+  type DriverManualTopicSpec,
+  type DriverStatColumnSpec,
   type GraphQLTransport,
   type SchemanixDriver,
   type VFSDirEntry,
@@ -526,6 +529,49 @@ export class AidDriver implements SchemanixDriver {
     supportsMkdir: false,
     maxRequestsPerSecond: 5
   };
+  readonly statColumns: ReadonlyArray<DriverStatColumnSpec> = [
+    { key: "plays", header: "PLAYS", align: "right", unit: "p", defaultSortDesc: true },
+    { key: "actions", aliases: ["acts"], header: "ACTS", align: "right", unit: "a", defaultSortDesc: true },
+    { key: "votes", header: "VOTES", align: "right", unit: "v", defaultSortDesc: true },
+    { key: "saves", header: "SAVES", align: "right", unit: "s", defaultSortDesc: true },
+    { key: "comments", aliases: ["cmts"], header: "CMTS", align: "right", unit: "c", defaultSortDesc: true },
+    {
+      key: "rating",
+      aliases: ["rate"],
+      header: "RATE",
+      align: "left",
+      sortOrder: { everyone: 1, teen: 2, mature: 3, unrated: 4 },
+      defaultSortDesc: false
+    }
+  ];
+  readonly flagBadges: ReadonlyArray<DriverFlagBadgeSpec> = [
+    { metadataKey: "usesScripts", badge: "+scr", aliases: ["scripts", "usesscripts"] },
+    { metadataKey: "thirdPerson", badge: "3p", aliases: ["3p", "thirdperson"] },
+    { metadataKey: "pinned", badge: "pin", aliases: ["pin", "pinned"] },
+    { metadataKey: "characterCreation", badge: "cc", aliases: ["cc", "charactercreation"] }
+  ];
+  readonly manualTopics: ReadonlyArray<DriverManualTopicSpec> = [
+    {
+      name: "aid",
+      summary: "AI Dungeon GraphQL Schema Driver VFS layout and workflows",
+      synopsis: [
+        "cd ~/adventures/active",
+        "ls -lH -O plays,actions,votes,flags ~/scenarios",
+        "cd /search/scenarios/popular"
+      ],
+      notes: [
+        "Authenticated user creations live under /home/<user>/adventures and /home/<user>/scenarios, with ~/adventures/active symlinked to the active or continue adventure.",
+        "Story Cards are projected under storyCards/ as j:rw JSON records with pinned/ and by-type/<Type>/ symlink views.",
+        "Public publishing is blocked by default; edits target safe draft state unless explicitly allowed."
+      ],
+      examples: [
+        "ls -lH -O plays,votes,flags ~/scenarios",
+        "ls -1 -w 'plays>=1k' -w scripts /search/scenarios/popular",
+        "json -r .keys ~/adventures/active/storyCards/Molly",
+        "cd $(originof ~/adventures/active)"
+      ]
+    }
+  ];
 
   private readonly sdk: AIDGraphQLClient;
   private activeAdventureShortId?: string;
@@ -1270,6 +1316,7 @@ export class AidDriver implements SchemanixDriver {
           owner,
           metadata: {
             id: String(item.card.id),
+            kind: "record",
             type: item.card.type ?? "Custom",
             pinned: Boolean(item.card.isPinned),
             characterCreation: Boolean(item.card.useForCharacterCreation),
@@ -1418,6 +1465,7 @@ export class AidDriver implements SchemanixDriver {
         owner,
         metadata: {
           id: String(match.card.id),
+          kind: "record",
           type: match.card.type ?? "Custom",
           pinned: Boolean(match.card.isPinned),
           characterCreation: Boolean(match.card.useForCharacterCreation),

@@ -1805,4 +1805,155 @@ describe("@schemanix/shell", () => {
     expect(failedCd.exitCode).toBe(1);
     expect(session.cwd).toBe(prevCwd);
   });
+
+  it("supports driver-supplied statColumns, flagBadges, dynamic ls -v, driver man topics, neutral help, and completePath", async () => {
+    const wikiDriver: SchemanixDriver = {
+      id: "mockwiki",
+      name: "Mock Wiki Driver",
+      capabilities: { readOnly: true },
+      statColumns: [
+        { key: "revisions", aliases: ["rev"], header: "REV", align: "right", unit: "r", defaultSortDesc: true },
+        { key: "watchers", header: "WATCH", align: "right", unit: "w", defaultSortDesc: true }
+      ],
+      flagBadges: [
+        { metadataKey: "isRedirect", badge: "redir", aliases: ["redirect"] },
+        { metadataKey: "semiProtected", badge: "semi", aliases: ["protected"] }
+      ],
+      manualTopics: [
+        {
+          name: "mockwiki",
+          summary: "Mock Wiki VFS driver manual",
+          synopsis: ["cd /pages/<Title>", "ls -v /pages"],
+          examples: ["ls -lH -O rev,flags /pages"]
+        }
+      ],
+      scopeDescriptions: {
+        "/pages": "Wiki mainspace articles"
+      },
+      async stat(p) {
+        if (p === "/" || p === "/pages" || p === "/unbounded") {
+          return { type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" };
+        }
+        throw VFSError.enoent(p);
+      },
+      async lstat(p) {
+        return this.stat(p);
+      },
+      async readdir(p) {
+        if (p === "/") {
+          return [
+            { name: "pages", type: "directory", size: 0, modeTag: "d:dir" },
+            { name: "unbounded", type: "directory", size: 0, modeTag: "d:dir" }
+          ];
+        }
+        if (p === "/pages") {
+          return [
+            {
+              name: "Alan Turing",
+              type: "directory",
+              size: 0,
+              mtime: new Date("2026-01-10T00:00:00Z"),
+              modeTag: "j:ro",
+              owner: "editor1",
+              metadata: {
+                revisions: 2400,
+                watchers: 520,
+                semiProtected: true,
+                qid: "Q7251"
+              }
+            },
+            {
+              name: "AI",
+              type: "symlink",
+              target: "/pages/Artificial intelligence",
+              mtime: new Date("2026-01-05T00:00:00Z"),
+              modeTag: "link",
+              owner: "editor2",
+              metadata: {
+                revisions: 12,
+                isRedirect: true,
+                flags: ["alias"]
+              }
+            }
+          ];
+        }
+        if (p === "/unbounded") {
+          throw VFSError.e2big(p);
+        }
+        throw VFSError.enoent(p);
+      },
+      async completePath(dirPath, prefix) {
+        if (dirPath === "/unbounded" && prefix === "Alan") {
+          return ["Alan Turing/", "Alan Kay/"];
+        }
+        return null;
+      },
+      async readFile(p) {
+        throw VFSError.enoent(p);
+      },
+      async writeFile(p) {
+        throw VFSError.erofs(p);
+      },
+      async rename(p) {
+        throw VFSError.erofs(p);
+      },
+      async unlink(p) {
+        throw VFSError.erofs(p);
+      },
+      async mkdir(p) {
+        throw VFSError.erofs(p);
+      },
+      async rmdir(p) {
+        throw VFSError.erofs(p);
+      },
+      async symlink(_t, p) {
+        throw VFSError.erofs(p);
+      },
+      async readlink(p) {
+        throw VFSError.einval(p);
+      }
+    };
+
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", wikiDriver);
+    const session = new ShellSession({ vfs, color: false });
+
+    // Driver-supplied statColumns & flagBadges + dynamic metadata discovery (`qid`)
+    const lsVerbose = await session.execute("ls -vH /pages");
+    expect(lsVerbose.exitCode).toBe(0);
+    expect(lsVerbose.stdout).toContain("REV");
+    expect(lsVerbose.stdout).toContain("WATCH");
+    expect(lsVerbose.stdout).toContain("FLAGS");
+    expect(lsVerbose.stdout).toContain("QID");
+    expect(lsVerbose.stdout).toContain("2.4Kr");
+    expect(lsVerbose.stdout).toContain("520w");
+    expect(lsVerbose.stdout).toContain("Q7251");
+    expect(lsVerbose.stdout).toContain("semi");
+    expect(lsVerbose.stdout).toContain("alias,redir");
+
+    // Driver-supplied flag & column aliases in -s and -w
+    const filtered = await session.execute("ls -1N -w 'rev>=1k && protected' /pages");
+    expect(filtered.exitCode).toBe(0);
+    expect(filtered.stdout.trim()).toBe("Alan Turing");
+
+    const sorted = await session.execute("ls -1N -s +rev /pages");
+    expect(sorted.stdout.trim().split("\n")).toEqual(["AI", "Alan Turing"]);
+
+    // Driver-contributed man topic (human, YAML, JSON)
+    const manWiki = await session.execute("man mockwiki");
+    expect(manWiki.exitCode).toBe(0);
+    expect(manWiki.stdout).toContain("Mock Wiki VFS driver manual");
+    const manWikiJson = await session.execute("man -j mockwiki");
+    expect(JSON.parse(manWikiJson.stdout).name).toBe("mockwiki");
+
+    // Neutral help scopes + driver scopeDescriptions
+    const helpRes = await session.execute("help");
+    expect(helpRes.stdout).toContain("User workspace, profile, settings, and ~/.bashrc");
+    expect(helpRes.stdout).toContain("Wiki mainspace articles");
+    expect(helpRes.stdout).not.toContain("adventures");
+
+    // Unbounded E2BIG directory falls back to driver completePath()
+    const comp = await session.complete("cd /unbounded/Alan");
+    expect(comp.completions).toEqual(["/unbounded/Alan\\ Kay/", "/unbounded/Alan\\ Turing/"]);
+  });
 });

@@ -7,13 +7,15 @@ import {
   normalizePath,
   resolvePath,
   splitPath,
+  type DriverFlagBadgeSpec,
+  type DriverStatColumnSpec,
+  type SchemanixDriver,
   type SchemanixFileSystem,
   type VFSDirEntry,
   type VFSStat
 } from "@schemanix/core";
 import {
   COMMAND_MANUALS,
-  COMMAND_SPECS,
   formatCommandManual,
   type CommandManualSpec
 } from "./bin-driver.js";
@@ -132,37 +134,121 @@ interface StatColumnDef {
   key: string;
   header: string;
   align: "left" | "right";
+  unit?: string;
+  sortOrder?: Readonly<Record<string, number>>;
+  defaultSortDesc?: boolean;
 }
 
-function normalizeStatCol(raw: string): StatColumnDef {
+interface DriverLsSchema {
+  statColumns: ReadonlyArray<DriverStatColumnSpec>;
+  flagBadges: ReadonlyArray<DriverFlagBadgeSpec>;
+  colByToken: Map<string, DriverStatColumnSpec>;
+  badgeByToken: Map<string, DriverFlagBadgeSpec>;
+  badgeMetaKeys: Set<string>;
+}
+
+const INTERNAL_METADATA_KEYS = new Set([
+  "id",
+  "shortId",
+  "canonicalPath",
+  "originId",
+  "originPath",
+  "published",
+  "unlisted",
+  "pinned",
+  "deletedAt",
+  "kind",
+  "extension",
+  "mimeType",
+  "type",
+  "flags",
+  "tags"
+]);
+
+function buildDriverLsSchema(
+  primaryDriver: SchemanixDriver | null,
+  allDrivers: ReadonlyArray<SchemanixDriver>
+): DriverLsSchema {
+  const orderedDrivers: SchemanixDriver[] = [];
+  if (primaryDriver) orderedDrivers.push(primaryDriver);
+  for (const drv of allDrivers) {
+    if (drv !== primaryDriver) orderedDrivers.push(drv);
+  }
+
+  const statColumns: DriverStatColumnSpec[] = [];
+  const seenCols = new Set<string>();
+  const colByToken = new Map<string, DriverStatColumnSpec>();
+
+  for (const drv of orderedDrivers) {
+    for (const col of drv.statColumns ?? []) {
+      const kLower = col.key.toLowerCase();
+      if (!seenCols.has(kLower)) {
+        seenCols.add(kLower);
+        statColumns.push(col);
+      }
+      if (!colByToken.has(kLower)) colByToken.set(kLower, col);
+      for (const alias of col.aliases ?? []) {
+        const aLower = alias.toLowerCase();
+        if (!colByToken.has(aLower)) colByToken.set(aLower, col);
+      }
+    }
+  }
+
+  const flagBadges: DriverFlagBadgeSpec[] = [];
+  const seenBadges = new Set<string>();
+  const badgeByToken = new Map<string, DriverFlagBadgeSpec>();
+  const badgeMetaKeys = new Set<string>();
+
+  for (const drv of orderedDrivers) {
+    for (const b of drv.flagBadges ?? []) {
+      const mkLower = b.metadataKey.toLowerCase();
+      if (!seenBadges.has(mkLower)) {
+        seenBadges.add(mkLower);
+        flagBadges.push(b);
+      }
+      badgeMetaKeys.add(b.metadataKey);
+      if (!badgeByToken.has(mkLower)) badgeByToken.set(mkLower, b);
+      const badgeClean = b.badge.replace(/^\+/, "").toLowerCase();
+      if (badgeClean && !badgeByToken.has(badgeClean)) badgeByToken.set(badgeClean, b);
+      for (const alias of b.aliases ?? []) {
+        const aLower = alias.toLowerCase();
+        if (!badgeByToken.has(aLower)) badgeByToken.set(aLower, b);
+      }
+    }
+  }
+
+  return { statColumns, flagBadges, colByToken, badgeByToken, badgeMetaKeys };
+}
+
+function normalizeStatCol(raw: string, schema: DriverLsSchema): StatColumnDef {
   const clean = raw.trim().toLowerCase();
   switch (clean) {
     case "owner":
       return { key: "owner", header: "OWNER", align: "left" };
-    case "plays":
-      return { key: "plays", header: "PLAYS", align: "right" };
-    case "actions":
-    case "acts":
-      return { key: "actions", header: "ACTS", align: "right" };
-    case "votes":
-      return { key: "votes", header: "VOTES", align: "right" };
-    case "saves":
-      return { key: "saves", header: "SAVES", align: "right" };
-    case "comments":
-    case "cmts":
-      return { key: "comments", header: "CMTS", align: "right" };
-    case "rating":
-    case "rate":
-      return { key: "rating", header: "RATE", align: "left" };
     case "type":
       return { key: "type", header: "TYPE", align: "left" };
     case "flags":
-    case "scripts":
       return { key: "flags", header: "FLAGS", align: "left" };
     case "tags":
       return { key: "tags", header: "TAGS", align: "left" };
-    default:
+    default: {
+      const drvSpec = schema.colByToken.get(clean);
+      if (drvSpec) {
+        return {
+          key: drvSpec.key,
+          header: drvSpec.header,
+          align: drvSpec.align ?? (drvSpec.unit ? "right" : "left"),
+          unit: drvSpec.unit,
+          sortOrder: drvSpec.sortOrder,
+          defaultSortDesc: drvSpec.defaultSortDesc
+        };
+      }
+      const badgeSpec = schema.badgeByToken.get(clean);
+      if (badgeSpec) {
+        return { key: "flags", header: "FLAGS", align: "left" };
+      }
       return { key: raw.trim(), header: raw.trim().toUpperCase(), align: "left" };
+    }
   }
 }
 
@@ -173,70 +259,73 @@ function formatScaledCount(val: number, unit: string, human: boolean): string {
   return `${val}${unit}`;
 }
 
-function formatStatCell(entry: VFSDirEntry, key: string, human: boolean): string {
+function formatStatCell(
+  entry: VFSDirEntry,
+  col: StatColumnDef,
+  human: boolean,
+  schema: DriverLsSchema
+): string {
+  const key = col.key;
   if (key === "owner") return entry.owner ?? "-";
   const md = entry.metadata;
   if (!md) return "-";
 
-  switch (key) {
-    case "plays":
-      return typeof md.plays === "number" ? formatScaledCount(md.plays, "p", human) : "-";
-    case "actions":
-      return typeof md.actions === "number" ? formatScaledCount(md.actions, "a", human) : "-";
-    case "votes":
-      return typeof md.votes === "number" ? formatScaledCount(md.votes, "v", human) : "-";
-    case "saves":
-      return typeof md.saves === "number" ? formatScaledCount(md.saves, "s", human) : "-";
-    case "comments":
-      return typeof md.comments === "number" ? formatScaledCount(md.comments, "c", human) : "-";
-    case "rating":
-      return md.rating !== undefined && md.rating !== null && md.rating !== "" ? String(md.rating) : "-";
-    case "type":
-      return md.type !== undefined && md.type !== null && md.type !== "" ? String(md.type) : "-";
-    case "flags": {
-      const badges: string[] = [];
-      if (md.usesScripts === true) badges.push("+scr");
-      if (md.thirdPerson === true) badges.push("3p");
-      if (md.pinned === true) badges.push("pin");
-      if (md.characterCreation === true) badges.push("cc");
-      return badges.length > 0 ? badges.join(",") : "-";
-    }
-    case "tags": {
-      if (Array.isArray(md.tags) && md.tags.length > 0) {
-        const joined = md.tags.join(",");
-        return joined.length > 24 ? `${joined.slice(0, 22)}..` : joined;
-      }
-      if (typeof md.tags === "string" && md.tags) {
-        return md.tags.length > 24 ? `${md.tags.slice(0, 22)}..` : md.tags;
-      }
-      return "-";
-    }
-    default: {
-      const raw = md[key];
-      if (raw === undefined || raw === null || raw === "") return "-";
-      if (Array.isArray(raw)) return raw.join(",");
-      return String(raw);
-    }
+  if (key === "type") {
+    return md.type !== undefined && md.type !== null && md.type !== "" ? String(md.type) : "-";
   }
+  if (key === "flags") {
+    const badges: string[] = [];
+    const seen = new Set<string>();
+    const addBadge = (b: string) => {
+      const trimmed = b.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        badges.push(trimmed);
+      }
+    };
+    if (Array.isArray(md.flags)) {
+      for (const fl of md.flags) addBadge(String(fl));
+    } else if (typeof md.flags === "string" && md.flags.trim()) {
+      for (const fl of md.flags.split(",")) addBadge(fl);
+    }
+    for (const spec of schema.flagBadges) {
+      if (md[spec.metadataKey] === true) {
+        addBadge(spec.badge);
+      }
+    }
+    if (md.pinned === true) {
+      addBadge("pin");
+    }
+    return badges.length > 0 ? badges.join(",") : "-";
+  }
+  if (key === "tags") {
+    if (Array.isArray(md.tags) && md.tags.length > 0) {
+      const joined = md.tags.join(",");
+      return joined.length > 24 ? `${joined.slice(0, 22)}..` : joined;
+    }
+    if (typeof md.tags === "string" && md.tags) {
+      return md.tags.length > 24 ? `${md.tags.slice(0, 22)}..` : md.tags;
+    }
+    return "-";
+  }
+
+  const raw = md[key];
+  if (raw === undefined || raw === null || raw === "") return "-";
+  if (typeof raw === "number" && col.unit !== undefined) {
+    return formatScaledCount(raw, col.unit, human);
+  }
+  if (Array.isArray(raw)) return raw.join(",");
+  return String(raw);
 }
 
-const ALL_VERBOSE_CANDIDATES = [
-  "plays",
-  "actions",
-  "votes",
-  "saves",
-  "comments",
-  "rating",
-  "type",
-  "flags",
-  "tags"
-];
+const UNIVERSAL_VERBOSE_CANDIDATES = ["type", "flags", "tags"];
 
 function resolveStatColumns(
   entries: VFSDirEntry[],
   verbose: boolean,
   rawStats: string,
-  includeOwnerAlready: boolean
+  includeOwnerAlready: boolean,
+  schema: DriverLsSchema
 ): StatColumnDef[] {
   const cols: StatColumnDef[] = [];
   const seen = new Set<string>();
@@ -258,15 +347,45 @@ function resolveStatColumns(
 
   for (const tok of tokens) {
     if (tok.toLowerCase() === "all") continue;
-    addCol(normalizeStatCol(tok));
+    addCol(normalizeStatCol(tok, schema));
   }
 
   if (expandAll) {
-    for (const candidate of ALL_VERBOSE_CANDIDATES) {
-      const hasData = entries.some((e) => formatStatCell(e, candidate, false) !== "-");
-      if (hasData) {
-        addCol(normalizeStatCol(candidate));
+    for (const spec of schema.statColumns) {
+      const col = normalizeStatCol(spec.key, schema);
+      if (entries.some((e) => formatStatCell(e, col, false, schema) !== "-")) {
+        addCol(col);
       }
+    }
+    for (const candidate of UNIVERSAL_VERBOSE_CANDIDATES) {
+      const col = normalizeStatCol(candidate, schema);
+      if (entries.some((e) => formatStatCell(e, col, false, schema) !== "-")) {
+        addCol(col);
+      }
+    }
+    // Dynamically discover remaining non-internal metadata keys present on entries
+    const dynamicKeys = new Set<string>();
+    for (const e of entries) {
+      if (!e.metadata) continue;
+      for (const [k, v] of Object.entries(e.metadata)) {
+        if (INTERNAL_METADATA_KEYS.has(k) || schema.badgeMetaKeys.has(k) || seen.has(k)) {
+          continue;
+        }
+        if (v === undefined || v === null || v === "" || v === false) continue;
+        if (Array.isArray(v) && v.length === 0) continue;
+        dynamicKeys.add(k);
+      }
+    }
+    for (const k of dynamicKeys) {
+      const allNumeric = entries.every((e) => {
+        const v = e.metadata?.[k];
+        return v === undefined || v === null || typeof v === "number";
+      });
+      addCol({
+        key: k,
+        header: k.toUpperCase(),
+        align: allNumeric ? "right" : "left"
+      });
     }
   }
 
@@ -285,13 +404,15 @@ function formatLongEntries(
     isPiped: boolean;
     literal: boolean;
     tzEnv?: string;
+    schema: DriverLsSchema;
   }
 ): string {
   if (entries.length === 0) return "";
-  const { showInode, human, useColor, fullTime, verbose, rawStats, isPiped, literal, tzEnv } = options;
+  const { showInode, human, useColor, fullTime, verbose, rawStats, isPiped, literal, tzEnv, schema } =
+    options;
   const includeId = showInode || entries.some((e) => Boolean(e.entityId));
   const includeOwner = true;
-  const extraCols = resolveStatColumns(entries, verbose, rawStats, includeOwner);
+  const extraCols = resolveStatColumns(entries, verbose, rawStats, includeOwner, schema);
   const showHeader = (verbose || extraCols.length > 0) && !isPiped;
 
   const tags = entries.map((e) => formatModeTag(e));
@@ -299,7 +420,9 @@ function formatLongEntries(
   const owners = entries.map((e) => e.owner ?? "-");
   const sizes = entries.map((e) => formatMetricOrSize(e, human));
   const dates = entries.map((e) => formatDate(e.mtime, fullTime, tzEnv));
-  const extraMatrix = extraCols.map((col) => entries.map((e) => formatStatCell(e, col.key, human)));
+  const extraMatrix = extraCols.map((col) =>
+    entries.map((e) => formatStatCell(e, col, human, schema))
+  );
 
   const maxTagWidth = Math.max(showHeader ? 4 : 0, ...tags.map((t) => t.length));
   const maxIdWidth = includeId ? Math.max(showHeader ? 2 : 1, ...ids.map((id) => id.length)) : 0;
@@ -426,7 +549,11 @@ function wildcardToRegex(pattern: string): RegExp {
   return new RegExp(`^${escaped}$`, "i");
 }
 
-function getEntryFieldValue(entry: VFSDirEntry, rawField: string): unknown {
+function getEntryFieldValue(
+  entry: VFSDirEntry,
+  rawField: string,
+  schema: DriverLsSchema
+): unknown {
   const f = rawField.trim().toLowerCase();
   switch (f) {
     case "name":
@@ -446,32 +573,24 @@ function getEntryFieldValue(entry: VFSDirEntry, rawField: string): unknown {
     case "size":
     case "metric":
       return entry.metric?.value ?? entry.size ?? 0;
-    case "plays":
-      return entry.metadata?.plays;
-    case "actions":
-    case "acts":
-      return entry.metadata?.actions;
-    case "votes":
-      return entry.metadata?.votes;
-    case "saves":
-      return entry.metadata?.saves;
-    case "comments":
-    case "cmts":
-      return entry.metadata?.comments;
-    case "rating":
-    case "rate":
-      return entry.metadata?.rating;
     case "tag":
     case "tags":
       return entry.metadata?.tags;
-    case "keys":
-      return entry.metadata?.keys;
-    default:
+    default: {
+      const colSpec = schema.colByToken.get(f);
+      if (colSpec) {
+        return entry.metadata?.[colSpec.key];
+      }
       return entry.metadata?.[rawField.trim()];
+    }
   }
 }
 
-function evalBooleanShorthand(entry: VFSDirEntry, token: string): { matched: boolean; valid: boolean } {
+function evalBooleanShorthand(
+  entry: VFSDirEntry,
+  token: string,
+  schema: DriverLsSchema
+): { matched: boolean; valid: boolean } {
   const f = token.trim().toLowerCase();
   const md = entry.metadata;
   const tag = (entry.modeTag ?? "").trim();
@@ -491,18 +610,9 @@ function evalBooleanShorthand(entry: VFSDirEntry, token: string): { matched: boo
       return { matched: md?.unlisted === true || tag === "d:unl" || tag === "j:unl", valid: true };
     case "json":
       return { matched: isJsonModeTag(entry.modeTag), valid: true };
-    case "scripts":
-    case "usesscripts":
-      return { matched: md?.usesScripts === true, valid: true };
-    case "3p":
-    case "thirdperson":
-      return { matched: md?.thirdPerson === true, valid: true };
     case "pin":
     case "pinned":
       return { matched: md?.pinned === true, valid: true };
-    case "cc":
-    case "charactercreation":
-      return { matched: md?.characterCreation === true, valid: true };
     case "dir":
     case "directory":
       return { matched: entry.type === "directory", valid: true };
@@ -512,15 +622,25 @@ function evalBooleanShorthand(entry: VFSDirEntry, token: string): { matched: boo
     case "symlink":
       return { matched: entry.type === "symlink", valid: true };
     default: {
-      if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(token.trim())) {
+      const badgeSpec = schema.badgeByToken.get(f);
+      if (badgeSpec) {
+        return { matched: md?.[badgeSpec.metadataKey] === true, valid: true };
+      }
+      if (!/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(token.trim())) {
         return { matched: false, valid: false };
+      }
+      if (Array.isArray(md?.flags) && md.flags.some((fl) => String(fl).toLowerCase() === f)) {
+        return { matched: true, valid: true };
       }
       return { matched: Boolean(md?.[token.trim()]), valid: true };
     }
   }
 }
 
-function compileEntryPredicates(rawFilters: string[]): {
+function compileEntryPredicates(
+  rawFilters: string[],
+  schema: DriverLsSchema
+): {
   predicates: Array<(entry: VFSDirEntry) => boolean>;
   error?: string;
 } {
@@ -546,7 +666,7 @@ function compileEntryPredicates(rawFilters: string[]): {
         const normField = field.toLowerCase();
 
         predicates.push((entry) => {
-          const val = getEntryFieldValue(entry, field);
+          const val = getEntryFieldValue(entry, field, schema);
           let pass = false;
 
           if (op === ">" || op === ">=" || op === "<" || op === "<=") {
@@ -619,12 +739,12 @@ function compileEntryPredicates(rawFilters: string[]): {
       const negate = bareMatch[1] === "!";
       const flagToken = bareMatch[2];
       // Validate syntax up-front with dummy entry
-      const check = evalBooleanShorthand({ name: "", type: "file" }, flagToken);
+      const check = evalBooleanShorthand({ name: "", type: "file" }, flagToken, schema);
       if (!check.valid) {
         return { predicates: [], error: `invalid filter token '${clause}'` };
       }
       predicates.push((entry) => {
-        const res = evalBooleanShorthand(entry, flagToken).matched;
+        const res = evalBooleanShorthand(entry, flagToken, schema).matched;
         return negate ? !res : res;
       });
     }
@@ -633,14 +753,12 @@ function compileEntryPredicates(rawFilters: string[]): {
   return { predicates };
 }
 
-const RATING_ORDER: Record<string, number> = {
-  everyone: 1,
-  teen: 2,
-  mature: 3,
-  unrated: 4
-};
-
-function compareSortField(a: VFSDirEntry, b: VFSDirEntry, sortKey: string): { cmp: number; defaultDesc: boolean } {
+function compareSortField(
+  a: VFSDirEntry,
+  b: VFSDirEntry,
+  sortKey: string,
+  schema: DriverLsSchema
+): { cmp: number; defaultDesc: boolean } {
   const k = sortKey.toLowerCase();
   if (k === "name") {
     return { cmp: a.name.localeCompare(b.name), defaultDesc: false };
@@ -664,31 +782,38 @@ function compareSortField(a: VFSDirEntry, b: VFSDirEntry, sortKey: string): { cm
   if (k === "mode" || k === "visibility") {
     return { cmp: formatModeTag(a).localeCompare(formatModeTag(b)), defaultDesc: false };
   }
-  if (k === "rating" || k === "rate") {
-    const ar = String(a.metadata?.rating ?? "").toLowerCase();
-    const br = String(b.metadata?.rating ?? "").toLowerCase();
-    const ao = RATING_ORDER[ar] ?? 99;
-    const bo = RATING_ORDER[br] ?? 99;
-    if (ao !== bo) return { cmp: ao - bo, defaultDesc: false };
-    return { cmp: ar.localeCompare(br), defaultDesc: false };
+
+  const colSpec = schema.colByToken.get(k);
+  if (colSpec?.sortOrder) {
+    const av = String(a.metadata?.[colSpec.key] ?? "").toLowerCase();
+    const bv = String(b.metadata?.[colSpec.key] ?? "").toLowerCase();
+    const ao = colSpec.sortOrder[av] ?? 99;
+    const bo = colSpec.sortOrder[bv] ?? 99;
+    const defaultDesc = Boolean(colSpec.defaultSortDesc);
+    if (ao !== bo) return { cmp: ao - bo, defaultDesc };
+    return { cmp: av.localeCompare(bv), defaultDesc };
   }
 
-  const av = getEntryFieldValue(a, sortKey);
-  const bv = getEntryFieldValue(b, sortKey);
+  const av = getEntryFieldValue(a, sortKey, schema);
+  const bv = getEntryFieldValue(b, sortKey, schema);
   if (typeof av === "number" || typeof bv === "number") {
     const an = typeof av === "number" ? av : -1;
     const bn = typeof bv === "number" ? bv : -1;
-    return { cmp: an - bn, defaultDesc: true };
+    return { cmp: an - bn, defaultDesc: colSpec?.defaultSortDesc ?? true };
   }
 
   const as = Array.isArray(av) ? av.join(",") : String(av ?? "");
   const bs = Array.isArray(bv) ? bv.join(",") : String(bv ?? "");
-  return { cmp: as.toLowerCase().localeCompare(bs.toLowerCase()), defaultDesc: false };
+  return {
+    cmp: as.toLowerCase().localeCompare(bs.toLowerCase()),
+    defaultDesc: colSpec?.defaultSortDesc ?? false
+  };
 }
 
 function sortDirEntries(
   entries: VFSDirEntry[],
-  flags: Record<string, unknown>
+  flags: Record<string, unknown>,
+  schema: DriverLsSchema
 ): VFSDirEntry[] {
   const rawSort = String(flags.sort || "").trim();
   const byTime = Boolean(flags.time);
@@ -719,7 +844,7 @@ function sortDirEntries(
 
   const sorted = [...entries].sort((a, b) => {
     if (sortField) {
-      const { cmp, defaultDesc } = compareSortField(a, b, sortField);
+      const { cmp, defaultDesc } = compareSortField(a, b, sortField, schema);
       if (cmp !== 0) {
         const desc = explicitDir ? explicitDir === "desc" : defaultDesc;
         return desc ? -cmp : cmp;
@@ -743,6 +868,10 @@ async function listTarget(
 ): Promise<string> {
   const { session, signal } = ctx;
   const resolved = resolvePath(session.cwd, targetArg ?? ".", session.env.HOME);
+  const schema = buildDriverLsSchema(
+    session.getDriverForPath(resolved),
+    session.getMountedDrivers()
+  );
   const linkStat = await session.vfs.lstat(resolved, signal);
   let targetStat = linkStat;
   if (linkStat.type === "symlink") {
@@ -812,7 +941,8 @@ async function listTarget(
         rawStats,
         isPiped: ctx.isPiped,
         literal,
-        tzEnv
+        tzEnv,
+        schema
       });
     }
     const quotedName = !ctx.isPiped && !literal ? shellQuoteName(entry.name) : entry.name;
@@ -824,7 +954,7 @@ async function listTarget(
     if (!showAll && e.name.startsWith(".")) return false;
     return predicates.every((fn) => fn(e));
   });
-  const visible = sortDirEntries(filtered, flags);
+  const visible = sortDirEntries(filtered, flags, schema);
 
   const dirOwner = targetStat.owner ?? session.env.USER ?? "-";
   const entries: VFSDirEntry[] =
@@ -851,7 +981,8 @@ async function listTarget(
         rawStats,
         isPiped: ctx.isPiped,
         literal,
-        tzEnv
+        tzEnv,
+        schema
       })
     );
   }
@@ -1176,7 +1307,11 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
       : parsed.flags.filter
         ? [String(parsed.flags.filter)]
         : [];
-    const compiled = compileEntryPredicates(rawFilters);
+    const filterSchema = buildDriverLsSchema(
+      ctx.session.getDriverForPath(ctx.session.cwd),
+      ctx.session.getMountedDrivers()
+    );
+    const compiled = compileEntryPredicates(rawFilters, filterSchema);
     if (compiled.error) {
       ctx.writeErr(`ls: ${compiled.error}\n`);
       return 2;
@@ -2229,7 +2364,7 @@ async function executeCopyCommand(
       return 1;
     }
     const name = parsed.operands[0];
-    let spec: CommandManualSpec | null = name in COMMAND_SPECS ? COMMAND_SPECS[name] : null;
+    let spec: CommandManualSpec | null = ctx.session.getManualTopic(name);
 
     if (!spec) {
       try {
@@ -2899,13 +3034,21 @@ async function executeCopyCommand(
   map.set(".", sourceHandler);
 
   map.set("help", async (_args, ctx) => {
+    const rootDriver = ctx.session.getDriverForPath("/");
+    const scopes: Record<string, string> = {
+      "/bin": "Builtin command executables & manuals",
+      "/etc": "Persistent defaults (/etc/bashrc, /etc/motd)",
+      "/home/<user> (~)": "User workspace, profile, settings, and ~/.bashrc",
+      "/local": "Host disk (CLI) or browser filesystem staging",
+      "/search": "Public catalog & discovery queries",
+      ...(rootDriver?.scopeDescriptions ?? {})
+    };
+    const scopeLines = Object.entries(scopes).map(
+      ([scopePath, desc]) => `  ${scopePath.padEnd(25, " ")}${desc}`
+    );
     const lines = [
       "Schemanix VFS Scopes:",
-      "  /bin                     Builtin command executables & manuals",
-      "  /etc                     Persistent defaults (/etc/bashrc, /etc/motd)",
-      "  /home/<user> (~)         User adventures, scenarios, creators, and ~/.bashrc",
-      "  /local                   Host disk (CLI) or browser filesystem staging",
-      "  /search                  Global public scenario catalog (popular, trending, query)",
+      ...scopeLines,
       "",
       "Navigation & Listing:",
       "  pwd                      Print current working directory",

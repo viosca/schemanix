@@ -13,7 +13,9 @@ import {
   createCliSession,
   createDefaultProgressReporter,
   normalizeMountTarget,
+  registerCliDriver,
   runCli,
+  unregisterCliDriver,
   type SpawnedMountProcess
 } from "@schemanix/cli";
 
@@ -295,5 +297,95 @@ describe("@schemanix/cli", () => {
     expect(spawnedArgs).toContain("writes");
     expect(spawnedArgs).toContain("T:");
     expect(killedWith).toBe("SIGINT");
+  });
+
+  it("supports pluggable CLI Driver Registry (--driver / --site), anonymous home resolution, and --records-as", async () => {
+    const anonDriver = {
+      id: "testwiki",
+      name: "Test Wiki Driver",
+      capabilities: { readOnly: true },
+      async resolveHomeDirectory() {
+        return null;
+      },
+      async stat(p: string) {
+        if (p === "/") return { type: "directory" as const, size: 0, mtime: new Date(0), modeTag: "d:dir" };
+        if (p === "/site") return { type: "file" as const, size: 12, mtime: new Date(0), modeTag: "j:ro" };
+        throw new Error(`ENOENT: ${p}`);
+      },
+      async lstat(p: string) {
+        return this.stat(p);
+      },
+      async readdir(p: string) {
+        if (p === "/") return [{ name: "site", type: "file" as const, size: 12, modeTag: "j:ro" }];
+        throw new Error(`ENOTDIR: ${p}`);
+      },
+      async readFile(p: string) {
+        if (p === "/site") return '{"ok":true}\n';
+        throw new Error(`ENOENT: ${p}`);
+      },
+      async writeFile() {
+        throw new Error("EROFS");
+      },
+      async rename() {
+        throw new Error("EROFS");
+      },
+      async unlink() {
+        throw new Error("EROFS");
+      },
+      async mkdir() {
+        throw new Error("EROFS");
+      },
+      async rmdir() {
+        throw new Error("EROFS");
+      },
+      async symlink() {
+        throw new Error("EROFS");
+      },
+      async readlink() {
+        throw new Error("EINVAL");
+      }
+    };
+
+    registerCliDriver({
+      id: "testwiki",
+      aliases: ["tw"],
+      description: "Test wiki driver",
+      matchesSite: (site) => site === "test-wikipedia",
+      createDriver: () => anonDriver
+    });
+
+    try {
+      const byDriver = await runCli(["--driver", "tw", "--no-local", "-c", "pwd && cat /site"], {
+        writeOut: () => undefined,
+        writeErr: () => undefined
+      });
+      expect(byDriver.exitCode).toBe(0);
+      expect(byDriver.stdout).toContain("/\n");
+      expect(byDriver.stdout).toContain('{"ok":true}');
+
+      const bySite = await runCli(["--site", "test-wikipedia", "--no-local", "-c", "ls /"], {
+        writeOut: () => undefined,
+        writeErr: () => undefined
+      });
+      expect(bySite.exitCode).toBe(0);
+      expect(bySite.stdout).toContain("site");
+
+      const unknownDriver = await runCli(["--driver", "does-not-exist", "-c", "pwd"], {
+        writeOut: () => undefined,
+        writeErr: () => undefined
+      });
+      expect(unknownDriver.exitCode).toBe(2);
+      expect(unknownDriver.stderr).toContain("Unknown Schemanix CLI driver 'does-not-exist'");
+
+      const badRecordsAs = await runCli(["serve", "--records-as", "invalid"], {
+        session: createCliSession({ driver: anonDriver, mountLocal: false, color: false }),
+        writeOut: () => undefined,
+        writeErr: () => undefined
+      });
+      expect(badRecordsAs.exitCode).toBe(2);
+      expect(badRecordsAs.stderr).toContain("Invalid --records-as value");
+    } finally {
+      unregisterCliDriver("testwiki");
+    }
   });
 });

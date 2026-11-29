@@ -127,6 +127,36 @@ export interface VFSDirEntry {
   target?: string;
 }
 
+export interface DriverHomeResolution {
+  username: string;
+  homePath: string;
+}
+
+export interface DriverStatColumnSpec {
+  key: string;
+  aliases?: ReadonlyArray<string>;
+  header: string;
+  align?: "left" | "right";
+  unit?: string;
+  sortOrder?: Readonly<Record<string, number>>;
+  defaultSortDesc?: boolean;
+}
+
+export interface DriverFlagBadgeSpec {
+  metadataKey: string;
+  badge: string;
+  aliases?: ReadonlyArray<string>;
+}
+
+export interface DriverManualTopicSpec {
+  name: string;
+  summary: string;
+  synopsis: string | string[];
+  options?: Array<{ flags: string; description: string }>;
+  notes?: string[];
+  examples?: string[];
+}
+
 /**
  * Standard async POSIX-like VFS syscall contract implemented by kernel and drivers.
  */
@@ -144,6 +174,8 @@ export interface SchemanixFileSystem {
   readlink(linkPath: string, signal?: AbortSignal): Promise<string>;
   invalidatePath?(path: string): void;
   resolveEntity?(id: string, signal?: AbortSignal): Promise<string | null>;
+  resolveHomeDirectory?(signal?: AbortSignal): Promise<DriverHomeResolution | null>;
+  completePath?(dirPath: string, prefix: string, signal?: AbortSignal): Promise<string[] | null>;
 }
 
 export interface DriverCapabilities {
@@ -158,6 +190,10 @@ export interface SchemanixDriver extends SchemanixFileSystem {
   readonly id: string;
   readonly name: string;
   readonly capabilities: DriverCapabilities;
+  readonly statColumns?: ReadonlyArray<DriverStatColumnSpec>;
+  readonly flagBadges?: ReadonlyArray<DriverFlagBadgeSpec>;
+  readonly manualTopics?: ReadonlyArray<DriverManualTopicSpec>;
+  readonly scopeDescriptions?: Readonly<Record<string, string>>;
 }
 
 export interface HttpTransport {

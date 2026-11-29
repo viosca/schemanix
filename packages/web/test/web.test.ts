@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { SchemanixVFS } from "@schemanix/core";
 import { ShellSession } from "@schemanix/shell";
+import * as SchemanixWebCore from "@schemanix/web";
 import {
   BrowserLocalFsDriver,
   DEFAULT_TOGGLE_HOTKEY,
@@ -8,16 +9,24 @@ import {
   XtermReadlineController,
   buildScopedSchemanixCss,
   computeUnifiedDiffLines,
-  createBrowserAidAuth,
-  createWebSchemanixApp,
+  createWebSchemanixHost,
   matchesHotkey,
-  parseAidUrlContext,
   resolveWebConfig,
   type FileSystemDirectoryHandleLike,
   type FileSystemFileHandleLike,
   type FileSystemHandleLike,
   type TerminalLike
 } from "@schemanix/web";
+import {
+  createBrowserAidAuth,
+  createWebSchemanixApp,
+  parseAidUrlContext
+} from "@schemanix/web/aid";
+import {
+  createMediaWikiWebApp,
+  detectMediaWikiSite,
+  parseMediaWikiPageFromUrl
+} from "@schemanix/web/mediawiki";
 
 function createMockDirectoryHandle(
   name: string,
@@ -545,5 +554,65 @@ describe("@schemanix/web", () => {
     const css = buildScopedSchemanixCss();
     expect(css).toContain(".schemanix-modal-root .schemanix-editor-diff");
     expect(css).toContain(".schemanix-modal-root .schemanix-diff-add");
+  });
+
+  it("keeps @schemanix/web core decoupled from AI Dungeon and supports generic host + MediaWiki adapter", async () => {
+    expect("createWebSchemanixApp" in SchemanixWebCore).toBe(false);
+    expect("createBrowserAidAuth" in SchemanixWebCore).toBe(false);
+    expect("parseAidUrlContext" in SchemanixWebCore).toBe(false);
+
+    // Generic host mounts any driver cleanly (including anonymous resolveHomeDirectory -> null)
+    const genericDriver = new BrowserLocalFsDriver();
+    await genericDriver.writeFile("/welcome.txt", "hello-multi-site\n");
+    const host = createWebSchemanixHost({
+      driver: genericDriver,
+      initialBadge: "custom-site"
+    });
+    expect((await host.session.execute("cat /welcome.txt")).stdout).toBe("hello-multi-site\n");
+    host.dispose();
+
+    // MediaWiki URL parsing & site adapter detection
+    expect(parseMediaWikiPageFromUrl("https://en.wikipedia.org/wiki/Alan_Turing")).toBe("Alan Turing");
+    expect(parseMediaWikiPageFromUrl("/w/index.php?title=Ada_Lovelace&action=edit")).toBe("Ada Lovelace");
+
+    const fakeWikiWindow = {
+      location: {
+        origin: "https://en.wikipedia.org",
+        hostname: "en.wikipedia.org",
+        pathname: "/wiki/Alan_Turing",
+        search: ""
+      },
+      mw: {
+        config: {
+          get: (key: string) =>
+            ({
+              wgSiteName: "Wikipedia",
+              wgScriptPath: "/w",
+              wgArticlePath: "/wiki/$1",
+              wgPageName: "Alan_Turing"
+            })[key]
+        }
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      history: {
+        pushState: () => {},
+        replaceState: () => {}
+      }
+    } as unknown as Parameters<typeof createMediaWikiWebApp>[0]["windowObj"];
+
+    const detected = detectMediaWikiSite(fakeWikiWindow);
+    expect(detected).toMatchObject({
+      detected: true,
+      siteName: "Wikipedia",
+      apiEndpoint: "https://en.wikipedia.org/w/api.php",
+      activePage: "Alan Turing"
+    });
+
+    const wikiApp = createMediaWikiWebApp({ windowObj: fakeWikiWindow });
+    const siteJson = await wikiApp.session.execute("json -r .siteName /site");
+    expect(siteJson.exitCode).toBe(0);
+    expect(siteJson.stdout.trim()).toBe("Wikipedia");
+    wikiApp.dispose();
   });
 });

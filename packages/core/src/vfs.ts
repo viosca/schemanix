@@ -4,6 +4,7 @@ import { TokenBucketLimiter } from "./throttler.js";
 import {
   VFSError,
   isJsonModeTag,
+  type DriverHomeResolution,
   type SchemanixDriver,
   type SchemanixFileSystem,
   type VFSDirEntry,
@@ -267,6 +268,10 @@ export class SchemanixVFS implements SchemanixFileSystem {
 
   getMounts(): ReadonlyArray<VFSMount> {
     return [...this.mounts];
+  }
+
+  getDriverForPath(path: string): SchemanixDriver | null {
+    return this.matchMount(path)?.driver ?? null;
   }
 
   private resolveCachedSymlinkPrefix(virtualPath: string): string | null {
@@ -1201,5 +1206,39 @@ export class SchemanixVFS implements SchemanixFileSystem {
       }
     }
     return null;
+  }
+
+  async resolveHomeDirectory(signal?: AbortSignal): Promise<DriverHomeResolution | null> {
+    const ordered: VFSMount[] = [];
+    const rootMount = this.mounts.find((m) => m.mountPoint === "/");
+    if (rootMount) ordered.push(rootMount);
+    for (const m of this.mounts) {
+      if (m !== rootMount) ordered.push(m);
+    }
+
+    for (const m of ordered) {
+      if (typeof m.driver.resolveHomeDirectory !== "function") continue;
+      const res = await m.driver.resolveHomeDirectory(signal);
+      if (!res) return null;
+      const homePath =
+        m.mountPoint === "/" || res.homePath.startsWith(m.mountPoint)
+          ? normalizePath(res.homePath)
+          : joinPath(m.mountPoint, res.homePath);
+      return { username: res.username, homePath };
+    }
+    return null;
+  }
+
+  async completePath(
+    dirPath: string,
+    prefix: string,
+    signal?: AbortSignal
+  ): Promise<string[] | null> {
+    const norm = normalizePath(dirPath);
+    const resolved = await this.resolveDriverTarget(norm, true, signal);
+    if (!resolved.mount || typeof resolved.mount.driver.completePath !== "function") {
+      return null;
+    }
+    return resolved.mount.driver.completePath(resolved.mount.subPath, prefix, signal);
   }
 }

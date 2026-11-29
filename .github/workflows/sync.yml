@@ -57,7 +57,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add dist/schemanix.user.js
+          git add dist/schemanix.user.js dist/schemanix-mediawiki.user.js
           if [ "${{ github.event.inputs.update_submodules }}" = "true" ]; then
             git add submodules/aid-connector submodules/aid-getopt
           fi

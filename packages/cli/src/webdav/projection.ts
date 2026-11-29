@@ -1,6 +1,5 @@
 import {
   VFSError,
-  basename,
   isJsonModeTag,
   joinPath,
   type SchemanixFileSystem,
@@ -10,11 +9,13 @@ import {
 import { decodeWinSegment, encodeHrefPath, encodeWinSegment } from "./codec.js";
 import { hasOsProbeSegment, isTempSaveFilename } from "./shield.js";
 
-export type CardsProjectionMode = "files" | "dirs";
+export type RecordsProjectionMode = "files" | "dirs";
+export type CardsProjectionMode = RecordsProjectionMode;
 export type JsonProjectionMode = "files" | "dirs";
 
 export interface WebDavProjectionOptions {
   osExtensions?: boolean;
+  recordsAs?: RecordsProjectionMode;
   cardsAs?: CardsProjectionMode;
   jsonAs?: JsonProjectionMode;
   showFields?: boolean;
@@ -22,6 +23,7 @@ export interface WebDavProjectionOptions {
 
 export interface NormalizedProjectionOptions {
   osExtensions: boolean;
+  recordsAs: RecordsProjectionMode;
   cardsAs: CardsProjectionMode;
   jsonAs: JsonProjectionMode;
   showFields: boolean;
@@ -30,9 +32,12 @@ export interface NormalizedProjectionOptions {
 export function normalizeProjectionOptions(
   opts: WebDavProjectionOptions = {}
 ): NormalizedProjectionOptions {
+  const recordsMode: RecordsProjectionMode =
+    (opts.recordsAs ?? opts.cardsAs) === "dirs" ? "dirs" : "files";
   return {
     osExtensions: opts.osExtensions ?? true,
-    cardsAs: opts.cardsAs === "dirs" ? "dirs" : "files",
+    recordsAs: recordsMode,
+    cardsAs: recordsMode,
     jsonAs: opts.jsonAs === "dirs" ? "dirs" : "files",
     showFields: Boolean(opts.showFields)
   };
@@ -128,17 +133,13 @@ export function determineSyntheticExtension(
   return "";
 }
 
-function isExpandableCardRecord(
+function isExpandableRecord(
   stat: Pick<VFSStat, "type" | "modeTag" | "metadata">,
-  parentVfsPath: string,
-  cardsAs: CardsProjectionMode
+  recordsAs: RecordsProjectionMode
 ): boolean {
-  if (cardsAs !== "dirs" || stat.type !== "file") return false;
+  if (recordsAs !== "dirs" || stat.type !== "file") return false;
   if (!isJsonModeTag(stat.modeTag)) return false;
-  if (stat.metadata && ("keys" in stat.metadata || stat.metadata.kind === "record")) {
-    return true;
-  }
-  return basename(parentVfsPath) === "storyCards";
+  return stat.metadata?.kind === "record";
 }
 
 function entryToStat(entry: VFSDirEntry): VFSStat {
@@ -169,7 +170,8 @@ function projectNode(
     (stat.type === "file" &&
       isJsonModeTag(stat.modeTag) &&
       (opts.jsonAs === "dirs" || viaFieldsView || insideJsonDoc)) ||
-    isExpandableCardRecord(stat, parentVfsPath, opts.cardsAs);
+    isExpandableRecord(stat, opts.recordsAs);
+  void parentVfsPath;
 
   if (expandAsDir) {
     return {

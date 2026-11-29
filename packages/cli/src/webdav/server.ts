@@ -26,7 +26,8 @@ import {
   resolveOsPath,
   type CardsProjectionMode,
   type JsonProjectionMode,
-  type NormalizedProjectionOptions
+  type NormalizedProjectionOptions,
+  type RecordsProjectionMode
 } from "./projection.js";
 import { StagingBuffer, hasOsProbeSegment, isTempSaveFilename } from "./shield.js";
 import {
@@ -49,6 +50,7 @@ export interface SchemanixWebDavServerOptions {
   host?: string;
   readOnly?: boolean;
   osExtensions?: boolean;
+  recordsAs?: RecordsProjectionMode;
   cardsAs?: CardsProjectionMode;
   jsonAs?: JsonProjectionMode;
   showFields?: boolean;
@@ -193,6 +195,7 @@ export class SchemanixWebDavServer {
     this.readOnly = Boolean(options.readOnly);
     this.projection = normalizeProjectionOptions({
       osExtensions: options.osExtensions,
+      recordsAs: options.recordsAs,
       cardsAs: options.cardsAs,
       jsonAs: options.jsonAs,
       showFields: options.showFields

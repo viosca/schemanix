@@ -198,17 +198,17 @@ Just as `AidDriver` hard-blocks accidental `publishScenario`, `MediaWikiDriver` 
 ### Phase 0: Multi-Platform Kernel, CLI, Web & Shell Decoupling
 *Prerequisite cleanups from [PLATFORM-INDEPENDENCE-AUDIT.md](PLATFORM-INDEPENDENCE-AUDIT.md) so `@schemanix/driver-mediawiki` plugs in with zero hacks.*
 
-- [ ] **Milestone 0.1 (`@schemanix/core`):**
+- [x] **Milestone 0.1 (`@schemanix/core`):**
   - Add optional `resolveHomeDirectory?(signal?: AbortSignal): Promise<{ username: string; homePath: string } | null>`, `completePath?(dirPath: string, prefix: string, signal?: AbortSignal): Promise<string[] | null>`, and `statColumns?: DriverStatColumnSpec[]` to `SchemanixDriver`.
   - Make `FetchGraphQLTransport`'s `x-gql-operation-name` header configurable (`operationNameHeader?: string | false`, defaulting to `"x-gql-operation-name"` in `AidDriver` so existing callers don't break, or `false` on generic instances).
   - Add lightweight `FetchHttpTransport` with configurable default headers (`User-Agent` / `Api-User-Agent`), optional cookie-jar/auth callback, and `AbortSignal` propagation.
-- [ ] **Milestone 0.2 (`@schemanix/shell`):**
+- [x] **Milestone 0.2 (`@schemanix/shell`):**
   - Refactor `ls` column definitions (`builtins.ts`) so `AidDriver` supplies its own column/badge specs (`plays`, `actions`, `votes`, `saves`, `comments`, `+scr`, `3p`, `cc`) while `@schemanix/shell` retains universal columns (`owner`, `type`, `tags`, `flags`, `pin`, `pub`/`prv`/`unl`) + dynamic `entry.metadata` discovery for `ls -v`.
   - Make `help` scope summary and `/bin` `COMMAND_SPECS` examples domain-neutral; support driver-contributed `man <driver-id>` topic specs.
-- [ ] **Milestone 0.3 (`@schemanix/cli`):**
+- [x] **Milestone 0.3 (`@schemanix/cli`):**
   - Extract a clean CLI **Driver Registry** supporting `--driver <aid|mediawiki>` and `--site <preset|url>` (defaulting to `aid` when `AID_TOKEN` / no `--site` is passed so all existing `snx` commands stay 100% backward-compatible).
   - Stamp `metadata.kind = "record"` in `AidDriver` story cards and add `--records-as` (keeping `--cards-as` as alias) in `webdav/projection.ts`, removing the `"storyCards"` path-name check.
-- [ ] **Milestone 0.4 (`@schemanix/web`):**
+- [x] **Milestone 0.4 (`@schemanix/web`):**
   - Extract generic `createWebSchemanixHost()` (`modal` + `readline` + `BrowserLocalFsDriver` + `ShellSession`) from `aid-bridge.ts`.
   - Decouple `@schemanix/web` core exports from `@schemanix/driver-aid` and `aid-connector`, moving site-specific wiring into isolated site adapters (`aid-bridge.ts` for AI Dungeon, `mediawiki-bridge.ts` for MediaWiki).
   - Keep `dist/schemanix.user.js` dedicated to AI Dungeon (preserving existing `@downloadURL`/`@updateURL` compatibility) and build a separate `dist/schemanix-mediawiki.user.js` bundle for Wikipedia / MediaWiki sites.

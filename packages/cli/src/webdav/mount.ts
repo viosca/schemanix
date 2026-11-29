@@ -1,6 +1,10 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import type { SchemanixFileSystem } from "@schemanix/core";
-import type { CardsProjectionMode, JsonProjectionMode } from "./projection.js";
+import type {
+  CardsProjectionMode,
+  JsonProjectionMode,
+  RecordsProjectionMode
+} from "./projection.js";
 import { SchemanixWebDavServer } from "./server.js";
 
 export interface RcloneDetectionResult {
@@ -25,6 +29,7 @@ export interface MountWithRcloneOptions {
   port?: number;
   readOnly?: boolean;
   osExtensions?: boolean;
+  recordsAs?: RecordsProjectionMode;
   cardsAs?: CardsProjectionMode;
   jsonAs?: JsonProjectionMode;
   showFields?: boolean;
@@ -180,6 +185,7 @@ export async function mountWithRclone(options: MountWithRcloneOptions): Promise<
     port: requestedPort,
     readOnly: options.readOnly,
     osExtensions: options.osExtensions,
+    recordsAs: options.recordsAs,
     cardsAs: options.cardsAs,
     jsonAs: options.jsonAs,
     showFields: options.showFields
@@ -195,6 +201,7 @@ export async function mountWithRclone(options: MountWithRcloneOptions): Promise<
         port: 0,
         readOnly: options.readOnly,
         osExtensions: options.osExtensions,
+        recordsAs: options.recordsAs,
         cardsAs: options.cardsAs,
         jsonAs: options.jsonAs,
         showFields: options.showFields

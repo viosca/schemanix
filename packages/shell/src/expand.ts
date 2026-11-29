@@ -84,7 +84,7 @@ async function expandWordParts(
 
   const segments = word.segments;
 
-  // Handle `~'Lionhearted Ricky'` and `~"Lionhearted Ricky"/scenarios`:
+  // Handle `~'Ada Lovelace'` and `~"Ada Lovelace"/projects`:
   // unbash parses the leading `~` as Literal("~") followed by a quoted username segment.
   if (isQuotedTildePrefix(segments)) {
     const tailSegments = segments.slice(1);

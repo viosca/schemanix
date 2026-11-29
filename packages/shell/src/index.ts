@@ -180,7 +180,7 @@ function mapWord(word: Word): ShellWord {
 
 /**
  * Formats a filename using GNU shell-escape style quoting when it contains spaces,
- * shell metacharacters, or control characters (e.g. `'She Chose You?!'`,
+ * shell metacharacters, or control characters (e.g. `'Hello World?!'`,
  * `'Configure '$'\n''System Modules'`).
  */
 export function shellQuoteName(name: string): string {
