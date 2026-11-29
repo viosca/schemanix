@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Schemanix Terminal for AI Dungeon (Local Dev)
-// @version      0.6.0-dev
+// @version      0.6.1-dev
 // @description  Local-dev Tampermonkey loader that pulls packages/web/dist/schemanix.user.js directly from your local git checkout via file://
 // @author       Randy Viosca
 // @match        https://aidungeon.com/*

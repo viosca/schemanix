@@ -1,6 +1,6 @@
 {
   "name": "@schemanix/web",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Xterm.js browser terminal UI and floating modal host for Schemanix",
   "type": "module",
   "main": "./dist/index.js",

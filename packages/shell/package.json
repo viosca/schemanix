@@ -1,6 +1,6 @@
 {
   "name": "@schemanix/shell",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Pluggable POSIX shell interpreter, IR adapters, globbing, and option parsing for Schemanix",
   "type": "module",
   "main": "./dist/index.js",
