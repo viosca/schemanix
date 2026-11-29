@@ -208,6 +208,7 @@ export class ShellSession {
     }
 
     this.syncHomeRcMount();
+    this.bindDriverEnvs();
   }
 
   private syncHomeRcMount(): void {
@@ -518,6 +519,14 @@ export class ShellSession {
       this.env.OLDPWD = nextHome;
     }
     this.syncHomeRcMount();
+    this.bindDriverEnvs();
+  }
+
+  private bindDriverEnvs(): void {
+    const getter = (key: string): string | undefined => this.env[key];
+    for (const driver of this.getMountedDrivers()) {
+      driver.bindEnv?.(getter);
+    }
   }
 
   formatPromptPath(): string {

@@ -270,7 +270,7 @@ Just as `AidDriver` hard-blocks accidental `publishScenario`, `MediaWikiDriver` 
 - [x] **Milestone 4.1: Auth Transports (Browser Cookies, OAuth2 Bearer & CLI `BotPassword`)**
   - Implement OAuth2 bearer header (`MW_OAUTH_TOKEN`), CLI `BotPassword` login flow (`meta=tokens&type=login` ➔ `action=login` with in-memory session cookie jar), and browser same-origin cookie session mode.
   - Implement `resolveHomeDirectory()` returning `/home/<WikiUsername>` when authenticated (or `null` when anonymous).
-- [ ] **Milestone 4.2: Mutations (`writeFile`, `mkdir`/`touch` Subpages, `rename`, Watchlist `symlink`/`unlink`)**
+- [x] **Milestone 4.2: Mutations (`writeFile`, `mkdir`/`touch` Subpages, `rename`, Watchlist `symlink`/`unlink`)**
   - Enforce **Rule 7 Public Namespace Guard** (`EROFS` outside `/home/<me>/*` unless `--allow-public-edit` is set).
   - Implement `writeFile` on `source` and `sections/<NN Heading>` via `meta=tokens&type=csrf` + `action=edit` with `baserevid` conflict detection and `$SNX_EDIT_SUMMARY`.
   - Implement creating new subpages under `~/sandbox` or `~/subpages/<Name>` via `writeFile` / `touch`.

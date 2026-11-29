@@ -14,6 +14,7 @@ export interface CliDriverFactoryContext {
   activeAdventureShortId?: string;
   /** Active page/title binding for drivers that support it (e.g. `/pages/active`). */
   page?: string;
+  allowPublicEdit?: boolean;
   env: NodeJS.ProcessEnv;
 }
 
@@ -34,6 +35,7 @@ export interface ResolveCliDriverOptions {
   token?: string;
   activeAdventureShortId?: string;
   page?: string;
+  allowPublicEdit?: boolean;
   env?: NodeJS.ProcessEnv;
   configPath?: string;
 }
@@ -163,6 +165,7 @@ export function resolveCliDriver(options: ResolveCliDriverOptions = {}): {
     activeAdventureShortId:
       options.activeAdventureShortId || env.AID_DEFAULT_ADVENTURE_ID || undefined,
     page: options.page?.trim() || env.SNX_PAGE?.trim() || undefined,
+    allowPublicEdit: options.allowPublicEdit,
     env
   });
 
@@ -210,6 +213,8 @@ registerCliDriver({
       site: ctx.site,
       endpoint: ctx.endpoint,
       activePage: ctx.page,
+      allowPublicEdit: ctx.allowPublicEdit,
+      getEnv: (key) => ctx.env[key],
       oauthToken: ctx.token || ctx.env.MW_OAUTH_TOKEN?.trim() || undefined,
       username: ctx.env.MW_USERNAME?.trim() || undefined,
       password: ctx.env.MW_PASSWORD?.trim() || undefined

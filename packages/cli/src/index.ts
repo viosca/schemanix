@@ -45,6 +45,7 @@ export interface CreateCliSessionOptions {
   endpoint?: string;
   activeAdventureShortId?: string;
   page?: string;
+  allowPublicEdit?: boolean;
   localDir?: string;
   mountLocal?: boolean;
   color?: boolean;
@@ -129,7 +130,8 @@ export function createCliSession(options: CreateCliSessionOptions = {}): ShellSe
           endpoint: options.endpoint,
           token: options.token,
           activeAdventureShortId: options.activeAdventureShortId,
-          page: options.page
+          page: options.page,
+          allowPublicEdit: options.allowPublicEdit
         }).driver;
 
   const vfs = new SchemanixVFS();
@@ -170,6 +172,7 @@ function getHelpText(): string {
     "      --site <preset|url> Target site preset or URL (e.g. wikipedia, aid)",
     "  -a, --adventure <id>    Override active adventure shortId (aid driver)",
     "      --page <title>      Bind /pages/active to a wiki page (mediawiki driver)",
+    "      --allow-public-edit Unlock edits outside ~/sandbox (mediawiki driver)",
     "  -l, --local <dir>       Mount host directory at /local (default: cwd)",
     "      --no-local          Disable /local host directory mount",
     "      --endpoint <url>    Custom API/GraphQL endpoint",
@@ -197,6 +200,7 @@ function getServeHelpText(): string {
     "      --site <preset|url> Target site preset or URL",
     "  -a, --adventure <id>    Override active adventure shortId (aid driver)",
     "      --page <title>      Bind /pages/active to a wiki page (mediawiki driver)",
+    "      --allow-public-edit Unlock edits outside ~/sandbox (mediawiki driver)",
     "  -l, --local <dir>       Mount host directory at /local (default: cwd)",
     "      --no-local          Disable /local host directory mount",
     "      --endpoint <url>    Custom API/GraphQL endpoint",
@@ -224,6 +228,7 @@ function getMountHelpText(): string {
     "      --site <preset|url> Target site preset or URL",
     "  -a, --adventure <id>    Override active adventure shortId (aid driver)",
     "      --page <title>      Bind /pages/active to a wiki page (mediawiki driver)",
+    "      --allow-public-edit Unlock edits outside ~/sandbox (mediawiki driver)",
     "  -l, --local <dir>       Mount host directory at /local (default: cwd)",
     "      --no-local          Disable /local host directory mount",
     "      --endpoint <url>    Custom API/GraphQL endpoint",
@@ -338,6 +343,7 @@ function parseWebDavSubcommandFlags(argv: string[], extraSpec: Record<string, un
     "site=s": "",
     "adventure|a=s": "",
     "page=s": "",
+    "allow-public-edit": false,
     "local|l=s": "",
     "no-local": false,
     "endpoint=s": "",
@@ -441,6 +447,7 @@ async function initSubcommandSession(
       endpoint: (parsed.flags.endpoint as string) || undefined,
       activeAdventureShortId: (parsed.flags.adventure as string) || undefined,
       page: (parsed.flags.page as string) || undefined,
+      allowPublicEdit: Boolean(parsed.flags["allow-public-edit"]),
       localDir: (parsed.flags.local as string) || undefined,
       mountLocal: !parsed.flags["no-local"],
       color: false
@@ -619,6 +626,7 @@ export async function runCli(
     "site=s": "",
     "adventure|a=s": "",
     "page=s": "",
+    "allow-public-edit": false,
     "local|l=s": "",
     "no-local": false,
     "endpoint=s": "",
@@ -659,6 +667,7 @@ export async function runCli(
         endpoint: (parsed.flags.endpoint as string) || undefined,
         activeAdventureShortId: (parsed.flags.adventure as string) || undefined,
         page: (parsed.flags.page as string) || undefined,
+        allowPublicEdit: Boolean(parsed.flags["allow-public-edit"]),
         localDir: (parsed.flags.local as string) || undefined,
         mountLocal: !parsed.flags["no-local"],
         color: useColor

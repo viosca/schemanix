@@ -1795,3 +1795,389 @@ describe("@schemanix/driver-mediawiki (Milestone 4.1 — Auth Transports & resol
     expect(await driver.resolveHomeDirectory()).toBeNull();
   });
 });
+
+describe("@schemanix/driver-mediawiki (Milestone 4.2 — Safe Mutations, Sandbox, Move & Watchlist)", () => {
+  it("enforces Rule 7 guard, edits ~/sandbox & subpages, refreshes badtoken, detects baserevid EEXIST, moves, and manages ~/watchlist", async () => {
+    const pages: Record<
+      string,
+      {
+        pageid: number;
+        ns: number;
+        title: string;
+        revid: number;
+        content: string;
+        sections?: Array<{ index: number; line: string; wikitext: string }>;
+        protection?: Array<{ type: string; level: string }>;
+      }
+    > = {
+      "Alan Turing": {
+        pageid: 1208,
+        ns: 0,
+        title: "Alan Turing",
+        revid: 100,
+        content: "'''Alan Turing'''\n== Early life ==\nBorn in London.",
+        sections: [{ index: 1, line: "Early life", wikitext: "== Early life ==\nBorn in London." }]
+      },
+      Earth: {
+        pageid: 9228,
+        ns: 0,
+        title: "Earth",
+        revid: 200,
+        content: "'''Earth'''",
+        protection: [{ type: "edit", level: "sysop" }]
+      },
+      "User:OtherUser": {
+        pageid: 555,
+        ns: 2,
+        title: "User:OtherUser",
+        revid: 50,
+        content: "Other user page."
+      }
+    };
+
+    const watchlist = new Set<string>(["Earth"]);
+    let csrfCounter = 1;
+    let simulateBadTokenOnce = false;
+    let simulateConflictOnce = false;
+    const editCalls: Array<{ title: string; text: string; summary?: string; section?: string; baserevid?: string; maxlag?: string; token?: string }> = [];
+    const moveCalls: Array<{ from: string; to: string; reason?: string }> = [];
+    const watchCalls: Array<{ title: string; unwatch: boolean }> = [];
+    let nextPageId = 3000;
+
+    const client = new MediaWikiClient({
+      site: "wikipedia",
+      oauthToken: "oauth-write-tok",
+      disableRateLimiting: true,
+      fetchImpl: async (input, init) => {
+        const u = new URL(String(input));
+        const body = typeof init?.body === "string" ? new URLSearchParams(init.body) : null;
+        const action = body?.get("action") ?? u.searchParams.get("action");
+        const meta = u.searchParams.get("meta");
+        const list = u.searchParams.get("list");
+        const prop = u.searchParams.get("prop");
+
+        if (meta === "siteinfo") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                general: { sitename: "Wikipedia", dbname: "enwiki", lang: "en", articlepath: "/wiki/$1" },
+                namespaces: {
+                  "0": { id: 0, name: "", content: true, subpages: false },
+                  "2": { id: 2, name: "User", canonical: "User", content: false, subpages: true },
+                  "3": { id: 3, name: "User talk", canonical: "User talk", content: false, subpages: true }
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (meta === "userinfo") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                userinfo: {
+                  id: 42,
+                  name: "Viosca",
+                  editcount: 10,
+                  groups: ["*", "user", "autoconfirmed"],
+                  rights: ["read", "edit", "move"]
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (meta === "tokens") {
+          const type = u.searchParams.get("type");
+          const tok = `${type}-tok-${csrfCounter++}+\\`;
+          return new Response(
+            JSON.stringify({
+              query: {
+                tokens: type === "watch" ? { watchtoken: tok } : { csrftoken: tok }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (list === "users|usercontribs") {
+          const target = u.searchParams.get("ususers") ?? "";
+          return new Response(
+            JSON.stringify({
+              query: {
+                users: [{ userid: target === "Viosca" ? 42 : 55, name: target, editcount: 10, groups: ["*", "user"] }],
+                usercontribs: []
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (list === "allpages") {
+          const pfx = u.searchParams.get("apprefix") ?? "";
+          const matches = Object.values(pages)
+            .filter((p) => p.ns === 2 && p.title.startsWith(`User:${pfx}`))
+            .map((p) => ({ pageid: p.pageid, ns: p.ns, title: p.title }));
+          return new Response(JSON.stringify({ query: { allpages: matches } }), { status: 200 });
+        }
+
+        if (list === "watchlistraw") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                watchlistraw: Array.from(watchlist).map((title) => ({
+                  ns: pages[title]?.ns ?? 0,
+                  title,
+                  changed: "2026-11-28T00:00:00Z"
+                }))
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (action === "query" && u.searchParams.has("titles")) {
+          const title = u.searchParams.get("titles")!;
+          const rec = pages[title];
+          if (!rec) {
+            return new Response(JSON.stringify({ query: { pages: [{ ns: 0, title, missing: true }] } }), { status: 200 });
+          }
+          if (prop === "revisions") {
+            return new Response(
+              JSON.stringify({
+                query: {
+                  pages: [
+                    {
+                      pageid: rec.pageid,
+                      ns: rec.ns,
+                      title: rec.title,
+                      revisions: [{ revid: rec.revid, user: "Viosca", timestamp: "2026-11-28T00:00:00Z", content: rec.content }]
+                    }
+                  ]
+                }
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              query: {
+                pages: [
+                  {
+                    pageid: rec.pageid,
+                    ns: rec.ns,
+                    title: rec.title,
+                    lastrevid: rec.revid,
+                    length: rec.content.length,
+                    touched: "2026-11-28T00:00:00Z",
+                    protection: rec.protection ?? []
+                  }
+                ]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (action === "parse") {
+          const title = u.searchParams.get("page")!;
+          const rec = pages[title];
+          if (!rec) return new Response(JSON.stringify({ error: { code: "missingtitle", info: "Missing" } }), { status: 200 });
+          if (prop === "wikitext") {
+            const sec = Number(u.searchParams.get("section"));
+            return new Response(
+              JSON.stringify({
+                parse: { wikitext: rec.sections?.find((s) => s.index === sec)?.wikitext ?? rec.content }
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              parse: {
+                pageid: rec.pageid,
+                title: rec.title,
+                sections: (rec.sections ?? []).map((s) => ({
+                  index: String(s.index),
+                  line: s.line,
+                  anchor: s.line.replace(/ /g, "_"),
+                  number: String(s.index),
+                  level: "2"
+                })),
+                links: [],
+                templates: []
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (action === "edit" && init?.method === "POST") {
+          if (simulateBadTokenOnce) {
+            simulateBadTokenOnce = false;
+            return new Response(JSON.stringify({ error: { code: "badtoken", info: "Invalid CSRF token" } }), { status: 200 });
+          }
+          if (simulateConflictOnce) {
+            simulateConflictOnce = false;
+            return new Response(JSON.stringify({ error: { code: "editconflict", info: "Edit conflict detected" } }), { status: 200 });
+          }
+          const title = body?.get("title") ?? "";
+          const text = body?.get("text") ?? "";
+          const summary = body?.get("summary") ?? undefined;
+          const section = body?.get("section") ?? undefined;
+          const baserevid = body?.get("baserevid") ?? undefined;
+          const maxlag = body?.get("maxlag") ?? undefined;
+          const token = body?.get("token") ?? undefined;
+          editCalls.push({ title, text, summary, section, baserevid, maxlag, token });
+
+          const existing = pages[title];
+          if (existing) {
+            existing.revid += 1;
+            if (section) {
+              const secNum = Number(section);
+              const secObj = existing.sections?.find((s) => s.index === secNum);
+              if (secObj) secObj.wikitext = text;
+            } else {
+              existing.content = text;
+            }
+            return new Response(
+              JSON.stringify({ edit: { result: "Success", pageid: existing.pageid, title, newrevid: existing.revid } }),
+              { status: 200 }
+            );
+          }
+          const created = {
+            pageid: nextPageId++,
+            ns: title.startsWith("User:") ? 2 : 0,
+            title,
+            revid: 1,
+            content: text
+          };
+          pages[title] = created;
+          return new Response(
+            JSON.stringify({ edit: { result: "Success", pageid: created.pageid, title, newrevid: 1 } }),
+            { status: 200 }
+          );
+        }
+
+        if (action === "move" && init?.method === "POST") {
+          const from = body?.get("from") ?? "";
+          const to = body?.get("to") ?? "";
+          const reason = body?.get("reason") ?? undefined;
+          moveCalls.push({ from, to, reason });
+          const rec = pages[from];
+          if (!rec) return new Response(JSON.stringify({ error: { code: "missingtitle", info: "Missing" } }), { status: 200 });
+          delete pages[from];
+          rec.title = to;
+          pages[to] = rec;
+          return new Response(JSON.stringify({ move: { from, to, reason } }), { status: 200 });
+        }
+
+        if (action === "watch" && init?.method === "POST") {
+          const title = body?.get("titles") ?? "";
+          const unwatch = body?.get("unwatch") === "1";
+          watchCalls.push({ title, unwatch });
+          if (unwatch) {
+            watchlist.delete(title);
+          } else {
+            watchlist.add(title);
+          }
+          return new Response(
+            JSON.stringify({ watch: [{ title, watched: !unwatch, unwatched: unwatch }] }),
+            { status: 200 }
+          );
+        }
+
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+
+    const driver = new MediaWikiDriver({ client });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+    const session = new ShellSession({ vfs, color: false });
+    const home = await vfs.resolveHomeDirectory();
+    session.setHomeUser(home!.username);
+
+    // 1. Rule 7 Public Namespace Guard locks public & other users' writes by default
+    await expect(vfs.writeFile("/pages/Alan Turing/source", "vandalism")).rejects.toMatchObject({
+      code: "EROFS",
+      message: expect.stringContaining("--allow-public-edit")
+    });
+    await expect(vfs.writeFile("/home/OtherUser/source", "nope")).rejects.toMatchObject({
+      code: "EROFS"
+    });
+    await expect(vfs.rename("/home/Viosca/sandbox", "/pages/Draft")).rejects.toMatchObject({
+      code: "EROFS"
+    });
+
+    // 2. Personal ~/sandbox & ~/subpages (ls, touch, mkdir, writeFile, $SNX_EDIT_SUMMARY)
+    expect((await session.execute("ls -1 ~")).stdout).toContain("sandbox");
+    expect((await session.execute("ls -1 ~")).stdout).toContain("watchlist");
+    expect((await session.execute("cat ~/sandbox/source")).stdout).toBe("");
+
+    await session.execute('export SNX_EDIT_SUMMARY="Initial sandbox draft"');
+    const writeRes = await session.execute('echo "Hello wiki sandbox" > ~/sandbox/source');
+    expect(writeRes.exitCode).toBe(0);
+    expect(editCalls[0]).toMatchObject({
+      title: "User:Viosca/sandbox",
+      text: "Hello wiki sandbox\n",
+      summary: "Initial sandbox draft",
+      maxlag: "5"
+    });
+    expect((await session.execute("cat ~/sandbox/source")).stdout).toBe("Hello wiki sandbox\n");
+
+    expect((await session.execute("touch ~/subpages/notes")).exitCode).toBe(0);
+    expect((await session.execute("mkdir ~/subpages/ideas")).exitCode).toBe(0);
+    expect((await session.execute('echo "Idea 1" > ~/subpages/ideas/source')).exitCode).toBe(0);
+    expect((await session.execute("cat ~/subpages/ideas/source")).stdout).toBe("Idea 1\n");
+
+    // 3. Automatic CSRF badtoken refresh & baserevid editconflict -> EEXIST
+    simulateBadTokenOnce = true;
+    await vfs.writeFile("/home/Viosca/sandbox/source", "Updated after badtoken\n");
+    expect(editCalls[editCalls.length - 1].token).toContain("csrf-tok-2");
+
+    simulateConflictOnce = true;
+    await expect(vfs.writeFile("/home/Viosca/sandbox/source", "Stale edit")).rejects.toMatchObject({
+      code: "EEXIST"
+    });
+
+    // 4. Unlocked public editing (SNX_MW_ALLOW_PUBLIC_EDIT=1), section editing & sysop protection check
+    await session.execute("export SNX_MW_ALLOW_PUBLIC_EDIT=1");
+    const secEdit = await session.execute(
+      'echo "== Early life ==\nUpdated bio." > "/pages/Alan Turing/sections/01 Early life"'
+    );
+    expect(secEdit.exitCode).toBe(0);
+    expect(editCalls[editCalls.length - 1]).toMatchObject({
+      title: "Alan Turing",
+      section: "1",
+      baserevid: "100"
+    });
+    await expect(vfs.writeFile("/pages/Earth/source", "Protected")).rejects.toMatchObject({
+      code: "EROFS",
+      message: expect.stringContaining("sysop-protected")
+    });
+
+    // 5. Atomic move (action=move) & ~/watchlist (ln -s / rm -f)
+    const mvRes = await session.execute("mv ~/subpages/notes ~/subpages/archived_notes");
+    expect(mvRes.exitCode).toBe(0);
+    expect(moveCalls).toEqual([
+      {
+        from: "User:Viosca/notes",
+        to: "User:Viosca/archived_notes",
+        reason: "Initial sandbox draft"
+      }
+    ]);
+
+    const lnRes = await session.execute("ln -s '/pages/Alan Turing' ~/watchlist/");
+    expect(lnRes.exitCode).toBe(0);
+    expect(watchCalls).toContainEqual({ title: "Alan Turing", unwatch: false });
+    expect((await session.execute("ls -1N ~/watchlist")).stdout).toContain("Alan Turing");
+
+    const rmRes = await session.execute("rm -f '~/watchlist/Alan Turing'");
+    expect(rmRes.exitCode).toBe(0);
+    expect(watchCalls).toContainEqual({ title: "Alan Turing", unwatch: true });
+    expect((await session.execute("ls -1N ~/watchlist")).stdout).not.toContain("Alan Turing");
+  });
+});

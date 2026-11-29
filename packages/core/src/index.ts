@@ -194,6 +194,7 @@ export interface SchemanixDriver extends SchemanixFileSystem {
   readonly flagBadges?: ReadonlyArray<DriverFlagBadgeSpec>;
   readonly manualTopics?: ReadonlyArray<DriverManualTopicSpec>;
   readonly scopeDescriptions?: Readonly<Record<string, string>>;
+  bindEnv?(getEnv: (key: string) => string | undefined): void;
 }
 
 export interface HttpTransport {

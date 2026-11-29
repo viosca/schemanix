@@ -24500,6 +24500,19 @@ WARNING: This link could potentially be dangerous`)) {
       summary: "remove empty directories",
       synopsis: "rmdir <dir...>"
     },
+    ln: {
+      name: "ln",
+      summary: "create symbolic links",
+      synopsis: "ln -s [-f] <target>... [link_name | dir]",
+      options: [
+        { flags: "-s, --symbolic", description: "create a symbolic link (required)" },
+        { flags: "-f, --force", description: "remove existing destination links/files first" }
+      ],
+      examples: [
+        "ln -s /pages/Earth ~/watchlist/",
+        "ln -s -f /pages/Alan\\ Turing ~/watchlist/Turing"
+      ]
+    },
     cp: {
       name: "cp",
       summary: "copy files or records concurrently across mounts",
@@ -28792,6 +28805,76 @@ WARNING: This link could potentially be dangerous`)) {
       }
       return exitCode;
     });
+    map2.set("ln", async (args, ctx) => {
+      const parsed = parsePosixFlags(args, {
+        "symbolic|s": false,
+        "force|f": false
+      });
+      if (parsed.errors.length > 0) {
+        ctx.writeErr(`ln: ${parsed.errors.join("; ")}
+`);
+        return 2;
+      }
+      if (!parsed.flags.symbolic) {
+        ctx.writeErr("ln: hard links are not supported; pass -s for symbolic links\n");
+        return 1;
+      }
+      if (parsed.operands.length === 0) {
+        ctx.writeErr("ln: missing file operand\n");
+        return 1;
+      }
+      const force = Boolean(parsed.flags.force);
+      const operands = parsed.operands;
+      let targets;
+      let destArg = null;
+      if (operands.length === 1) {
+        targets = [operands[0]];
+      } else {
+        targets = operands.slice(0, -1);
+        destArg = operands[operands.length - 1];
+      }
+      let destIsDir = false;
+      let resolvedDest = ctx.session.cwd;
+      if (destArg !== null) {
+        resolvedDest = resolvePath(ctx.session.cwd, destArg, ctx.session.env.HOME);
+        if (destArg.endsWith("/") || destArg === "." || destArg === "..") {
+          destIsDir = true;
+        } else {
+          try {
+            const st = await ctx.session.vfs.stat(resolvedDest, ctx.signal);
+            destIsDir = st.type === "directory";
+          } catch {
+            destIsDir = false;
+          }
+        }
+      } else {
+        destIsDir = true;
+      }
+      if (targets.length > 1 && !destIsDir) {
+        ctx.writeErr(`ln: target '${destArg}' is not a directory
+`);
+        return 1;
+      }
+      let exitCode = 0;
+      for (const rawTarget of targets) {
+        const targetNorm = normalizePath(rawTarget);
+        const linkPath = destIsDir ? joinPath(resolvedDest, basename(targetNorm)) : resolvedDest;
+        try {
+          if (force) {
+            const existing = await ctx.session.vfs.lstat(linkPath, ctx.signal).catch(() => null);
+            if (existing && existing.type !== "directory") {
+              await ctx.session.vfs.unlink(linkPath, ctx.signal);
+            }
+          }
+          await ctx.session.vfs.symlink(rawTarget, linkPath, ctx.signal);
+        } catch (err) {
+          ctx.writeErr(`ln: failed to create symbolic link '${linkPath}': ${err instanceof Error ? err.message : String(err)}
+`);
+          exitCode = 1;
+        }
+      }
+      return exitCode;
+    });
     map2.set("touch", async (args, ctx) => {
       if (args.length === 0) {
         ctx.writeErr("touch: missing file operand\n");
@@ -29869,7 +29952,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         "  more / less [-yi] [f...] Paginate output (Space/b/y=YAML//pat/n/N/q)",
         "",
         "Edit, Aliases & Archives:",
-        "  touch / mkdir [-p] / rmdir / cp [-rR] / scp [-rR] / mv / rm [-fi] / edit [-y] / nano [-y]",
+        "  touch / mkdir [-p] / rmdir / ln -s / cp [-rR] / scp [-rR] / mv / rm [-fi] / edit [-y] / nano [-y]",
         "  alias / unalias / source / export / import / echo / env / history / clear / help"
       ];
       ctx.writeOut(lines.join("\n") + "\n");
@@ -30049,6 +30132,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         }
       }
       this.syncHomeRcMount();
+      this.bindDriverEnvs();
     }
     syncHomeRcMount() {
       if (!this.mountHomeRc) return;
@@ -30299,6 +30383,13 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         this.env.OLDPWD = nextHome;
       }
       this.syncHomeRcMount();
+      this.bindDriverEnvs();
+    }
+    bindDriverEnvs() {
+      const getter = (key) => this.env[key];
+      for (const driver of this.getMountedDrivers()) {
+        driver.bindEnv?.(getter);
+      }
     }
     formatPromptPath() {
       const home = this.env.HOME;

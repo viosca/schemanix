@@ -157,6 +157,52 @@ export interface MediaWikiCurrentUser {
   rights: string[];
 }
 
+export interface MediaWikiEditOptions {
+  title: string;
+  text: string;
+  summary?: string;
+  section?: number | "new";
+  baserevid?: number;
+  createonly?: boolean;
+  nocreate?: boolean;
+  minor?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface MediaWikiEditResult {
+  result: string;
+  pageid?: number;
+  title: string;
+  newrevid?: number;
+  oldrevid?: number;
+  newtimestamp?: string;
+  nochange?: boolean;
+}
+
+export interface MediaWikiMoveOptions {
+  from: string;
+  to: string;
+  reason?: string;
+  movetalk?: boolean;
+  noredirect?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface MediaWikiMoveResult {
+  from: string;
+  to: string;
+  reason?: string;
+  redirectcreated?: boolean;
+  talkfrom?: string;
+  talkto?: string;
+}
+
+export interface MediaWikiWatchlistEntry {
+  ns: number;
+  title: string;
+  changed?: string;
+}
+
 export interface MediaWikiUserContrib {
   userid?: number;
   user: string;

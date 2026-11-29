@@ -10,6 +10,10 @@ import type {
   MediaWikiBatchPagesResult,
   MediaWikiCategoryMember,
   MediaWikiCurrentUser,
+  MediaWikiEditOptions,
+  MediaWikiEditResult,
+  MediaWikiMoveOptions,
+  MediaWikiMoveResult,
   MediaWikiNamespaceInfo,
   MediaWikiPageStructure,
   MediaWikiPageSummary,
@@ -24,6 +28,7 @@ import type {
   MediaWikiSectionInfo,
   MediaWikiSiteInfo,
   MediaWikiUserContrib,
+  MediaWikiWatchlistEntry,
   NormalizedWikibaseEntity
 } from "./types.js";
 import {
@@ -69,6 +74,8 @@ export interface MediaWikiClientOptions {
   cookieJar?: MediaWikiCookieJar;
   corsOriginMode?: "auto" | "anonymous" | "omit";
   maxRequestsPerSecond?: number;
+  maxMutationsPerSecond?: number;
+  maxlag?: number | false;
   disableRateLimiting?: boolean;
 }
 
@@ -207,6 +214,8 @@ export class MediaWikiClient {
   private readonly cookieJar: MediaWikiCookieJar;
   private readonly customTransportProvided: boolean;
   private readonly limiter: TokenBucketLimiter | null;
+  private readonly mutationLimiter: TokenBucketLimiter | null;
+  private readonly maxlag: number | false;
   private readonly entityLabelCache = new Map<string, string>();
 
   private resolvedEndpoint: string | null;
@@ -217,6 +226,8 @@ export class MediaWikiClient {
   private loginPromise: Promise<{ userid: number; username: string }> | null = null;
   private currentUserCache: MediaWikiCurrentUser | null = null;
   private currentUserPromise: Promise<MediaWikiCurrentUser> | null = null;
+  private csrfTokenCache: string | null = null;
+  private watchTokenCache: string | null = null;
 
   constructor(options: MediaWikiClientOptions = {}) {
     this.isBrowser =
@@ -281,6 +292,14 @@ export class MediaWikiClient {
           burstCapacity: Math.max(1, Math.ceil(options.maxRequestsPerSecond ?? 10)),
           maxConcurrent: 4
         });
+    this.mutationLimiter = options.disableRateLimiting
+      ? null
+      : new TokenBucketLimiter({
+          requestsPerSecond: options.maxMutationsPerSecond ?? 1,
+          burstCapacity: 1,
+          maxConcurrent: 1
+        });
+    this.maxlag = options.maxlag === undefined ? 5 : options.maxlag;
   }
 
   get endpoint(): string | null {
@@ -348,6 +367,24 @@ export class MediaWikiClient {
     return `${endpointUrl}${sep}${search.toString()}`;
   }
 
+  private async sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+    if (ms <= 0) return;
+    if (signal?.aborted) {
+      throw new MediaWikiApiError("ABORTED", "MediaWiki request aborted");
+    }
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        reject(new MediaWikiApiError("ABORTED", "MediaWiki request aborted"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
   private async dispatchFetch(
     url: string,
     init: RequestInit,
@@ -361,10 +398,15 @@ export class MediaWikiClient {
       finalInit.credentials = this.shouldSendAnonymousOrigin(url) ? "omit" : "include";
     }
     const exec = () => this.transport.fetch(url, finalInit);
-    if (this.limiter) {
-      return this.limiter.schedule(exec, signal);
+    const res = this.limiter ? await this.limiter.schedule(exec, signal) : await exec();
+    if (res.status === 429) {
+      const retryRaw = Number(res.headers.get("retry-after"));
+      const delayMs =
+        Number.isFinite(retryRaw) && retryRaw > 0 ? Math.min(2000, retryRaw * 1000) : 500;
+      await this.sleepWithSignal(delayMs, signal);
+      return this.limiter ? this.limiter.schedule(exec, signal) : exec();
     }
-    return exec();
+    return res;
   }
 
   async resolveEndpoint(signal?: AbortSignal): Promise<string> {
@@ -1422,5 +1464,212 @@ export class MediaWikiClient {
       preferredSite,
       labels: labelMap
     });
+  }
+
+  invalidateTokens(): void {
+    this.csrfTokenCache = null;
+    this.watchTokenCache = null;
+  }
+
+  async getActionToken(
+    type: "csrf" | "watch",
+    options: { refresh?: boolean; signal?: AbortSignal } = {}
+  ): Promise<string> {
+    if (!options.refresh) {
+      const cached = type === "csrf" ? this.csrfTokenCache : this.watchTokenCache;
+      if (cached) return cached;
+    }
+
+    const raw = await this.request<{
+      query?: { tokens?: Record<string, string | undefined> };
+    }>(
+      {
+        action: "query",
+        meta: "tokens",
+        type
+      },
+      { signal: options.signal }
+    );
+
+    const token = raw.query?.tokens?.[`${type}token`];
+    if (!token) {
+      throw new MediaWikiApiError(
+        `${type.toUpperCase()}_TOKEN_MISSING`,
+        `MediaWiki did not return a ${type} token`
+      );
+    }
+
+    if (type === "csrf") {
+      this.csrfTokenCache = token;
+    } else {
+      this.watchTokenCache = token;
+    }
+    return token;
+  }
+
+  private async runWithActionToken<T>(
+    type: "csrf" | "watch",
+    signal: AbortSignal | undefined,
+    fn: (token: string) => Promise<T>
+  ): Promise<T> {
+    const exec = async (): Promise<T> => {
+      const token = await this.getActionToken(type, { signal });
+      try {
+        return await fn(token);
+      } catch (err) {
+        if (err instanceof MediaWikiApiError && err.code === "badtoken") {
+          const freshToken = await this.getActionToken(type, { refresh: true, signal });
+          return await fn(freshToken);
+        }
+        throw err;
+      }
+    };
+    if (this.mutationLimiter) {
+      return this.mutationLimiter.schedule(exec, signal);
+    }
+    return exec();
+  }
+
+  async editPage(options: MediaWikiEditOptions): Promise<MediaWikiEditResult> {
+    return this.runWithActionToken("csrf", options.signal, async (token) => {
+      const params: Record<string, string | number | boolean | undefined> = {
+        action: "edit",
+        title: options.title,
+        text: options.text,
+        summary: options.summary?.trim() || "Edited via Schemanix",
+        section: options.section !== undefined ? String(options.section) : undefined,
+        baserevid: options.baserevid,
+        createonly: options.createonly ? true : undefined,
+        nocreate: options.nocreate ? true : undefined,
+        minor: options.minor ? true : undefined,
+        maxlag: this.maxlag === false ? undefined : this.maxlag,
+        token
+      };
+
+      const raw = await this.request<{
+        edit?: {
+          result?: string;
+          pageid?: number;
+          title?: string;
+          newrevid?: number;
+          oldrevid?: number;
+          newtimestamp?: string;
+          nochange?: boolean;
+        };
+      }>(params, { method: "POST", signal: options.signal });
+
+      const edit = raw.edit;
+      if (!edit || edit.result !== "Success") {
+        throw new MediaWikiApiError(
+          "EDIT_FAILED",
+          `MediaWiki edit failed for '${options.title}' (${edit?.result ?? "Unknown"})`
+        );
+      }
+      return {
+        result: edit.result,
+        pageid: edit.pageid,
+        title: edit.title ?? options.title,
+        newrevid: edit.newrevid,
+        oldrevid: edit.oldrevid,
+        newtimestamp: edit.newtimestamp,
+        nochange: edit.nochange
+      };
+    });
+  }
+
+  async movePage(options: MediaWikiMoveOptions): Promise<MediaWikiMoveResult> {
+    return this.runWithActionToken("csrf", options.signal, async (token) => {
+      const raw = await this.request<{
+        move?: {
+          from?: string;
+          to?: string;
+          reason?: string;
+          redirectcreated?: boolean;
+          talkfrom?: string;
+          talkto?: string;
+        };
+      }>(
+        {
+          action: "move",
+          from: options.from,
+          to: options.to,
+          reason: options.reason?.trim() || "Moved via Schemanix",
+          movetalk: options.movetalk ?? true,
+          noredirect: options.noredirect ? true : undefined,
+          maxlag: this.maxlag === false ? undefined : this.maxlag,
+          token
+        },
+        { method: "POST", signal: options.signal }
+      );
+
+      const move = raw.move;
+      if (!move) {
+        throw new MediaWikiApiError(
+          "MOVE_FAILED",
+          `MediaWiki move failed from '${options.from}' to '${options.to}'`
+        );
+      }
+      return {
+        from: move.from ?? options.from,
+        to: move.to ?? options.to,
+        reason: move.reason,
+        redirectcreated: move.redirectcreated,
+        talkfrom: move.talkfrom,
+        talkto: move.talkto
+      };
+    });
+  }
+
+  async watchPage(
+    title: string,
+    options: { unwatch?: boolean; signal?: AbortSignal } = {}
+  ): Promise<{ title: string; watched: boolean; unwatched: boolean }> {
+    return this.runWithActionToken("watch", options.signal, async (token) => {
+      const raw = await this.request<{
+        watch?: Array<{ title?: string; watched?: boolean; unwatched?: boolean }>;
+      }>(
+        {
+          action: "watch",
+          titles: title,
+          unwatch: options.unwatch ? true : undefined,
+          maxlag: this.maxlag === false ? undefined : this.maxlag,
+          token
+        },
+        { method: "POST", signal: options.signal }
+      );
+
+      const item = raw.watch?.[0];
+      return {
+        title: item?.title ?? title,
+        watched: Boolean(item?.watched),
+        unwatched: Boolean(item?.unwatched)
+      };
+    });
+  }
+
+  async getWatchlist(
+    options: { limit?: number; signal?: AbortSignal } = {}
+  ): Promise<MediaWikiWatchlistEntry[]> {
+    const raw = await this.request<{
+      query?: {
+        watchlistraw?: Array<{ ns?: number; title?: string; changed?: string }>;
+      };
+    }>(
+      {
+        action: "query",
+        list: "watchlistraw",
+        wrprop: "changed",
+        wrlimit: Math.max(1, Math.min(500, options.limit ?? 100))
+      },
+      { signal: options.signal }
+    );
+
+    return (raw.query?.watchlistraw ?? [])
+      .filter((w) => typeof w.title === "string" && w.title.length > 0)
+      .map((w) => ({
+        ns: w.ns ?? 0,
+        title: w.title!,
+        changed: w.changed
+      }));
   }
 }

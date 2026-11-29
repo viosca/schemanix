@@ -14,7 +14,7 @@ import {
   type VFSEncoding,
   type VFSStat
 } from "@schemanix/core";
-import { MediaWikiClient, type MediaWikiClientOptions } from "./client.js";
+import { MediaWikiApiError, MediaWikiClient, type MediaWikiClientOptions } from "./client.js";
 import {
   buildSectionEntryMap,
   decodeTitleSegment,
@@ -35,12 +35,14 @@ import type {
   MediaWikiSearchHit,
   MediaWikiSiteInfo,
   MediaWikiUserContrib,
+  MediaWikiWatchlistEntry,
   NormalizedWikibaseEntity
 } from "./types.js";
 import { extractWikibaseIdFromUrl, normalizeWikibaseId } from "./wikibase.js";
 import { parseRedirectFromWikitext, synthesizeLeadSummary } from "./wikitext.js";
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 function byteLength(text: string): number {
   return textEncoder.encode(text).byteLength;
@@ -77,6 +79,10 @@ export interface MediaWikiDriverOptions extends MediaWikiClientOptions {
   client?: MediaWikiClient;
   activePage?: string;
   getActivePage?: () => string | null | undefined;
+  publicEditPolicy?: "user-only" | "allow-public";
+  allowPublicEdit?: boolean;
+  defaultEditSummary?: string;
+  getEnv?: (key: string) => string | undefined;
   cacheTtlMs?: number;
   maxVisitedPages?: number;
   randomSampleSize?: number;
@@ -108,13 +114,7 @@ type VirtualNode =
 export class MediaWikiDriver implements SchemanixDriver {
   readonly id = "mediawiki";
   readonly name = "MediaWiki Action API Driver";
-  readonly capabilities: DriverCapabilities = {
-    readOnly: true,
-    supportsRename: false,
-    supportsSymlinks: false,
-    supportsMkdir: false,
-    maxRequestsPerSecond: 10
-  };
+  readonly capabilities: DriverCapabilities;
   readonly scopeDescriptions: Readonly<Record<string, string>> = {
     "/site": "Wiki siteinfo metadata (sitename, lang, namespaces)",
     "/pages": "Mainspace articles, sections, revisions, and redirects",
@@ -180,6 +180,10 @@ export class MediaWikiDriver implements SchemanixDriver {
   readonly client: MediaWikiClient;
   private activePage?: string;
   private readonly getActivePageFn?: () => string | null | undefined;
+  private readonly publicEditPolicy: "user-only" | "allow-public";
+  private readonly defaultEditSummary: string;
+  private readonly optionsGetEnv?: (key: string) => string | undefined;
+  private shellGetEnv?: (key: string) => string | undefined;
   private readonly cacheTtlMs: number;
   private readonly maxVisitedPages: number;
   private readonly randomSampleSize: number;
@@ -215,6 +219,8 @@ export class MediaWikiDriver implements SchemanixDriver {
   private readonly visitedWikidataEntities = new Map<string, NormalizedWikibaseEntity>();
   private seenWikibaseItem = false;
   private authenticatedUser: MediaWikiCurrentUser | null = null;
+  private watchlistCache?: TimedEntry<MediaWikiWatchlistEntry[]>;
+  private readonly pendingSubpages = new Set<string>();
   private recentChangesCache?: TimedEntry<MediaWikiRecentChange[]>;
   private randomCache?: TimedEntry<MediaWikiRandomPageEntry[]>;
 
@@ -222,10 +228,149 @@ export class MediaWikiDriver implements SchemanixDriver {
     this.client = options.client ?? new MediaWikiClient(options);
     this.activePage = options.activePage;
     this.getActivePageFn = options.getActivePage;
+    this.publicEditPolicy = options.allowPublicEdit
+      ? "allow-public"
+      : (options.publicEditPolicy ?? "user-only");
+    this.defaultEditSummary = options.defaultEditSummary?.trim() || "Edited via Schemanix";
+    this.optionsGetEnv = options.getEnv;
     this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? 60_000);
     this.maxVisitedPages = Math.max(10, options.maxVisitedPages ?? 100);
     this.randomSampleSize = Math.max(1, Math.min(50, options.randomSampleSize ?? 10));
     this.now = options.now ?? (() => Date.now());
+    const writable = this.client.mayHaveAuthSession;
+    this.capabilities = {
+      readOnly: !writable,
+      supportsRename: writable,
+      supportsSymlinks: writable,
+      supportsMkdir: writable,
+      maxRequestsPerSecond: 10
+    };
+  }
+
+  bindEnv(getEnv: (key: string) => string | undefined): void {
+    this.shellGetEnv = getEnv;
+  }
+
+  private getEnvValue(key: string): string | undefined {
+    const shellVal = this.shellGetEnv?.(key);
+    if (shellVal !== undefined) return shellVal;
+    return this.optionsGetEnv?.(key);
+  }
+
+  private isPublicEditAllowed(): boolean {
+    if (this.publicEditPolicy === "allow-public") return true;
+    const envVal = this.getEnvValue("SNX_MW_ALLOW_PUBLIC_EDIT");
+    return Boolean(envVal && /^(1|true|yes)$/i.test(envVal.trim()));
+  }
+
+  private isOwnUserTitle(fullTitle: string, username: string, siteInfo: MediaWikiSiteInfo): boolean {
+    const userNs = siteInfo.namespaces[2]?.name || "User";
+    const userTalkNs = siteInfo.namespaces[3]?.name || "User talk";
+    const colonIdx = fullTitle.indexOf(":");
+    if (colonIdx <= 0) return false;
+    const nsPrefix = fullTitle.slice(0, colonIdx).trim().toLowerCase();
+    if (nsPrefix !== userNs.toLowerCase() && nsPrefix !== userTalkNs.toLowerCase() && nsPrefix !== "user" && nsPrefix !== "user talk") {
+      return false;
+    }
+    const bare = fullTitle.slice(colonIdx + 1).replace(/_/g, " ").trim();
+    const normUser = username.replace(/_/g, " ").trim();
+    return (
+      bare.toLowerCase() === normUser.toLowerCase() ||
+      bare.toLowerCase().startsWith(`${normUser.toLowerCase()}/`)
+    );
+  }
+
+  private canWriteTitleSync(fullTitle: string, siteInfo: MediaWikiSiteInfo): boolean {
+    const me = this.authenticatedUser;
+    if (!me || me.anon || !me.name) return false;
+    return this.isOwnUserTitle(fullTitle, me.name, siteInfo) || this.isPublicEditAllowed();
+  }
+
+  private async requireAuthenticatedUser(
+    vfsPath: string,
+    signal?: AbortSignal
+  ): Promise<MediaWikiCurrentUser> {
+    if (!this.client.mayHaveAuthSession) {
+      throw VFSError.erofs(
+        vfsPath,
+        `EROFS: anonymous MediaWiki mount is read-only ('${vfsPath}'). Configure MW_OAUTH_TOKEN or MW_USERNAME/MW_PASSWORD.`
+      );
+    }
+    if (!this.authenticatedUser) {
+      await this.resolveHomeDirectory(signal);
+    }
+    if (!this.authenticatedUser || this.authenticatedUser.anon || !this.authenticatedUser.name) {
+      throw VFSError.erofs(vfsPath, `EROFS: authentication required to modify '${vfsPath}'.`);
+    }
+    return this.authenticatedUser;
+  }
+
+  private async assertCanMutateTitle(
+    fullTitle: string,
+    vfsPath: string,
+    siteInfo: MediaWikiSiteInfo,
+    actionType: "edit" | "move",
+    signal?: AbortSignal
+  ): Promise<{ me: MediaWikiCurrentUser; summary: MediaWikiPageSummary | null }> {
+    const me = await this.requireAuthenticatedUser(vfsPath, signal);
+    if (!this.isOwnUserTitle(fullTitle, me.name, siteInfo) && !this.isPublicEditAllowed()) {
+      throw VFSError.erofs(
+        vfsPath,
+        `EROFS: Public namespace writes are locked by default; pass '--allow-public-edit' (or 'export SNX_MW_ALLOW_PUBLIC_EDIT=1') to edit live wiki pages ('${fullTitle}').`
+      );
+    }
+
+    const summary = await this.getPageSummary(fullTitle, signal).catch(() => null);
+    if (summary && !summary.missing) {
+      for (const rule of summary.protection) {
+        if (rule.type === actionType && rule.level) {
+          const level = rule.level.toLowerCase();
+          const hasRight =
+            me.groups.some((g) => g.toLowerCase() === level) ||
+            me.rights.some((r) => r.toLowerCase() === level);
+          if (!hasRight) {
+            throw VFSError.erofs(
+              vfsPath,
+              `EROFS: '${fullTitle}' is ${rule.level}-protected against ${actionType}.`
+            );
+          }
+        }
+      }
+    }
+
+    return { me, summary };
+  }
+
+  private mapMutationApiError(err: unknown, vfsPath: string): never {
+    if (err instanceof MediaWikiApiError) {
+      if (err.code === "editconflict" || err.code === "articleexists") {
+        throw VFSError.eexist(
+          vfsPath,
+          `EEXIST: Edit conflict or target already exists at '${vfsPath}': ${err.message}`
+        );
+      }
+      if (err.code === "missingtitle" || err.code === "cantcreate") {
+        throw VFSError.enoent(vfsPath, `ENOENT: ${err.message}`);
+      }
+      if (
+        err.code === "protectedpage" ||
+        err.code === "readonly" ||
+        err.code === "permissiondenied" ||
+        err.code === "blocked" ||
+        err.code === "cantmove"
+      ) {
+        throw VFSError.erofs(vfsPath, `EROFS: ${err.message}`);
+      }
+    }
+    throw err;
+  }
+
+  private async getWatchlistCached(signal?: AbortSignal): Promise<MediaWikiWatchlistEntry[]> {
+    const hit = this.getCached(this.watchlistCache);
+    if (hit) return hit;
+    const list = await this.client.getWatchlist({ signal });
+    this.watchlistCache = this.makeTimed(list);
+    return list;
   }
 
   setActivePage(page: string | undefined): void {
@@ -295,8 +440,18 @@ export class MediaWikiDriver implements SchemanixDriver {
       this.revisionListCache.clear();
       this.wikibaseEntityCache.clear();
       this.authenticatedUser = null;
+      this.watchlistCache = undefined;
       this.client.invalidateCurrentUser();
       this.randomCache = undefined;
+      return;
+    }
+    if (segs[0] === "home" && segs.length >= 2) {
+      const rawUser = decodeTitleSegment(segs[1]).replace(/_/g, " ");
+      this.userProfileCache.delete(rawUser);
+      this.userSubpagesCache.delete(rawUser);
+      if (segs[2] === "watchlist") {
+        this.watchlistCache = undefined;
+      }
       return;
     }
     if (segs[0] === "site") {
@@ -815,6 +970,7 @@ export class MediaWikiDriver implements SchemanixDriver {
       });
       const cachedRev = this.getCached(this.latestRevisionCache.get(summary.title));
       const cachedHtml = this.getCached(this.htmlCache.get(summary.title));
+      const sourceModeTag = this.canWriteTitleSync(summary.title, siteInfo) ? "f:rw" : "f:ro";
       const entries: VFSDirEntry[] = [
         { name: "title", type: "file", size: byteLength(ensureTrailingNewline(summary.title)), mtime, modeTag: "f:ro", entityId },
         {
@@ -831,7 +987,7 @@ export class MediaWikiDriver implements SchemanixDriver {
           type: "file",
           size: cachedRev ? byteLength(ensureTrailingNewline(cachedRev.content)) : undefined,
           mtime,
-          modeTag: "f:ro",
+          modeTag: sourceModeTag,
           entityId,
           metric: summary.length !== undefined ? { value: summary.length, unit: "B" } : undefined,
           metadata: { extension: ".wiki" }
@@ -916,7 +1072,7 @@ export class MediaWikiDriver implements SchemanixDriver {
         kind: "file",
         content: ensureTrailingNewline(rev.content),
         mtime: parseDate(rev.timestamp ?? summary.touched),
-        modeTag: "f:ro",
+        modeTag: this.canWriteTitleSync(summary.title, siteInfo) ? "f:rw" : "f:ro",
         owner: rev.user,
         entityId,
         metadata: { extension: ".wiki", revid: rev.revid }
@@ -1052,7 +1208,7 @@ export class MediaWikiDriver implements SchemanixDriver {
               type: "file" as const,
               size: cachedSec !== undefined ? byteLength(ensureTrailingNewline(cachedSec)) : undefined,
               mtime,
-              modeTag: "f:ro",
+              modeTag: this.canWriteTitleSync(summary.title, siteInfo) ? "f:rw" : "f:ro",
               metadata: { extension: ".wiki", sectionIndex: m.sectionIndex }
             };
           })
@@ -1066,7 +1222,7 @@ export class MediaWikiDriver implements SchemanixDriver {
           kind: "file",
           content: ensureTrailingNewline(wt),
           mtime,
-          modeTag: "f:ro",
+          modeTag: this.canWriteTitleSync(summary.title, siteInfo) ? "f:rw" : "f:ro",
           entityId,
           metadata: { extension: ".wiki", sectionIndex: secEntry.sectionIndex }
         };
@@ -1765,6 +1921,9 @@ export class MediaWikiDriver implements SchemanixDriver {
       const userNsName = siteInfo.namespaces[2]?.name || "User";
       const userTalkNsName = siteInfo.namespaces[3]?.name || "User talk";
       const rawUser = decodeTitleSegment(segments[1]).replace(/_/g, " ");
+      if (this.client.mayHaveAuthSession && !this.authenticatedUser) {
+        await this.resolveHomeDirectory(signal).catch(() => null);
+      }
       const { user: fetchedUser, contribs } = await this.getUserProfileCached(rawUser, signal);
       let user = fetchedUser;
       if (user.missing && contribs.length === 0) {
@@ -1786,6 +1945,11 @@ export class MediaWikiDriver implements SchemanixDriver {
       }
 
       const canonicalUser = user.name || rawUser;
+      const isSelf = Boolean(
+        this.authenticatedUser &&
+          !this.authenticatedUser.anon &&
+          this.authenticatedUser.name.toLowerCase() === canonicalUser.toLowerCase()
+      );
       this.visitedUsers.add(canonicalUser);
       const mtime = parseDate(user.registration);
       const entityId = user.userid ? String(user.userid) : canonicalUser;
@@ -1798,20 +1962,28 @@ export class MediaWikiDriver implements SchemanixDriver {
       });
 
       if (segments.length === 2) {
+        const homeEntries: VFSDirEntry[] = [
+          { name: "contributions", type: "file", size: 0, mtime, modeTag: "j:ro", owner: canonicalUser },
+          { name: "profile", type: "file", size: byteLength(profileJson), mtime, modeTag: "j:ro", owner: canonicalUser },
+          { name: "source", type: "file", size: undefined, mtime, modeTag: isSelf ? "f:rw" : "f:ro", owner: canonicalUser, metadata: { extension: ".wiki" } },
+          { name: "subpages", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: canonicalUser },
+          { name: "talk", type: "file", size: undefined, mtime, modeTag: isSelf ? "f:rw" : "f:ro", owner: canonicalUser, metadata: { extension: ".wiki" } }
+        ];
+        if (isSelf) {
+          homeEntries.push(
+            { name: "sandbox", type: "directory", size: 0, mtime, modeTag: "j:rw", owner: canonicalUser },
+            { name: "watchlist", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: canonicalUser }
+          );
+          homeEntries.sort((a, b) => a.name.localeCompare(b.name));
+        }
         return {
           kind: "dir",
           mtime,
-          modeTag: "j:ro",
+          modeTag: isSelf ? "j:rw" : "j:ro",
           owner: canonicalUser,
           entityId,
           jsonContent: profileJson,
-          entries: [
-            { name: "contributions", type: "file", size: 0, mtime, modeTag: "j:ro", owner: canonicalUser },
-            { name: "profile", type: "file", size: byteLength(profileJson), mtime, modeTag: "j:ro", owner: canonicalUser },
-            { name: "source", type: "file", size: undefined, mtime, modeTag: "f:ro", owner: canonicalUser, metadata: { extension: ".wiki" } },
-            { name: "subpages", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: canonicalUser },
-            { name: "talk", type: "file", size: undefined, mtime, modeTag: "f:ro", owner: canonicalUser, metadata: { extension: ".wiki" } }
-          ]
+          entries: homeEntries
         };
       }
 
@@ -1837,37 +2009,56 @@ export class MediaWikiDriver implements SchemanixDriver {
           kind: "file",
           content: ensureTrailingNewline(rev?.content ?? ""),
           mtime: parseDate(rev?.timestamp ?? user.registration),
-          modeTag: "f:ro",
+          modeTag: isSelf ? "f:rw" : "f:ro",
           owner: canonicalUser,
           entityId,
           metadata: { extension: ".wiki" }
         };
       }
-      if (area === "subpages") {
-        const pages = await this.getUserSubpagesCached(canonicalUser, signal);
-        const prefix = `${userNsName}:${canonicalUser}/`;
-        const syms = pages.map((p) => {
-          const subName = p.title.startsWith(prefix)
-            ? p.title.slice(prefix.length)
-            : stripNsPrefix(p.title, userNsName);
-          const bareUserTitle = stripNsPrefix(p.title, userNsName);
-          return {
-            name: encodeTitleSegment(subName),
-            type: "symlink" as const,
-            target: `/namespaces/${encodeTitleSegment(userNsName)}/${encodeTitleSegment(bareUserTitle)}`,
-            mtime,
-            modeTag: "l:lnk",
-            owner: canonicalUser,
-            entityId: String(p.pageid)
-          };
-        });
+      if (area === "sandbox") {
+        if (!isSelf) throw VFSError.enoent(norm);
+        const sandboxTitle = `${userNsName}:${canonicalUser}/sandbox`;
+        const subSegs = segments.slice(3);
+        const isPageAttr =
+          subSegs.length === 0 ||
+          ["title", "summary", "source", "html", "sections", "categories", "links", "templates", "revisions", "talk", "wikidata"].includes(subSegs[0]);
+
+        if (!isPageAttr) {
+          const { rawTitle: subName, attrSegments: subAttrs } = splitPageAndAttrSegments(subSegs);
+          const subFullTitle = `${sandboxTitle}/${subName}`;
+          const subSummary = await this.getPageSummary(subFullTitle, signal);
+          if (!subSummary.missing) {
+            return this.resolvePageNode(subFullTitle, subAttrs, norm, followFinalSymlink, signal, depth);
+          }
+          if (this.pendingSubpages.has(subFullTitle)) {
+            return this.resolveDraftPageNode(subFullTitle, subAttrs, canonicalUser, norm, siteInfo);
+          }
+          throw VFSError.enoent(norm);
+        }
+
+        const sbSummary = await this.getPageSummary(sandboxTitle, signal);
+        if (!sbSummary.missing) {
+          return this.resolvePageNode(sandboxTitle, subSegs, norm, followFinalSymlink, signal, depth);
+        }
+        return this.resolveDraftPageNode(sandboxTitle, subSegs, canonicalUser, norm, siteInfo);
+      }
+      if (area === "watchlist") {
+        if (!isSelf) throw VFSError.enoent(norm);
+        const list = await this.getWatchlistCached(signal);
+        const syms = list.map((w) => ({
+          name: encodeTitleSegment(w.title),
+          type: "symlink" as const,
+          target: this.formatPageVfsPath(w.ns, w.title, siteInfo),
+          mtime: parseDate(w.changed),
+          modeTag: "l:lnk"
+        }));
         if (segments.length === 3) {
           return { kind: "dir", mtime, modeTag: "d:dir", owner: canonicalUser, unbounded: true, entries: syms };
         }
         const match = syms.find((e) => e.name === segments[3]);
         if (!match) throw VFSError.enoent(norm);
         if (segments.length === 4 && !followFinalSymlink) {
-          return { kind: "symlink", target: match.target, mtime, modeTag: "l:lnk", owner: canonicalUser, entityId: match.entityId };
+          return { kind: "symlink", target: match.target, mtime: match.mtime, modeTag: "l:lnk" };
         }
         const rest = segments.slice(4);
         return this.resolveNode(
@@ -1876,6 +2067,68 @@ export class MediaWikiDriver implements SchemanixDriver {
           signal,
           depth + 1
         );
+      }
+      if (area === "subpages") {
+        const pages = await this.getUserSubpagesCached(canonicalUser, signal);
+        const prefix = `${userNsName}:${canonicalUser}/`;
+        const seenNames = new Set<string>();
+        const syms: VFSDirEntry[] = [];
+        for (const p of pages) {
+          const subName = p.title.startsWith(prefix)
+            ? p.title.slice(prefix.length)
+            : stripNsPrefix(p.title, userNsName);
+          const bareUserTitle = stripNsPrefix(p.title, userNsName);
+          const encodedName = encodeTitleSegment(subName);
+          seenNames.add(encodedName);
+          syms.push({
+            name: encodedName,
+            type: "symlink",
+            target: `/namespaces/${encodeTitleSegment(userNsName)}/${encodeTitleSegment(bareUserTitle)}`,
+            mtime,
+            modeTag: "l:lnk",
+            owner: canonicalUser,
+            entityId: String(p.pageid)
+          });
+        }
+        for (const pendingTitle of this.pendingSubpages) {
+          if (!pendingTitle.startsWith(prefix)) continue;
+          const subName = pendingTitle.slice(prefix.length);
+          const encodedName = encodeTitleSegment(subName);
+          if (seenNames.has(encodedName)) continue;
+          seenNames.add(encodedName);
+          syms.push({
+            name: encodedName,
+            type: "directory",
+            size: 0,
+            mtime,
+            modeTag: "j:rw",
+            owner: canonicalUser
+          });
+        }
+        if (segments.length === 3) {
+          return { kind: "dir", mtime, modeTag: "d:dir", owner: canonicalUser, unbounded: true, entries: syms };
+        }
+        const match = syms.find((e) => e.name === segments[3]);
+        if (match?.type === "symlink") {
+          if (segments.length === 4 && !followFinalSymlink) {
+            return { kind: "symlink", target: match.target!, mtime, modeTag: "l:lnk", owner: canonicalUser, entityId: match.entityId };
+          }
+          const rest = segments.slice(4);
+          return this.resolveNode(
+            rest.length > 0 ? joinPath(match.target!, ...rest) : match.target!,
+            followFinalSymlink,
+            signal,
+            depth + 1
+          );
+        }
+        if (match?.type === "directory") {
+          const { rawTitle: subName, attrSegments: subAttrs } = splitPageAndAttrSegments(segments.slice(3));
+          const pendingFull = `${prefix}${subName}`;
+          if (this.pendingSubpages.has(pendingFull)) {
+            return this.resolveDraftPageNode(pendingFull, subAttrs, canonicalUser, norm, siteInfo);
+          }
+        }
+        throw VFSError.enoent(norm);
       }
 
       throw VFSError.enoent(norm);
@@ -2055,27 +2308,428 @@ export class MediaWikiDriver implements SchemanixDriver {
     return node.target;
   }
 
-  async writeFile(path: string): Promise<void> {
-    throw VFSError.erofs(path);
+  private resolveDraftPageNode(
+    fullTitle: string,
+    attrSegments: string[],
+    owner: string,
+    fullPath: string,
+    siteInfo: MediaWikiSiteInfo
+  ): VirtualNode {
+    const userTalkNs = siteInfo.namespaces[3]?.name || "User talk";
+    const userNs = siteInfo.namespaces[2]?.name || "User";
+    const bare = stripNsPrefix(fullTitle, userNs);
+    const talkTarget = `/namespaces/${encodeTitleSegment(userTalkNs)}/${encodeTitleSegment(bare)}`;
+    const mtime = new Date(0);
+
+    if (attrSegments.length === 0) {
+      const pageJson = toJsonText({
+        pageid: null,
+        ns: 2,
+        title: fullTitle,
+        lastrevid: null,
+        missing: true
+      });
+      return {
+        kind: "dir",
+        mtime,
+        modeTag: "j:rw",
+        owner,
+        jsonContent: pageJson,
+        entries: [
+          { name: "title", type: "file", size: byteLength(ensureTrailingNewline(fullTitle)), mtime, modeTag: "f:ro", owner },
+          { name: "summary", type: "file", size: 0, mtime, modeTag: "f:ro", owner, metadata: { extension: ".md" } },
+          { name: "source", type: "file", size: 0, mtime, modeTag: "f:rw", owner, metadata: { extension: ".wiki" } },
+          { name: "sections", type: "directory", size: 0, mtime, modeTag: "j:ro", owner },
+          { name: "revisions", type: "directory", size: 0, mtime, modeTag: "j:ro", owner },
+          { name: "talk", type: "symlink", target: talkTarget, mtime, modeTag: "l:lnk", owner }
+        ]
+      };
+    }
+
+    const attr = attrSegments[0];
+    if (attr === "title" && attrSegments.length === 1) {
+      return { kind: "file", content: ensureTrailingNewline(fullTitle), mtime, modeTag: "f:ro", owner };
+    }
+    if (attr === "summary" && attrSegments.length === 1) {
+      return { kind: "file", content: "", mtime, modeTag: "f:ro", owner, metadata: { extension: ".md" } };
+    }
+    if (attr === "source" && attrSegments.length === 1) {
+      return { kind: "file", content: "", mtime, modeTag: "f:rw", owner, metadata: { extension: ".wiki" } };
+    }
+    if (attr === "sections") {
+      if (attrSegments.length === 1) {
+        return {
+          kind: "dir",
+          mtime,
+          modeTag: "j:ro",
+          owner,
+          jsonContent: toJsonText([{ index: 0, fileName: "00 Lead", title: "Lead", level: 0, number: "0", anchor: "" }]),
+          entries: [{ name: "00 Lead", type: "file", size: 0, mtime, modeTag: "f:rw", metadata: { extension: ".wiki", sectionIndex: 0 } }]
+        };
+      }
+      if (attrSegments.length === 2 && attrSegments[1] === "00 Lead") {
+        return { kind: "file", content: "", mtime, modeTag: "f:rw", owner, metadata: { extension: ".wiki", sectionIndex: 0 } };
+      }
+      throw VFSError.enoent(fullPath);
+    }
+    if (attr === "revisions" && attrSegments.length === 1) {
+      return { kind: "dir", mtime, modeTag: "j:ro", owner, jsonContent: "[]\n", entries: [] };
+    }
+    if (attr === "talk" && attrSegments.length === 1) {
+      return { kind: "symlink", target: talkTarget, mtime, modeTag: "l:lnk", owner };
+    }
+    throw VFSError.enoent(fullPath);
   }
 
-  async rename(oldPath: string): Promise<void> {
-    throw VFSError.erofs(oldPath);
+  private async resolveSectionIndexForWrite(
+    fullTitle: string,
+    secFileName: string,
+    fullPath: string,
+    signal?: AbortSignal
+  ): Promise<number> {
+    if (secFileName === "00 Lead") return 0;
+    const structure = await this.getStructureCached(fullTitle, signal);
+    const mapped = buildSectionEntryMap(structure.sections);
+    const secEntry = mapped.find((m) => m.fileName === secFileName);
+    if (!secEntry) {
+      throw VFSError.enoent(fullPath);
+    }
+    return secEntry.sectionIndex;
   }
 
-  async unlink(path: string): Promise<void> {
-    throw VFSError.erofs(path);
+  private async resolveWritableTarget(
+    rawPath: string,
+    siteInfo: MediaWikiSiteInfo,
+    signal?: AbortSignal
+  ): Promise<{ fullTitle: string; sectionIndex?: number } | null> {
+    const norm = normalizePath(rawPath);
+    const segments = splitPath(norm);
+    if (segments.length < 2) return null;
+
+    if (segments[0] === "pages") {
+      if (segments[1] === "active") {
+        const active = this.getActivePage();
+        if (!active) return null;
+        return this.resolveWritableTarget(joinPath(`/pages/${encodeTitleSegment(active)}`, ...segments.slice(2)), siteInfo, signal);
+      }
+      if (segments[1] === "random") return null;
+      const { rawTitle, attrSegments } = splitPageAndAttrSegments(segments.slice(1));
+      if (attrSegments.length === 1 && attrSegments[0] === "source") {
+        return { fullTitle: rawTitle };
+      }
+      if (attrSegments.length === 2 && attrSegments[0] === "sections") {
+        const sectionIndex = await this.resolveSectionIndexForWrite(rawTitle, attrSegments[1], norm, signal);
+        return { fullTitle: rawTitle, sectionIndex };
+      }
+      return null;
+    }
+
+    if (segments[0] === "namespaces" && segments.length >= 3) {
+      const nsInfo = this.resolveNamespaceBySegment(segments[1], siteInfo);
+      if (!nsInfo) return null;
+      const { rawTitle, attrSegments } = splitPageAndAttrSegments(segments.slice(2));
+      const fullTitle = `${nsInfo.name}:${rawTitle}`;
+      if (attrSegments.length === 1 && attrSegments[0] === "source") {
+        return { fullTitle };
+      }
+      if (attrSegments.length === 2 && attrSegments[0] === "sections") {
+        const sectionIndex = await this.resolveSectionIndexForWrite(fullTitle, attrSegments[1], norm, signal);
+        return { fullTitle, sectionIndex };
+      }
+      return null;
+    }
+
+    if (segments[0] === "categories" && segments.length === 3 && segments[2] === "source") {
+      const catNs = siteInfo.namespaces[14]?.name || "Category";
+      return { fullTitle: `${catNs}:${decodeTitleSegment(segments[1])}` };
+    }
+
+    if (segments[0] === "home" && segments.length >= 3) {
+      const userNs = siteInfo.namespaces[2]?.name || "User";
+      const userTalkNs = siteInfo.namespaces[3]?.name || "User talk";
+      const targetUser = decodeTitleSegment(segments[1]).replace(/_/g, " ");
+      const area = segments[2];
+
+      if (area === "source" && segments.length === 3) {
+        return { fullTitle: `${userNs}:${targetUser}` };
+      }
+      if (area === "talk" && segments.length === 3) {
+        return { fullTitle: `${userTalkNs}:${targetUser}` };
+      }
+      if (area === "sandbox") {
+        const sandboxTitle = `${userNs}:${targetUser}/sandbox`;
+        const sub = segments.slice(3);
+        if (sub.length === 0 || (sub.length === 1 && sub[0] === "source")) {
+          return { fullTitle: sandboxTitle };
+        }
+        if (sub.length === 2 && sub[0] === "sections") {
+          const sectionIndex = await this.resolveSectionIndexForWrite(sandboxTitle, sub[1], norm, signal);
+          return { fullTitle: sandboxTitle, sectionIndex };
+        }
+        const { rawTitle: subName, attrSegments: subAttrs } = splitPageAndAttrSegments(sub);
+        const subFull = `${sandboxTitle}/${subName}`;
+        if (subAttrs.length === 0 || (subAttrs.length === 1 && subAttrs[0] === "source")) {
+          return { fullTitle: subFull };
+        }
+        if (subAttrs.length === 2 && subAttrs[0] === "sections") {
+          const sectionIndex = await this.resolveSectionIndexForWrite(subFull, subAttrs[1], norm, signal);
+          return { fullTitle: subFull, sectionIndex };
+        }
+        return null;
+      }
+      if (area === "subpages" && segments.length >= 4) {
+        const { rawTitle: subName, attrSegments: subAttrs } = splitPageAndAttrSegments(segments.slice(3));
+        const subFull = `${userNs}:${targetUser}/${subName}`;
+        if (subAttrs.length === 0 || (subAttrs.length === 1 && subAttrs[0] === "source")) {
+          return { fullTitle: subFull };
+        }
+        if (subAttrs.length === 2 && subAttrs[0] === "sections") {
+          const sectionIndex = await this.resolveSectionIndexForWrite(subFull, subAttrs[1], norm, signal);
+          return { fullTitle: subFull, sectionIndex };
+        }
+        return null;
+      }
+    }
+
+    return null;
   }
 
-  async mkdir(path: string): Promise<void> {
-    throw VFSError.erofs(path);
+  private resolvePageContainerTitle(rawPath: string, siteInfo: MediaWikiSiteInfo): string | null {
+    const norm = normalizePath(rawPath);
+    const segments = splitPath(norm);
+    if (segments.length < 2) return null;
+
+    if (segments[0] === "pages") {
+      if (segments[1] === "active") {
+        const active = this.getActivePage();
+        return active ? (segments.length === 2 ? active : null) : null;
+      }
+      if (segments[1] === "random") return null;
+      const { rawTitle, attrSegments } = splitPageAndAttrSegments(segments.slice(1));
+      return attrSegments.length === 0 ? rawTitle : null;
+    }
+
+    if (segments[0] === "namespaces" && segments.length >= 3) {
+      const nsInfo = this.resolveNamespaceBySegment(segments[1], siteInfo);
+      if (!nsInfo) return null;
+      const { rawTitle, attrSegments } = splitPageAndAttrSegments(segments.slice(2));
+      return attrSegments.length === 0 ? `${nsInfo.name}:${rawTitle}` : null;
+    }
+
+    if (segments[0] === "categories" && segments.length === 2) {
+      const catNs = siteInfo.namespaces[14]?.name || "Category";
+      return `${catNs}:${decodeTitleSegment(segments[1])}`;
+    }
+
+    if (segments[0] === "home" && segments.length >= 3) {
+      const userNs = siteInfo.namespaces[2]?.name || "User";
+      const targetUser = decodeTitleSegment(segments[1]).replace(/_/g, " ");
+      if (segments[2] === "sandbox") {
+        if (segments.length === 3) return `${userNs}:${targetUser}/sandbox`;
+        const { rawTitle: subName, attrSegments } = splitPageAndAttrSegments(segments.slice(3));
+        return attrSegments.length === 0 ? `${userNs}:${targetUser}/sandbox/${subName}` : null;
+      }
+      if (segments[2] === "subpages" && segments.length >= 4) {
+        const { rawTitle: subName, attrSegments } = splitPageAndAttrSegments(segments.slice(3));
+        return attrSegments.length === 0 ? `${userNs}:${targetUser}/${subName}` : null;
+      }
+    }
+
+    return null;
+  }
+
+  async writeFile(
+    path: string,
+    content: string | Uint8Array,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const norm = normalizePath(path);
+    await this.requireAuthenticatedUser(norm, signal);
+    const siteInfo = await this.client.getSiteInfo(signal);
+    const target = await this.resolveWritableTarget(norm, siteInfo, signal);
+    if (!target) {
+      throw VFSError.erofs(norm, `EROFS: '${norm}' is not a writable MediaWiki file.`);
+    }
+
+    const { me, summary } = await this.assertCanMutateTitle(
+      target.fullTitle,
+      norm,
+      siteInfo,
+      "edit",
+      signal
+    );
+
+    const text = typeof content === "string" ? content : textDecoder.decode(content);
+    const editSummary = this.getEnvValue("SNX_EDIT_SUMMARY")?.trim() || this.defaultEditSummary;
+    const baserevid = summary && !summary.missing ? summary.lastrevid : undefined;
+
+    try {
+      await this.client.editPage({
+        title: target.fullTitle,
+        text,
+        summary: editSummary,
+        section: target.sectionIndex,
+        baserevid,
+        signal
+      });
+    } catch (err) {
+      this.mapMutationApiError(err, norm);
+    }
+
+    this.pendingSubpages.delete(target.fullTitle);
+    this.invalidatePageTitle(target.fullTitle);
+    this.userSubpagesCache.delete(me.name);
+    this.userProfileCache.delete(me.name);
+  }
+
+  async rename(oldPath: string, newPath: string, signal?: AbortSignal): Promise<void> {
+    const oldNorm = normalizePath(oldPath);
+    const newNorm = normalizePath(newPath);
+    const me = await this.requireAuthenticatedUser(oldNorm, signal);
+    const siteInfo = await this.client.getSiteInfo(signal);
+
+    const fromTitle = this.resolvePageContainerTitle(oldNorm, siteInfo);
+    const toTitle = this.resolvePageContainerTitle(newNorm, siteInfo);
+    if (!fromTitle || !toTitle) {
+      throw VFSError.erofs(
+        oldNorm,
+        `EROFS: rename requires page-level source and destination paths ('${oldNorm}' -> '${newNorm}').`
+      );
+    }
+
+    await this.assertCanMutateTitle(fromTitle, oldNorm, siteInfo, "move", signal);
+    await this.assertCanMutateTitle(toTitle, newNorm, siteInfo, "move", signal);
+
+    const reason = this.getEnvValue("SNX_EDIT_SUMMARY")?.trim() || "Moved via Schemanix";
+    try {
+      await this.client.movePage({
+        from: fromTitle,
+        to: toTitle,
+        reason,
+        signal
+      });
+    } catch (err) {
+      this.mapMutationApiError(err, oldNorm);
+    }
+
+    if (this.pendingSubpages.delete(fromTitle)) {
+      this.pendingSubpages.add(toTitle);
+    }
+    this.visitedPages.delete(fromTitle);
+    this.invalidatePageTitle(fromTitle);
+    this.invalidatePageTitle(toTitle);
+    this.userSubpagesCache.delete(me.name);
+    this.userProfileCache.delete(me.name);
+  }
+
+  async unlink(path: string, signal?: AbortSignal): Promise<void> {
+    const norm = normalizePath(path);
+    const me = await this.requireAuthenticatedUser(norm, signal);
+    const segments = splitPath(norm);
+    const targetUser = segments[1] ? decodeTitleSegment(segments[1]).replace(/_/g, " ") : "";
+    if (
+      segments.length !== 4 ||
+      segments[0] !== "home" ||
+      targetUser.toLowerCase() !== me.name.toLowerCase() ||
+      segments[2] !== "watchlist"
+    ) {
+      throw VFSError.erofs(norm, `EROFS: unlink is only supported on '~/watchlist/<Title>'`);
+    }
+
+    const list = await this.getWatchlistCached(signal);
+    const entry = list.find((w) => encodeTitleSegment(w.title) === segments[3]);
+    if (!entry) {
+      throw VFSError.enoent(norm);
+    }
+
+    try {
+      await this.client.watchPage(entry.title, { unwatch: true, signal });
+    } catch (err) {
+      this.mapMutationApiError(err, norm);
+    }
+    this.watchlistCache = undefined;
+  }
+
+  async mkdir(path: string, signal?: AbortSignal): Promise<void> {
+    const norm = normalizePath(path);
+    const me = await this.requireAuthenticatedUser(norm, signal);
+    const siteInfo = await this.client.getSiteInfo(signal);
+    const segments = splitPath(norm);
+
+    if (
+      segments.length < 4 ||
+      segments[0] !== "home" ||
+      decodeTitleSegment(segments[1]).replace(/_/g, " ").toLowerCase() !== me.name.toLowerCase() ||
+      (segments[2] !== "subpages" && segments[2] !== "sandbox")
+    ) {
+      throw VFSError.erofs(
+        norm,
+        `EROFS: mkdir is only supported for '~/subpages/<Name>' and '~/sandbox/<Name>'.`
+      );
+    }
+
+    const userNs = siteInfo.namespaces[2]?.name || "User";
+    const subName = segments.slice(3).map(decodeTitleSegment).join("/").replace(/_/g, " ");
+    if (!subName) throw VFSError.einval(norm);
+
+    const fullTitle =
+      segments[2] === "sandbox"
+        ? `${userNs}:${me.name}/sandbox/${subName}`
+        : `${userNs}:${me.name}/${subName}`;
+
+    await this.assertCanMutateTitle(fullTitle, norm, siteInfo, "edit", signal);
+    this.pendingSubpages.add(fullTitle);
+    this.userSubpagesCache.delete(me.name);
   }
 
   async rmdir(path: string): Promise<void> {
     throw VFSError.erofs(path);
   }
 
-  async symlink(_target: string, linkPath: string): Promise<void> {
-    throw VFSError.erofs(linkPath);
+  async symlink(target: string, linkPath: string, signal?: AbortSignal): Promise<void> {
+    const norm = normalizePath(linkPath);
+    const me = await this.requireAuthenticatedUser(norm, signal);
+    const segments = splitPath(norm);
+    const targetUser = segments[1] ? decodeTitleSegment(segments[1]).replace(/_/g, " ") : "";
+
+    if (
+      segments.length !== 4 ||
+      segments[0] !== "home" ||
+      targetUser.toLowerCase() !== me.name.toLowerCase() ||
+      segments[2] !== "watchlist"
+    ) {
+      throw VFSError.erofs(norm, `EROFS: symlink is only supported on '~/watchlist/<Title>'`);
+    }
+
+    const siteInfo = await this.client.getSiteInfo(signal);
+    const absTarget = target.startsWith("/")
+      ? normalizePath(target)
+      : joinPath(dirname(norm), target);
+
+    let fullTitle = this.resolvePageContainerTitle(absTarget, siteInfo);
+    if (!fullTitle) {
+      const resolved = await this.resolveNode(absTarget, true, signal).catch(() => null);
+      if (resolved?.kind === "dir" && resolved.jsonContent) {
+        try {
+          const parsed = JSON.parse(resolved.jsonContent) as { title?: unknown };
+          if (typeof parsed.title === "string" && parsed.title) {
+            fullTitle = parsed.title;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (!fullTitle) {
+      throw VFSError.enoent(absTarget, `ENOENT: unable to resolve MediaWiki page for '${target}'`);
+    }
+
+    try {
+      await this.client.watchPage(fullTitle, { unwatch: false, signal });
+    } catch (err) {
+      this.mapMutationApiError(err, norm);
+    }
+    this.watchlistCache = undefined;
   }
 }

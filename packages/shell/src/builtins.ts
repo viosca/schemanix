@@ -1900,6 +1900,81 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     return exitCode;
   });
 
+  map.set("ln", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {
+      "symbolic|s": false,
+      "force|f": false
+    });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`ln: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    if (!parsed.flags.symbolic) {
+      ctx.writeErr("ln: hard links are not supported; pass -s for symbolic links\n");
+      return 1;
+    }
+    if (parsed.operands.length === 0) {
+      ctx.writeErr("ln: missing file operand\n");
+      return 1;
+    }
+
+    const force = Boolean(parsed.flags.force);
+    const operands = parsed.operands;
+    let targets: string[];
+    let destArg: string | null = null;
+
+    if (operands.length === 1) {
+      targets = [operands[0]];
+    } else {
+      targets = operands.slice(0, -1);
+      destArg = operands[operands.length - 1];
+    }
+
+    let destIsDir = false;
+    let resolvedDest = ctx.session.cwd;
+    if (destArg !== null) {
+      resolvedDest = resolvePath(ctx.session.cwd, destArg, ctx.session.env.HOME);
+      if (destArg.endsWith("/") || destArg === "." || destArg === "..") {
+        destIsDir = true;
+      } else {
+        try {
+          const st = await ctx.session.vfs.stat(resolvedDest, ctx.signal);
+          destIsDir = st.type === "directory";
+        } catch {
+          destIsDir = false;
+        }
+      }
+    } else {
+      destIsDir = true;
+    }
+
+    if (targets.length > 1 && !destIsDir) {
+      ctx.writeErr(`ln: target '${destArg}' is not a directory\n`);
+      return 1;
+    }
+
+    let exitCode = 0;
+    for (const rawTarget of targets) {
+      const targetNorm = normalizePath(rawTarget);
+      const linkPath = destIsDir
+        ? joinPath(resolvedDest, basename(targetNorm))
+        : resolvedDest;
+      try {
+        if (force) {
+          const existing = await ctx.session.vfs.lstat(linkPath, ctx.signal).catch(() => null);
+          if (existing && existing.type !== "directory") {
+            await ctx.session.vfs.unlink(linkPath, ctx.signal);
+          }
+        }
+        await ctx.session.vfs.symlink(rawTarget, linkPath, ctx.signal);
+      } catch (err) {
+        ctx.writeErr(`ln: failed to create symbolic link '${linkPath}': ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
+      }
+    }
+    return exitCode;
+  });
+
   map.set("touch", async (args, ctx) => {
     if (args.length === 0) {
       ctx.writeErr("touch: missing file operand\n");
@@ -3082,7 +3157,7 @@ async function executeCopyCommand(
       "  more / less [-yi] [f...] Paginate output (Space/b/y=YAML/\/pat/n/N/q)",
       "",
       "Edit, Aliases & Archives:",
-      "  touch / mkdir [-p] / rmdir / cp [-rR] / scp [-rR] / mv / rm [-fi] / edit [-y] / nano [-y]",
+      "  touch / mkdir [-p] / rmdir / ln -s / cp [-rR] / scp [-rR] / mv / rm [-fi] / edit [-y] / nano [-y]",
       "  alias / unalias / source / export / import / echo / env / history / clear / help"
     ];
     ctx.writeOut(lines.join("\n") + "\n");

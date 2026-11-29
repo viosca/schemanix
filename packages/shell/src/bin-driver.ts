@@ -346,6 +346,19 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     summary: "remove empty directories",
     synopsis: "rmdir <dir...>"
   },
+  ln: {
+    name: "ln",
+    summary: "create symbolic links",
+    synopsis: "ln -s [-f] <target>... [link_name | dir]",
+    options: [
+      { flags: "-s, --symbolic", description: "create a symbolic link (required)" },
+      { flags: "-f, --force", description: "remove existing destination links/files first" }
+    ],
+    examples: [
+      "ln -s /pages/Earth ~/watchlist/",
+      "ln -s -f /pages/Alan\\ Turing ~/watchlist/Turing"
+    ]
+  },
   cp: {
     name: "cp",
     summary: "copy files or records concurrently across mounts",
