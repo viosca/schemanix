@@ -1,12 +1,5 @@
-import {
-  VFSError,
-  type DriverCapabilities,
-  type SchemanixDriver,
-  type SchemanixVFS,
-  type VFSDirEntry,
-  type VFSEncoding,
-  type VFSStat
-} from "@schemanix/core";
+import type { SchemanixDriver, SchemanixVFS } from "@schemanix/core";
+import { MediaWikiDriver } from "@schemanix/driver-mediawiki";
 import type { ShellSession } from "@schemanix/shell";
 import { createWebSchemanixHost, type WebSchemanixHost } from "./host.js";
 import type { BrowserLocalFsDriver } from "./local-fs-driver.js";
@@ -18,6 +11,10 @@ export interface MediaWikiWindowLike extends Window {
     config?: {
       get?: (key: string) => unknown;
     };
+    hook?: (name: string) => {
+      add?: (handler: () => void) => void;
+      remove?: (handler: () => void) => void;
+    };
   };
 }
 
@@ -27,6 +24,7 @@ export interface MediaWikiUrlContext {
   apiEndpoint: string;
   articlePathPrefix: string;
   activePage?: string;
+  displayPage?: string;
   username?: string;
   pathname: string;
 }
@@ -36,6 +34,8 @@ export interface MediaWikiWebAppOptions {
   trapKeyboardEvents?: boolean;
   driver?: SchemanixDriver;
   createDriver?: (ctx: MediaWikiUrlContext) => SchemanixDriver;
+  allowPublicEdit?: boolean;
+  fetchImpl?: typeof fetch;
   windowObj?: MediaWikiWindowLike;
   documentObj?: Document;
   pickUploadFiles?: () => Promise<Array<{ path: string; content: Uint8Array }>>;
@@ -121,6 +121,10 @@ export function detectMediaWikiSite(
     typeof mwGet?.("wgArticlePath") === "string" ? String(mwGet("wgArticlePath")) : undefined;
   const wgPageName =
     typeof mwGet?.("wgPageName") === "string" ? String(mwGet("wgPageName")).replace(/_/g, " ") : undefined;
+  const wgNamespaceNumber =
+    typeof mwGet?.("wgNamespaceNumber") === "number" ? Number(mwGet("wgNamespaceNumber")) : undefined;
+  const wgCanonicalNamespace =
+    typeof mwGet?.("wgCanonicalNamespace") === "string" ? String(mwGet("wgCanonicalNamespace")) : undefined;
   const wgUserName =
     typeof mwGet?.("wgUserName") === "string" ? String(mwGet("wgUserName")) : undefined;
 
@@ -156,9 +160,22 @@ export function detectMediaWikiSite(
   const articlePathPrefix = wgArticlePath
     ? wgArticlePath.replace(/\$1.*$/, "")
     : "/wiki/";
-  const activePage =
-    wgPageName ||
-    parseMediaWikiPageFromUrl(`${pathname}${search}`, articlePathPrefix);
+  const urlPage = parseMediaWikiPageFromUrl(`${pathname}${search}`, articlePathPrefix);
+  const rawPage =
+    urlPage && (!wgPageName || urlPage.toLowerCase() !== wgPageName.toLowerCase())
+      ? urlPage
+      : (wgPageName || urlPage);
+
+  const isSpecial =
+    rawPage?.startsWith("Special:") ||
+    (wgNamespaceNumber !== undefined &&
+      wgNamespaceNumber < 0 &&
+      (!urlPage || urlPage.toLowerCase() === wgPageName?.toLowerCase())) ||
+    (wgCanonicalNamespace === "Special" &&
+      (!urlPage || urlPage.toLowerCase() === wgPageName?.toLowerCase()));
+
+  const displayPage = rawPage;
+  const activePage = isSpecial ? undefined : rawPage;
 
   const hostname = targetWin?.location?.hostname || "mediawiki";
   const siteName = wgSiteName || hostname;
@@ -170,114 +187,10 @@ export function detectMediaWikiSite(
     apiEndpoint,
     articlePathPrefix,
     activePage,
+    displayPage,
     username: wgUserName || undefined,
     pathname
   };
-}
-
-class MediaWikiBootstrapStubDriver implements SchemanixDriver {
-  readonly id = "mediawiki";
-  readonly name = "MediaWiki Bootstrap Driver";
-  readonly capabilities: DriverCapabilities = {
-    readOnly: true,
-    supportsRename: false,
-    supportsSymlinks: false,
-    supportsMkdir: false
-  };
-
-  private readonly getContext: () => MediaWikiUrlContext;
-  private readonly encoder = new TextEncoder();
-
-  constructor(getContext: () => MediaWikiUrlContext) {
-    this.getContext = getContext;
-  }
-
-  private siteJson(): string {
-    const ctx = this.getContext();
-    return (
-      JSON.stringify(
-        {
-          siteName: ctx.siteName,
-          apiEndpoint: ctx.apiEndpoint,
-          activePage: ctx.activePage ?? null,
-          username: ctx.username ?? null,
-          detected: ctx.detected
-        },
-        null,
-        2
-      ) + "\n"
-    );
-  }
-
-  async resolveHomeDirectory(): Promise<null> {
-    return null;
-  }
-
-  async stat(path: string): Promise<VFSStat> {
-    if (path === "/" || path === "") {
-      return { type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" };
-    }
-    if (path === "/site") {
-      return {
-        type: "file",
-        size: this.encoder.encode(this.siteJson()).byteLength,
-        mtime: new Date(0),
-        modeTag: "j:ro"
-      };
-    }
-    throw VFSError.enoent(path);
-  }
-
-  async lstat(path: string): Promise<VFSStat> {
-    return this.stat(path);
-  }
-
-  async readdir(path: string): Promise<VFSDirEntry[]> {
-    if (path === "/" || path === "") {
-      return [
-        {
-          name: "site",
-          type: "file",
-          size: this.encoder.encode(this.siteJson()).byteLength,
-          mtime: new Date(0),
-          modeTag: "j:ro"
-        }
-      ];
-    }
-    if (path === "/site") throw VFSError.enotdir(path);
-    throw VFSError.enoent(path);
-  }
-
-  async readFile(path: string, encoding: VFSEncoding = "utf-8"): Promise<string | Uint8Array> {
-    if (path === "/site") {
-      const json = this.siteJson();
-      return encoding === "binary" ? this.encoder.encode(json) : json;
-    }
-    if (path === "/" || path === "") throw VFSError.eisdir(path);
-    throw VFSError.enoent(path);
-  }
-
-  async writeFile(path: string): Promise<void> {
-    throw VFSError.erofs(path);
-  }
-  async rename(oldPath: string): Promise<void> {
-    throw VFSError.erofs(oldPath);
-  }
-  async unlink(path: string): Promise<void> {
-    throw VFSError.erofs(path);
-  }
-  async mkdir(path: string): Promise<void> {
-    throw VFSError.erofs(path);
-  }
-  async rmdir(path: string): Promise<void> {
-    throw VFSError.erofs(path);
-  }
-  async symlink(_target: string, linkPath: string): Promise<void> {
-    throw VFSError.erofs(linkPath);
-  }
-  async readlink(linkPath: string): Promise<string> {
-    throw VFSError.einval(linkPath);
-  }
 }
 
 /**
@@ -293,22 +206,50 @@ export function createMediaWikiWebApp(options: MediaWikiWebAppOptions = {}): Med
   const doc = options.documentObj ?? (typeof document !== "undefined" ? document : undefined);
 
   let currentContext = detectMediaWikiSite(win, doc);
+  let prevActivePage = currentContext.activePage;
+  const browserOrigin =
+    win?.location?.origin && win.location.origin !== "null" ? win.location.origin : undefined;
 
   const driver =
     options.driver ??
     options.createDriver?.(currentContext) ??
-    new MediaWikiBootstrapStubDriver(() => currentContext);
+    new MediaWikiDriver({
+      endpoint: currentContext.apiEndpoint,
+      isBrowser: true,
+      browserOrigin,
+      getActivePage: () => currentContext.activePage,
+      allowPublicEdit: options.allowPublicEdit,
+      fetchImpl: options.fetchImpl
+    });
 
-  const formatBadge = (ctx: MediaWikiUrlContext): string =>
-    ctx.activePage ? `${ctx.siteName} · ${ctx.activePage}` : ctx.siteName;
+  const formatBadge = (ctx: MediaWikiUrlContext): string => {
+    const label = ctx.displayPage ?? ctx.activePage;
+    return label ? `${ctx.siteName} · ${label}` : ctx.siteName;
+  };
 
   let host!: WebSchemanixHost;
 
-  const refreshSiteContext = (): MediaWikiUrlContext => {
+  const syncContext = (): MediaWikiUrlContext => {
     currentContext = detectMediaWikiSite(win, doc);
-    host?.modal.setBadge(formatBadge(currentContext));
+    if (currentContext.activePage !== prevActivePage) {
+      prevActivePage = currentContext.activePage;
+      host?.vfs.cache.invalidatePath("/pages/active");
+      host?.vfs.cache.invalidatePath("/pages");
+    }
     return currentContext;
   };
+
+  const refreshSiteContext = (): MediaWikiUrlContext => {
+    const next = syncContext();
+    host?.modal.setBadge(formatBadge(next));
+    return next;
+  };
+
+  const mwContentHook = win?.mw?.hook?.("wikipage.content");
+  const onWikiPageContent = (): void => {
+    refreshSiteContext();
+  };
+  mwContentHook?.add?.(onWikiPageContent);
 
   host = createWebSchemanixHost({
     driver,
@@ -317,14 +258,18 @@ export function createMediaWikiWebApp(options: MediaWikiWebAppOptions = {}): Med
     windowObj: win,
     documentObj: doc,
     pickUploadFiles: options.pickUploadFiles,
+    title: `Schemanix · ${currentContext.siteName}`,
     initialBadge: formatBadge(currentContext),
     adapter: {
       getBadge: () => formatBadge(currentContext),
       onBeforeOpen: () => {
-        currentContext = detectMediaWikiSite(win, doc);
+        syncContext();
       },
       onUrlChange: () => {
-        currentContext = detectMediaWikiSite(win, doc);
+        syncContext();
+      },
+      dispose: () => {
+        mwContentHook?.remove?.(onWikiPageContent);
       }
     }
   });

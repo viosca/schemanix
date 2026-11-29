@@ -575,13 +575,41 @@ describe("@schemanix/web", () => {
     expect(parseMediaWikiPageFromUrl("https://en.wikipedia.org/wiki/Alan_Turing")).toBe("Alan Turing");
     expect(parseMediaWikiPageFromUrl("/w/index.php?title=Ada_Lovelace&action=edit")).toBe("Ada Lovelace");
 
+    const fakeDoc = {
+      querySelector: (selector: string) => {
+        if (selector === 'meta[name="generator"]') {
+          return { getAttribute: () => "MediaWiki 1.43.0" };
+        }
+        if (selector === 'link[rel="EditURI"]') {
+          return { getAttribute: () => "https://coppermind.net/api.php?action=rsd" };
+        }
+        return null;
+      }
+    } as unknown as Document;
+
+    const metaDetected = detectMediaWikiSite(
+      {
+        location: { origin: "https://coppermind.net", hostname: "coppermind.net", pathname: "/wiki/Roshar", search: "" }
+      } as unknown as Parameters<typeof detectMediaWikiSite>[0],
+      fakeDoc
+    );
+    expect(metaDetected).toMatchObject({
+      detected: true,
+      siteName: "coppermind.net",
+      apiEndpoint: "https://coppermind.net/api.php",
+      activePage: "Roshar"
+    });
+
+    const hookCallbacks: Array<() => void> = [];
+    const fakeLocation = {
+      origin: "https://en.wikipedia.org",
+      hostname: "en.wikipedia.org",
+      pathname: "/wiki/Alan_Turing",
+      search: ""
+    };
+
     const fakeWikiWindow = {
-      location: {
-        origin: "https://en.wikipedia.org",
-        hostname: "en.wikipedia.org",
-        pathname: "/wiki/Alan_Turing",
-        search: ""
-      },
+      location: fakeLocation,
       mw: {
         config: {
           get: (key: string) =>
@@ -589,14 +617,29 @@ describe("@schemanix/web", () => {
               wgSiteName: "Wikipedia",
               wgScriptPath: "/w",
               wgArticlePath: "/wiki/$1",
-              wgPageName: "Alan_Turing"
+              wgPageName: "Alan_Turing",
+              wgNamespaceNumber: 0,
+              wgCanonicalNamespace: ""
             })[key]
-        }
+        },
+        hook: () => ({
+          add: (fn: () => void) => {
+            hookCallbacks.push(fn);
+          },
+          remove: (fn: () => void) => {
+            const idx = hookCallbacks.indexOf(fn);
+            if (idx !== -1) hookCallbacks.splice(idx, 1);
+          }
+        })
       },
       addEventListener: () => {},
       removeEventListener: () => {},
       history: {
-        pushState: () => {},
+        pushState: (_data: unknown, _unused: string, url?: string | URL | null) => {
+          if (typeof url === "string") {
+            fakeLocation.pathname = url;
+          }
+        },
         replaceState: () => {}
       }
     } as unknown as Parameters<typeof createMediaWikiWebApp>[0]["windowObj"];
@@ -606,13 +649,83 @@ describe("@schemanix/web", () => {
       detected: true,
       siteName: "Wikipedia",
       apiEndpoint: "https://en.wikipedia.org/w/api.php",
-      activePage: "Alan Turing"
+      activePage: "Alan Turing",
+      displayPage: "Alan Turing"
     });
 
-    const wikiApp = createMediaWikiWebApp({ windowObj: fakeWikiWindow });
-    const siteJson = await wikiApp.session.execute("json -r .siteName /site");
-    expect(siteJson.exitCode).toBe(0);
-    expect(siteJson.stdout.trim()).toBe("Wikipedia");
+    const wikiApp = createMediaWikiWebApp({
+      windowObj: fakeWikiWindow,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        if (u.searchParams.get("meta") === "siteinfo") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                general: { sitename: "Wikipedia", dbname: "enwiki", lang: "en", articlepath: "/wiki/$1" },
+                namespaces: {
+                  "0": { id: 0, name: "", content: true, subpages: false },
+                  "1": { id: 1, name: "Talk", canonical: "Talk", content: false, subpages: true }
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.searchParams.get("meta") === "userinfo") {
+          return new Response(
+            JSON.stringify({ query: { userinfo: { id: 0, name: "127.0.0.1", anon: true } } }),
+            { status: 200 }
+          );
+        }
+        const title = u.searchParams.get("titles");
+        if (title === "Alan Turing") {
+          return new Response(
+            JSON.stringify({
+              query: { pages: [{ pageid: 1208, ns: 0, title: "Alan Turing", extract: "Alan Turing summary." }] }
+            }),
+            { status: 200 }
+          );
+        }
+        if (title === "Ada Lovelace") {
+          return new Response(
+            JSON.stringify({
+              query: { pages: [{ pageid: 974, ns: 0, title: "Ada Lovelace", extract: "Ada Lovelace summary." }] }
+            }),
+            { status: 200 }
+          );
+        }
+        if (title === "Talk:Alan Turing") {
+          return new Response(
+            JSON.stringify({
+              query: { pages: [{ pageid: 1209, ns: 1, title: "Talk:Alan Turing", extract: "Talk page summary." }] }
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ query: { pages: [{ title, missing: true }] } }), { status: 200 });
+      }
+    });
+
+    expect((await wikiApp.session.execute("json -r .sitename /site")).stdout.trim()).toBe("Wikipedia");
+    expect((await wikiApp.session.execute("cat /pages/active/summary")).stdout.trim()).toBe("Alan Turing summary.");
+
+    // SPA navigation via history.pushState updates /pages/active and invalidates cache
+    fakeWikiWindow.history.pushState({}, "", "/wiki/Ada_Lovelace");
+    expect(await wikiApp.vfs.readlink("/pages/active")).toBe("/pages/Ada Lovelace");
+    expect((await wikiApp.session.execute("cat /pages/active/summary")).stdout.trim()).toBe("Ada Lovelace summary.");
+
+    // Non-mainspace Talk page binds /pages/active to /namespaces/Talk/<Title>
+    fakeLocation.pathname = "/wiki/Talk:Alan_Turing";
+    hookCallbacks.forEach((fn) => fn());
+    expect(await wikiApp.vfs.readlink("/pages/active")).toBe("/namespaces/Talk/Alan Turing");
+    expect(wikiApp.getSiteContext().displayPage).toBe("Talk:Alan Turing");
+
+    // Special:Search keeps displayPage for modal badge while clearing /pages/active
+    fakeLocation.pathname = "/wiki/Special:Search";
+    const specialCtx = wikiApp.refreshSiteContext();
+    expect(specialCtx.displayPage).toBe("Special:Search");
+    expect(specialCtx.activePage).toBeUndefined();
+
     wikiApp.dispose();
   });
 });

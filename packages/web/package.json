@@ -28,10 +28,14 @@
   },
   "peerDependencies": {
     "@schemanix/driver-aid": "*",
+    "@schemanix/driver-mediawiki": "*",
     "aid-connector": "*"
   },
   "peerDependenciesMeta": {
     "@schemanix/driver-aid": {
+      "optional": true
+    },
+    "@schemanix/driver-mediawiki": {
       "optional": true
     },
     "aid-connector": {
@@ -40,6 +44,7 @@
   },
   "devDependencies": {
     "@schemanix/driver-aid": "*",
+    "@schemanix/driver-mediawiki": "*",
     "aid-connector": "*"
   },
   "scripts": {

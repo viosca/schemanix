@@ -383,6 +383,17 @@ export class MediaWikiDriver implements SchemanixDriver {
     return trimmed ? trimmed.replace(/_/g, " ") : undefined;
   }
 
+  private async resolveActivePageVfsTarget(
+    active: string,
+    signal?: AbortSignal
+  ): Promise<string> {
+    if (!active.includes(":")) {
+      return `/pages/${encodeTitleSegment(active)}`;
+    }
+    const siteInfo = await this.client.getSiteInfo(signal);
+    return this.resolveTitleStringToVfsPath(active, siteInfo);
+  }
+
   async resolveHomeDirectory(signal?: AbortSignal): Promise<DriverHomeResolution | null> {
     if (!this.client.mayHaveAuthSession) {
       return null;
@@ -1343,7 +1354,7 @@ export class MediaWikiDriver implements SchemanixDriver {
           entries.push({
             name: "active",
             type: "symlink",
-            target: `/pages/${encodeTitleSegment(active)}`,
+            target: await this.resolveActivePageVfsTarget(active, signal),
             mtime: new Date(0),
             modeTag: "l:lnk"
           });
@@ -1380,7 +1391,7 @@ export class MediaWikiDriver implements SchemanixDriver {
       if (segments[1] === "active") {
         const active = this.getActivePage();
         if (!active) throw VFSError.enoent(norm);
-        const target = `/pages/${encodeTitleSegment(active)}`;
+        const target = await this.resolveActivePageVfsTarget(active, signal);
         if (segments.length === 2 && !followFinalSymlink) {
           return {
             kind: "symlink",
@@ -2410,7 +2421,8 @@ export class MediaWikiDriver implements SchemanixDriver {
       if (segments[1] === "active") {
         const active = this.getActivePage();
         if (!active) return null;
-        return this.resolveWritableTarget(joinPath(`/pages/${encodeTitleSegment(active)}`, ...segments.slice(2)), siteInfo, signal);
+        const activeBase = this.resolveTitleStringToVfsPath(active, siteInfo);
+        return this.resolveWritableTarget(joinPath(activeBase, ...segments.slice(2)), siteInfo, signal);
       }
       if (segments[1] === "random") return null;
       const { rawTitle, attrSegments } = splitPageAndAttrSegments(segments.slice(1));

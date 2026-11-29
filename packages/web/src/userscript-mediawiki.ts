@@ -21,6 +21,9 @@ declare const GM_registerMenuCommand:
   if (!site.detected && !/wikipedia|wiktionary|wikisource|wikidata|wikimedia|uesp|wiki/i.test(targetWindow?.location?.hostname || "")) {
     return;
   }
+  if (targetWindow?.Schemanix) {
+    return;
+  }
 
   const app = createMediaWikiWebApp({
     windowObj: targetWindow

@@ -6,12 +6,23 @@
 // @match        https://*.wikipedia.org/*
 // @match        https://*.wiktionary.org/*
 // @match        https://*.wikisource.org/*
+// @match        https://*.wikibooks.org/*
+// @match        https://*.wikiversity.org/*
+// @match        https://*.wikiquote.org/*
+// @match        https://*.wikivoyage.org/*
+// @match        https://*.wikinews.org/*
 // @match        https://*.wikidata.org/*
 // @match        https://*.wikimedia.org/*
+// @match        https://*.mediawiki.org/*
 // @match        https://*.uesp.net/*
 // @match        https://*.wiki.gg/*
 // @match        https://*.miraheze.org/*
 // @match        https://*.fandom.com/*
+// @match        https://bulbapedia.bulbagarden.net/*
+// @match        https://coppermind.net/*
+// @match        https://liquipedia.net/*
+// @match        https://www.pcgamingwiki.com/*
+// @match        https://wiki.archlinux.org/*
 // @grant        unsafeWindow
 // @grant        GM_registerMenuCommand
 // @license      MIT
@@ -8993,6 +9004,83 @@ WARNING: This link could potentially be dangerous`)) {
       this.entityIds.clear();
     }
   };
+  function extractSetCookieHeaders(headers) {
+    const withGetSetCookie = headers;
+    if (typeof withGetSetCookie.getSetCookie === "function") {
+      return withGetSetCookie.getSetCookie().filter(Boolean);
+    }
+    const single = headers.get("set-cookie");
+    return single ? [single] : [];
+  }
+  var FetchHttpTransport = class {
+    defaultHeaders;
+    userAgent;
+    apiUserAgent;
+    getAuthHeaders;
+    getCookieHeader;
+    onSetCookie;
+    credentials;
+    fetchImpl;
+    constructor(options = {}) {
+      this.defaultHeaders = options.headers ?? {};
+      this.userAgent = options.userAgent;
+      this.apiUserAgent = options.apiUserAgent;
+      this.getAuthHeaders = options.getAuthHeaders;
+      this.getCookieHeader = options.getCookieHeader;
+      this.onSetCookie = options.onSetCookie;
+      this.credentials = options.credentials;
+      this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    }
+    async fetch(url, init) {
+      if (init?.signal?.aborted) {
+        const reason = init.signal.reason;
+        throw reason instanceof Error ? reason : new Error("Request aborted");
+      }
+      const mergedHeaders = new Headers();
+      for (const [k, v] of Object.entries(this.defaultHeaders)) {
+        mergedHeaders.set(k, v);
+      }
+      if (this.userAgent) {
+        mergedHeaders.set("User-Agent", this.userAgent);
+      }
+      if (this.apiUserAgent) {
+        mergedHeaders.set("Api-User-Agent", this.apiUserAgent);
+      }
+      if (this.getAuthHeaders) {
+        const authHeaders = await this.getAuthHeaders(url);
+        for (const [k, v] of Object.entries(authHeaders)) {
+          if (v) mergedHeaders.set(k, v);
+        }
+      }
+      if (this.getCookieHeader) {
+        const cookie = (await this.getCookieHeader(url))?.trim();
+        if (cookie) {
+          mergedHeaders.set("Cookie", cookie);
+        }
+      }
+      if (init?.headers) {
+        const callerHeaders = new Headers(init.headers);
+        callerHeaders.forEach((value, key) => {
+          mergedHeaders.set(key, value);
+        });
+      }
+      const requestInit = {
+        ...init,
+        headers: mergedHeaders
+      };
+      if (requestInit.credentials === void 0 && this.credentials !== void 0) {
+        requestInit.credentials = this.credentials;
+      }
+      const response = await this.fetchImpl(url, requestInit);
+      if (this.onSetCookie) {
+        const setCookies = extractSetCookieHeaders(response.headers);
+        if (setCookies.length > 0) {
+          await this.onSetCookie(url, setCookies);
+        }
+      }
+      return response;
+    }
+  };
   var TokenBucketLimiter = class {
     requestsPerSecond;
     burstCapacity;
@@ -10147,6 +10235,3946 @@ WARNING: This link could potentially be dangerous`)) {
   function isJsonModeTag(modeTag) {
     return Boolean(modeTag && modeTag.trim().startsWith("j:"));
   }
+
+  // ../driver-mediawiki/dist/index.js
+  var MEDIAWIKI_DEFAULT_PRESET = "wikipedia";
+  var MEDIAWIKI_SITE_PRESETS = {
+    wikipedia: "https://en.wikipedia.org/w/api.php",
+    wiktionary: "https://en.wiktionary.org/w/api.php",
+    wikisource: "https://en.wikisource.org/w/api.php",
+    wikibooks: "https://en.wikibooks.org/w/api.php",
+    wikiversity: "https://en.wikiversity.org/w/api.php",
+    wikidata: "https://www.wikidata.org/w/api.php",
+    commons: "https://commons.wikimedia.org/w/api.php",
+    mediawiki: "https://www.mediawiki.org/w/api.php",
+    uesp: "https://en.uesp.net/w/api.php"
+  };
+  var WIKIMEDIA_LANG_PRESET_RE = /^([a-z]{2,12}(?:-[a-z0-9]{1,12})?)\.(wikipedia|wiktionary|wikisource|wikibooks|wikiversity)$/i;
+  function resolveSiteEndpointCandidates(siteOrUrl) {
+    const raw = siteOrUrl?.trim();
+    if (!raw) {
+      return { directEndpoint: MEDIAWIKI_SITE_PRESETS[MEDIAWIKI_DEFAULT_PRESET] };
+    }
+    const lower = raw.toLowerCase();
+    if (lower in MEDIAWIKI_SITE_PRESETS) {
+      return { directEndpoint: MEDIAWIKI_SITE_PRESETS[lower] };
+    }
+    const langMatch = raw.match(WIKIMEDIA_LANG_PRESET_RE);
+    if (langMatch) {
+      const lang = langMatch[1].toLowerCase();
+      const project = langMatch[2].toLowerCase();
+      return { directEndpoint: `https://${lang}.${project}.org/w/api.php` };
+    }
+    const hasScheme = /^https?:\/\//i.test(raw);
+    if (!hasScheme && !raw.includes(".") && !/^localhost(?::\d+)?(?:\/|$)/i.test(raw)) {
+      throw new Error(
+        `Unknown MediaWiki site preset '${raw}'. Pass a known preset (wikipedia, fr.wikipedia, wiktionary, wikidata, uesp, ...) or a wiki URL.`
+      );
+    }
+    let parsed;
+    try {
+      parsed = new URL(hasScheme ? raw : `https://${raw}`);
+    } catch {
+      throw new Error(`Invalid MediaWiki site URL: '${raw}'`);
+    }
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    if (pathname.toLowerCase().endsWith("/api.php")) {
+      return { directEndpoint: `${parsed.origin}${pathname}` };
+    }
+    let basePrefix = pathname;
+    const wikiIdx = basePrefix.toLowerCase().indexOf("/wiki/");
+    if (wikiIdx !== -1) {
+      basePrefix = basePrefix.slice(0, wikiIdx);
+    } else if (basePrefix.toLowerCase().endsWith("/wiki")) {
+      basePrefix = basePrefix.slice(0, -5);
+    } else if (basePrefix.toLowerCase().endsWith("/index.php")) {
+      basePrefix = basePrefix.slice(0, -10);
+    }
+    basePrefix = basePrefix.replace(/\/+$/, "");
+    const candidates = [];
+    const pushUnique = (url) => {
+      if (!candidates.includes(url)) candidates.push(url);
+    };
+    if (basePrefix) {
+      pushUnique(`${parsed.origin}${basePrefix}/w/api.php`);
+      pushUnique(`${parsed.origin}${basePrefix}/api.php`);
+    }
+    pushUnique(`${parsed.origin}/w/api.php`);
+    pushUnique(`${parsed.origin}/api.php`);
+    return { probeCandidates: candidates };
+  }
+  function formatOAuthBearerHeader(rawToken) {
+    const clean = rawToken.trim().replace(/^Bearer\s+/i, "").trim();
+    return clean ? `Bearer ${clean}` : "";
+  }
+  function splitCombinedSetCookieHeader(headerValue) {
+    const trimmed = headerValue.trim();
+    if (!trimmed) return [];
+    return trimmed.split(/,\s*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+=)/).map((part) => part.trim()).filter(Boolean);
+  }
+  var MediaWikiCookieJar = class {
+    origins = /* @__PURE__ */ new Map();
+    getOriginKey(url) {
+      try {
+        return new URL(url).origin;
+      } catch {
+        return null;
+      }
+    }
+    setCookiesFromUrl(url, rawSetCookies) {
+      const origin = this.getOriginKey(url);
+      if (!origin) return;
+      let jar = this.origins.get(origin);
+      if (!jar) {
+        jar = /* @__PURE__ */ new Map();
+        this.origins.set(origin, jar);
+      }
+      for (const raw of rawSetCookies) {
+        for (const cookieStr of splitCombinedSetCookieHeader(raw)) {
+          const parts = cookieStr.split(";");
+          const pair = parts[0]?.trim();
+          if (!pair) continue;
+          const eqIdx = pair.indexOf("=");
+          if (eqIdx <= 0) continue;
+          const name = pair.slice(0, eqIdx).trim();
+          const value = pair.slice(eqIdx + 1).trim();
+          if (!name) continue;
+          let expired = value.toLowerCase() === "deleted";
+          for (let i = 1; i < parts.length; i++) {
+            const attr = parts[i].trim().toLowerCase();
+            if (attr.startsWith("max-age=")) {
+              const maxAge = Number(attr.slice(8).trim());
+              if (Number.isFinite(maxAge) && maxAge <= 0) {
+                expired = true;
+              }
+            }
+          }
+          if (expired) {
+            jar.delete(name);
+          } else {
+            jar.set(name, value);
+          }
+        }
+      }
+      if (jar.size === 0) {
+        this.origins.delete(origin);
+      }
+    }
+    getCookieHeader(url) {
+      const origin = this.getOriginKey(url);
+      if (!origin) return void 0;
+      const jar = this.origins.get(origin);
+      if (!jar || jar.size === 0) return void 0;
+      return Array.from(jar.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+    }
+    hasCookiesForUrl(url) {
+      return Boolean(this.getCookieHeader(url));
+    }
+    clear() {
+      this.origins.clear();
+    }
+  };
+  function extractLeadSectionWikitext(source) {
+    const match = source.match(/^==[^=].*==\s*$/m);
+    if (!match || match.index === void 0) return source;
+    return source.slice(0, match.index);
+  }
+  function stripWikitextToPlainText(wikitext) {
+    let text = wikitext;
+    text = text.replace(/<!--[\s\S]*?-->/g, "");
+    text = text.replace(/<ref\b[^>]*\/>/gi, "");
+    text = text.replace(/<ref\b[^>]*>[\s\S]*?<\/ref>/gi, "");
+    for (let pass = 0; pass < 12; pass++) {
+      const next = text.replace(/\{\{[^{}]*\}\}/g, "");
+      if (next === text) break;
+      text = next;
+    }
+    text = text.replace(/\{\|[\s\S]*?\|\}/g, "");
+    for (let pass = 0; pass < 4; pass++) {
+      const next = text.replace(
+        /\[\[(?:File|Image|Media|Category):[^[\]]*(?:\[\[[^[\]]*\]\][^[\]]*)*\]\]/gi,
+        ""
+      );
+      if (next === text) break;
+      text = next;
+    }
+    text = text.replace(/\[\[([^|\]]+)\|([^\]]+)\]\]/g, "$2");
+    text = text.replace(/\[\[([^\]]+)\]\]/g, "$1");
+    text = text.replace(/\[https?:\/\/[^\s\]]+\s+([^\]]+)\]/gi, "$1");
+    text = text.replace(/\[https?:\/\/[^\]]+\]/gi, "");
+    text = text.replace(/'''?/g, "");
+    text = text.replace(/<[^>]+>/g, "");
+    text = text.replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").replace(/&ndash;/gi, "\u2013").replace(/&mdash;/gi, "\u2014");
+    text = text.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    return text ? `${text}
+` : "";
+  }
+  function synthesizeLeadSummary(source) {
+    return stripWikitextToPlainText(extractLeadSectionWikitext(source));
+  }
+  function parseRedirectFromWikitext(source) {
+    const m = source.match(/^\s*#redirect\s*:?\s*\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/i);
+    if (!m) return null;
+    const target = m[1].trim();
+    return target || null;
+  }
+  var WIKIBASE_ID_RE = /^([QPL][1-9]\d*)$/i;
+  var ENTITY_URI_RE = /\/entity\/([QPL][1-9]\d*)(?:[#/?]|$)/i;
+  function normalizeWikibaseId(raw) {
+    const m = raw.trim().match(WIKIBASE_ID_RE);
+    return m ? m[1].toUpperCase() : null;
+  }
+  function extractWikibaseIdFromUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl.trim());
+      const match = u.pathname.match(
+        /^\/(?:wiki\/(?:Item:|Property:|Lexeme:)?|entity\/)([QPL][1-9]\d*)$/i
+      );
+      return match ? match[1].toUpperCase() : null;
+    } catch {
+      return null;
+    }
+  }
+  function slugifyPropertyLabel(label) {
+    return label.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+  }
+  function extractEntityIdFromUri(uri) {
+    const match = uri.match(ENTITY_URI_RE);
+    return match ? match[1].toUpperCase() : null;
+  }
+  function extractEntityIdFromDatavalue(val) {
+    if (!val || typeof val !== "object") return null;
+    const rec = val;
+    if (typeof rec.id === "string") {
+      return normalizeWikibaseId(rec.id);
+    }
+    const entityType = typeof rec["entity-type"] === "string" ? rec["entity-type"] : void 0;
+    const numId = typeof rec["numeric-id"] === "number" ? rec["numeric-id"] : void 0;
+    if (entityType && typeof numId === "number" && numId > 0) {
+      if (entityType === "item") return `Q${numId}`;
+      if (entityType === "property") return `P${numId}`;
+      if (entityType === "lexeme") return `L${numId}`;
+    }
+    return null;
+  }
+  function collectSnakTargetIds(snak, targetIds) {
+    if (!snak || snak.snaktype !== "value" || !snak.datavalue) return;
+    const { type: type2, value } = snak.datavalue;
+    if (type2 === "wikibase-entityid") {
+      const id = extractEntityIdFromDatavalue(value);
+      if (id) targetIds.add(id);
+    } else if (type2 === "quantity" && value && typeof value === "object") {
+      const unit = value.unit;
+      if (typeof unit === "string" && unit !== "1") {
+        const unitId = extractEntityIdFromUri(unit);
+        if (unitId) targetIds.add(unitId);
+      }
+    }
+  }
+  function collectReferencedWikibaseIds(rawEntity, maxIds = 50) {
+    const ordered = [];
+    const seen = /* @__PURE__ */ new Set();
+    const targetIds = /* @__PURE__ */ new Set();
+    const pushId = (id) => {
+      if (!id || seen.has(id) || ordered.length >= maxIds) return;
+      seen.add(id);
+      ordered.push(id);
+    };
+    for (const [propKey, statements] of Object.entries(rawEntity.claims ?? {})) {
+      pushId(normalizeWikibaseId(propKey));
+      for (const stmt of statements ?? []) {
+        collectSnakTargetIds(stmt.mainsnak, targetIds);
+        for (const [qualProp, qualSnaks] of Object.entries(stmt.qualifiers ?? {})) {
+          pushId(normalizeWikibaseId(qualProp));
+          for (const qSnak of qualSnaks ?? []) {
+            collectSnakTargetIds(qSnak, targetIds);
+          }
+        }
+      }
+    }
+    for (const id of targetIds) {
+      pushId(id);
+      if (ordered.length >= maxIds) break;
+    }
+    return ordered;
+  }
+  function formatWikibaseTime(time, precision) {
+    const match = time.match(/^([+-]?)(\d{4,})-(\d{2})-(\d{2})T/);
+    if (!match) return time;
+    const sign = match[1] === "-" ? "-" : "";
+    const year = match[2];
+    const month = match[3];
+    const day = match[4];
+    if (precision === void 0 || precision >= 11) {
+      return month === "00" || day === "00" ? `${sign}${year}` : `${sign}${year}-${month}-${day}`;
+    }
+    if (precision === 10) {
+      return month === "00" ? `${sign}${year}` : `${sign}${year}-${month}`;
+    }
+    if (precision === 9) {
+      return `${sign}${year}`;
+    }
+    return time;
+  }
+  function pickLocalizedValue(record, lang) {
+    if (!record) return null;
+    const direct = record[lang]?.value;
+    if (typeof direct === "string") return direct;
+    const en = record.en?.value;
+    if (typeof en === "string") return en;
+    for (const entry of Object.values(record)) {
+      if (typeof entry?.value === "string") return entry.value;
+    }
+    return null;
+  }
+  function pickLocalizedAliases(record, lang) {
+    if (!record) return [];
+    const list = record[lang] ?? record.en ?? Object.values(record)[0] ?? [];
+    return list.map((a) => a.value).filter((v) => typeof v === "string");
+  }
+  function normalizeSnakValue(snak, labels) {
+    if (!snak) {
+      return { snaktype: "novalue", value: null };
+    }
+    if (snak.snaktype === "somevalue") {
+      return { snaktype: "somevalue", value: "unknown" };
+    }
+    if (snak.snaktype === "novalue" || !snak.datavalue) {
+      return { snaktype: "novalue", value: null };
+    }
+    const dvType = snak.datavalue.type;
+    const dvVal = snak.datavalue.value;
+    if (dvType === "string") {
+      return { snaktype: "value", value: typeof dvVal === "string" ? dvVal : String(dvVal ?? "") };
+    }
+    if (dvType === "monolingualtext" && dvVal && typeof dvVal === "object") {
+      const rec = dvVal;
+      return {
+        snaktype: "value",
+        value: typeof rec.text === "string" ? rec.text : String(rec.text ?? ""),
+        language: typeof rec.language === "string" ? rec.language : void 0
+      };
+    }
+    if (dvType === "wikibase-entityid") {
+      const id = extractEntityIdFromDatavalue(dvVal);
+      if (id) {
+        const label = labels?.get(id);
+        return {
+          snaktype: "value",
+          value: label || id,
+          entityId: id
+        };
+      }
+      return { snaktype: "value", value: dvVal };
+    }
+    if (dvType === "time" && dvVal && typeof dvVal === "object") {
+      const rec = dvVal;
+      const rawTime = typeof rec.time === "string" ? rec.time : "";
+      const precision = typeof rec.precision === "number" ? rec.precision : void 0;
+      return {
+        snaktype: "value",
+        value: rawTime ? formatWikibaseTime(rawTime, precision) : null,
+        rawTime: rawTime || void 0,
+        precision
+      };
+    }
+    if (dvType === "quantity" && dvVal && typeof dvVal === "object") {
+      const rec = dvVal;
+      const amountRaw = typeof rec.amount === "string" ? rec.amount : String(rec.amount ?? "");
+      const normalizedStr = amountRaw.startsWith("+") ? amountRaw.slice(1) : amountRaw;
+      const num = Number(normalizedStr);
+      const value = normalizedStr !== "" && Number.isFinite(num) ? num : normalizedStr;
+      let unit;
+      if (typeof rec.unit === "string" && rec.unit !== "1") {
+        const unitId = extractEntityIdFromUri(rec.unit);
+        unit = unitId ? labels?.get(unitId) || unitId : rec.unit;
+      }
+      return {
+        snaktype: "value",
+        value,
+        ...unit ? { unit } : {}
+      };
+    }
+    if (dvType === "globecoordinate" && dvVal && typeof dvVal === "object") {
+      const rec = dvVal;
+      return {
+        snaktype: "value",
+        value: {
+          latitude: rec.latitude,
+          longitude: rec.longitude,
+          ...typeof rec.precision === "number" ? { precision: rec.precision } : {}
+        }
+      };
+    }
+    return { snaktype: "value", value: dvVal };
+  }
+  function normalizeQualifiers(rawQualifiers, order, labels) {
+    if (!rawQualifiers) return void 0;
+    const keys = order && order.length > 0 ? order : Object.keys(rawQualifiers);
+    if (keys.length === 0) return void 0;
+    const out = {};
+    const usedSlugs = /* @__PURE__ */ new Set();
+    for (const propKey of keys) {
+      const snaks = rawQualifiers[propKey];
+      if (!snaks || snaks.length === 0) continue;
+      const pid = normalizeWikibaseId(propKey) ?? propKey;
+      const propLabel = labels?.get(pid);
+      const baseSlug = propLabel ? slugifyPropertyLabel(propLabel) : "";
+      let outKey = baseSlug || pid;
+      if (usedSlugs.has(outKey) && outKey !== pid) {
+        outKey = `${outKey}_${pid}`;
+      }
+      usedSlugs.add(outKey);
+      out[outKey] = snaks.map((snak) => {
+        const parsed = normalizeSnakValue(snak, labels);
+        return {
+          property: pid,
+          ...propLabel ? { label: propLabel } : {},
+          ...snak.datatype ? { datatype: snak.datatype } : {},
+          ...parsed
+        };
+      });
+    }
+    return Object.keys(out).length > 0 ? out : void 0;
+  }
+  function normalizeWikibaseEntity(rawEntity, options = {}) {
+    if (!rawEntity || rawEntity.missing !== void 0 && rawEntity.missing !== false) {
+      return null;
+    }
+    const id = normalizeWikibaseId(rawEntity.id ?? options.requestedId ?? "") ?? rawEntity.id ?? "";
+    if (!id) return null;
+    const lang = options.lang || "en";
+    const labelsMap = {};
+    for (const [k, v] of Object.entries(rawEntity.labels ?? {})) {
+      if (typeof v?.value === "string") labelsMap[k] = v.value;
+    }
+    const descriptionsMap = {};
+    for (const [k, v] of Object.entries(rawEntity.descriptions ?? {})) {
+      if (typeof v?.value === "string") descriptionsMap[k] = v.value;
+    }
+    const claims = {};
+    const propertyIds = {};
+    const usedClaimKeys = /* @__PURE__ */ new Set();
+    for (const [rawPid, rawStatements] of Object.entries(rawEntity.claims ?? {})) {
+      if (!rawStatements || rawStatements.length === 0) continue;
+      const pid = normalizeWikibaseId(rawPid) ?? rawPid;
+      const propLabel = options.labels?.get(pid);
+      const baseSlug = propLabel ? slugifyPropertyLabel(propLabel) : "";
+      let claimKey = baseSlug || pid;
+      if (usedClaimKeys.has(claimKey) && claimKey !== pid) {
+        claimKey = `${claimKey}_${pid}`;
+      }
+      usedClaimKeys.add(claimKey);
+      propertyIds[pid] = claimKey;
+      const hasNonDeprecated = rawStatements.some((s) => s.rank !== "deprecated");
+      const filtered = hasNonDeprecated ? rawStatements.filter((s) => s.rank !== "deprecated") : rawStatements;
+      const sorted = [...filtered].sort((a, b) => {
+        const rankScore = (r) => r === "preferred" ? 0 : r === "normal" ? 1 : 2;
+        return rankScore(a.rank) - rankScore(b.rank);
+      });
+      claims[claimKey] = sorted.map((stmt) => {
+        const parsed = normalizeSnakValue(stmt.mainsnak, options.labels);
+        const qualifiers = normalizeQualifiers(
+          stmt.qualifiers,
+          stmt["qualifiers-order"],
+          options.labels
+        );
+        const rank = stmt.rank === "preferred" || stmt.rank === "deprecated" ? stmt.rank : "normal";
+        return {
+          property: pid,
+          ...propLabel ? { label: propLabel } : {},
+          ...stmt.mainsnak?.datatype ? { datatype: stmt.mainsnak.datatype } : {},
+          rank,
+          ...parsed,
+          ...qualifiers ? { qualifiers } : {}
+        };
+      });
+    }
+    const sitelinks = {};
+    const rawSitelinks = rawEntity.sitelinks ?? {};
+    const orderedSites = Object.keys(rawSitelinks);
+    if (options.preferredSite && rawSitelinks[options.preferredSite]) {
+      const idx = orderedSites.indexOf(options.preferredSite);
+      if (idx > 0) {
+        orderedSites.splice(idx, 1);
+        orderedSites.unshift(options.preferredSite);
+      }
+    }
+    for (const siteKey of orderedSites) {
+      const sl = rawSitelinks[siteKey];
+      if (!sl || typeof sl.title !== "string") continue;
+      sitelinks[siteKey] = {
+        site: sl.site ?? siteKey,
+        title: sl.title,
+        ...sl.badges && sl.badges.length > 0 ? { badges: sl.badges } : {},
+        ...sl.url ? { url: sl.url } : {}
+      };
+    }
+    const redirectFrom = rawEntity.redirects?.from && rawEntity.redirects.from !== id ? normalizeWikibaseId(rawEntity.redirects.from) ?? rawEntity.redirects.from : void 0;
+    return {
+      id,
+      ...redirectFrom ? { redirectFrom } : {},
+      type: rawEntity.type ?? "item",
+      ...rawEntity.modified ? { modified: rawEntity.modified } : {},
+      label: pickLocalizedValue(rawEntity.labels, lang),
+      description: pickLocalizedValue(rawEntity.descriptions, lang),
+      aliases: pickLocalizedAliases(rawEntity.aliases, lang),
+      labels: labelsMap,
+      descriptions: descriptionsMap,
+      claims,
+      propertyIds,
+      sitelinks
+    };
+  }
+  var DIVISION_SLASH = "\u2215";
+  function encodeTitleSegment(title) {
+    return title.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\//g, DIVISION_SLASH).trim();
+  }
+  function decodeTitleSegment(segment) {
+    return segment.replace(/\u2215/g, "/");
+  }
+  var RESERVED_PAGE_CHILDREN = /* @__PURE__ */ new Set([
+    "title",
+    "summary",
+    "source",
+    "html",
+    "sections",
+    "categories",
+    "links",
+    "templates",
+    "revisions",
+    "talk",
+    "wikidata"
+  ]);
+  function splitPageAndAttrSegments(restSegments) {
+    for (let i = 1; i < restSegments.length; i++) {
+      if (RESERVED_PAGE_CHILDREN.has(restSegments[i])) {
+        return {
+          rawTitle: restSegments.slice(0, i).map(decodeTitleSegment).join("/"),
+          attrSegments: restSegments.slice(i)
+        };
+      }
+    }
+    return {
+      rawTitle: restSegments.map(decodeTitleSegment).join("/"),
+      attrSegments: []
+    };
+  }
+  function buildSectionEntryMap(sections) {
+    const maxIndex = sections.reduce((m, s) => Math.max(m, s.index), 0);
+    const padWidth = Math.max(2, String(maxIndex).length);
+    const out = [
+      {
+        fileName: `${"0".repeat(padWidth)} Lead`,
+        sectionIndex: 0,
+        title: "Lead",
+        level: 1,
+        number: "0",
+        anchor: ""
+      }
+    ];
+    const usedNames = /* @__PURE__ */ new Set([out[0].fileName]);
+    for (const sec of sections) {
+      const cleanTitle = encodeTitleSegment(sec.line) || `Section ${sec.index}`;
+      const baseName = `${String(sec.index).padStart(padWidth, "0")} ${cleanTitle}`;
+      let fileName = baseName;
+      let suffix = 2;
+      while (usedNames.has(fileName)) {
+        fileName = `${baseName}__${suffix++}`;
+      }
+      usedNames.add(fileName);
+      out.push({
+        fileName,
+        sectionIndex: sec.index,
+        title: sec.line || `Section ${sec.index}`,
+        level: sec.level,
+        number: sec.number,
+        anchor: sec.anchor
+      });
+    }
+    return out;
+  }
+  var SCHEMANIX_MW_USER_AGENT = "Schemanix/0.7.0 (https://github.com/viosca/schemanix; schemanix-cli)";
+  var SCHEMANIX_MW_API_USER_AGENT = "Schemanix/0.7.0 (https://github.com/viosca/schemanix)";
+  var MAX_MEDIAWIKI_BATCH_SIZE = 50;
+  var MediaWikiApiError = class extends Error {
+    code;
+    status;
+    constructor(code, message, status) {
+      super(message);
+      this.name = "MediaWikiApiError";
+      this.code = code;
+      this.status = status;
+    }
+  };
+  var SITEINFO_PARAMS = {
+    action: "query",
+    meta: "siteinfo",
+    siprop: "general|namespaces|namespacealiases",
+    format: "json",
+    formatversion: 2
+  };
+  function parseSiteInfo(raw) {
+    const g = raw.query?.general ?? {};
+    const namespaces = {};
+    const namespaceByName = {};
+    for (const [key, ns] of Object.entries(raw.query?.namespaces ?? {})) {
+      const id = typeof ns.id === "number" ? ns.id : Number(key);
+      if (!Number.isFinite(id)) continue;
+      const name = typeof ns.name === "string" ? ns.name : "";
+      const canonical = typeof ns.canonical === "string" ? ns.canonical : void 0;
+      namespaces[id] = {
+        id,
+        name,
+        canonical,
+        case: ns.case,
+        subpages: Boolean(ns.subpages),
+        content: Boolean(ns.content)
+      };
+      if (name) namespaceByName[name.toLowerCase()] = id;
+      if (canonical) namespaceByName[canonical.toLowerCase()] = id;
+    }
+    for (const aliasEntry of raw.query?.namespacealiases ?? []) {
+      if (typeof aliasEntry.id === "number" && typeof aliasEntry.alias === "string" && aliasEntry.alias) {
+        namespaceByName[aliasEntry.alias.toLowerCase()] = aliasEntry.id;
+      }
+    }
+    return {
+      sitename: g.sitename ?? "MediaWiki",
+      dbname: g.dbname ?? "",
+      lang: g.lang ?? "en",
+      base: g.base ?? "",
+      mainpage: g.mainpage ?? "Main Page",
+      generator: g.generator ?? "MediaWiki",
+      scriptpath: g.scriptpath ?? "",
+      articlepath: g.articlepath ?? "/wiki/$1",
+      case: g.case === "case-sensitive" ? "case-sensitive" : "first-letter",
+      wikibaseRepoUrl: typeof g["wikibase-repo"] === "string" ? g["wikibase-repo"] : void 0,
+      namespaces,
+      namespaceByName
+    };
+  }
+  function stripCategoryPrefix(rawTitle, categoryPrefix) {
+    if (categoryPrefix && rawTitle.startsWith(`${categoryPrefix}:`)) {
+      return rawTitle.slice(categoryPrefix.length + 1);
+    }
+    return rawTitle.replace(/^Category:/i, "");
+  }
+  var MediaWikiClient = class {
+    transport;
+    probeCandidates;
+    isBrowser;
+    browserOrigin;
+    authenticated;
+    corsOriginMode;
+    wikibaseEndpointOpt;
+    oauthToken;
+    getOAuthToken;
+    username;
+    password;
+    cookieJar;
+    customTransportProvided;
+    limiter;
+    mutationLimiter;
+    maxlag;
+    entityLabelCache = /* @__PURE__ */ new Map();
+    resolvedEndpoint;
+    siteInfoCache = null;
+    siteInfoPromise = null;
+    endpointPromise = null;
+    loggedIn = false;
+    loginPromise = null;
+    currentUserCache = null;
+    currentUserPromise = null;
+    csrfTokenCache = null;
+    watchTokenCache = null;
+    constructor(options = {}) {
+      this.isBrowser = options.isBrowser ?? (typeof window !== "undefined" && typeof document !== "undefined");
+      this.browserOrigin = options.browserOrigin ?? (typeof globalThis !== "undefined" && "location" in globalThis && typeof globalThis.location?.origin === "string" ? globalThis.location.origin : void 0);
+      this.oauthToken = options.oauthToken?.trim() || void 0;
+      this.getOAuthToken = options.getOAuthToken;
+      this.username = options.username?.trim() || void 0;
+      this.password = options.password;
+      this.cookieJar = options.cookieJar ?? new MediaWikiCookieJar();
+      this.customTransportProvided = Boolean(options.transport);
+      this.authenticated = options.authenticated ?? Boolean(this.oauthToken || this.getOAuthToken || this.username && this.password);
+      this.corsOriginMode = options.corsOriginMode ?? "auto";
+      this.wikibaseEndpointOpt = options.wikibaseEndpoint;
+      if (options.endpoint?.trim()) {
+        this.resolvedEndpoint = options.endpoint.trim();
+        this.probeCandidates = [this.resolvedEndpoint];
+      } else {
+        const spec = resolveSiteEndpointCandidates(options.site);
+        this.resolvedEndpoint = spec.directEndpoint ?? null;
+        this.probeCandidates = spec.directEndpoint ? [spec.directEndpoint] : spec.probeCandidates ?? [];
+      }
+      this.transport = options.transport ?? new FetchHttpTransport({
+        userAgent: this.isBrowser ? void 0 : options.userAgent ?? SCHEMANIX_MW_USER_AGENT,
+        apiUserAgent: options.apiUserAgent ?? SCHEMANIX_MW_API_USER_AGENT,
+        getAuthHeaders: async (url) => {
+          if (!this.isPrimaryEndpointOrigin(url)) return {};
+          const rawTok = this.oauthToken ?? await this.getOAuthToken?.();
+          if (!rawTok?.trim()) return {};
+          const headerVal = formatOAuthBearerHeader(rawTok);
+          return headerVal ? { Authorization: headerVal } : {};
+        },
+        getCookieHeader: (url) => this.isPrimaryEndpointOrigin(url) ? this.cookieJar.getCookieHeader(url) : void 0,
+        onSetCookie: (url, setCookies) => {
+          if (this.isPrimaryEndpointOrigin(url)) {
+            this.cookieJar.setCookiesFromUrl(url, setCookies);
+          }
+        },
+        fetchImpl: options.fetchImpl
+      });
+      this.limiter = options.disableRateLimiting ? null : new TokenBucketLimiter({
+        requestsPerSecond: options.maxRequestsPerSecond ?? 10,
+        burstCapacity: Math.max(1, Math.ceil(options.maxRequestsPerSecond ?? 10)),
+        maxConcurrent: 4
+      });
+      this.mutationLimiter = options.disableRateLimiting ? null : new TokenBucketLimiter({
+        requestsPerSecond: options.maxMutationsPerSecond ?? 1,
+        burstCapacity: 1,
+        maxConcurrent: 1
+      });
+      this.maxlag = options.maxlag === void 0 ? 5 : options.maxlag;
+    }
+    get endpoint() {
+      return this.resolvedEndpoint;
+    }
+    get hasBotCredentials() {
+      return Boolean(this.username && this.password && !this.oauthToken && !this.getOAuthToken);
+    }
+    get mayHaveAuthSession() {
+      return this.authenticated || this.isBrowser || this.customTransportProvided;
+    }
+    isPrimaryEndpointOrigin(url) {
+      let targetOrigin;
+      try {
+        targetOrigin = new URL(url).origin;
+      } catch {
+        return false;
+      }
+      if (this.resolvedEndpoint) {
+        try {
+          return new URL(this.resolvedEndpoint).origin === targetOrigin;
+        } catch {
+          return false;
+        }
+      }
+      return this.probeCandidates.some((cand) => {
+        try {
+          return new URL(cand).origin === targetOrigin;
+        } catch {
+          return false;
+        }
+      });
+    }
+    shouldSendAnonymousOrigin(endpointUrl) {
+      if (this.corsOriginMode === "anonymous") return true;
+      if (this.corsOriginMode === "omit") return false;
+      if (!this.isBrowser) return false;
+      if (!this.browserOrigin || this.browserOrigin === "null") return true;
+      try {
+        return new URL(endpointUrl).origin !== this.browserOrigin;
+      } catch {
+        return true;
+      }
+    }
+    buildUrl(endpointUrl, params) {
+      const search = new URLSearchParams();
+      for (const [k, v] of Object.entries(params)) {
+        if (v === void 0 || v === false) continue;
+        search.set(k, v === true ? "1" : String(v));
+      }
+      search.set("format", "json");
+      search.set("formatversion", "2");
+      if (this.shouldSendAnonymousOrigin(endpointUrl) && !search.has("origin")) {
+        search.set("origin", "*");
+      }
+      const sep = endpointUrl.includes("?") ? "&" : "?";
+      return `${endpointUrl}${sep}${search.toString()}`;
+    }
+    async sleepWithSignal(ms, signal) {
+      if (ms <= 0) return;
+      if (signal?.aborted) {
+        throw new MediaWikiApiError("ABORTED", "MediaWiki request aborted");
+      }
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, ms);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new MediaWikiApiError("ABORTED", "MediaWiki request aborted"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+    async dispatchFetch(url, init, signal) {
+      if (signal?.aborted) {
+        throw new MediaWikiApiError("ABORTED", "MediaWiki request aborted");
+      }
+      const finalInit = { ...init, signal };
+      if (this.isBrowser && finalInit.credentials === void 0) {
+        finalInit.credentials = this.shouldSendAnonymousOrigin(url) ? "omit" : "include";
+      }
+      const exec = () => this.transport.fetch(url, finalInit);
+      const res = this.limiter ? await this.limiter.schedule(exec, signal) : await exec();
+      if (res.status === 429) {
+        const retryRaw = Number(res.headers.get("retry-after"));
+        const delayMs = Number.isFinite(retryRaw) && retryRaw > 0 ? Math.min(2e3, retryRaw * 1e3) : 500;
+        await this.sleepWithSignal(delayMs, signal);
+        return this.limiter ? this.limiter.schedule(exec, signal) : exec();
+      }
+      return res;
+    }
+    async resolveEndpoint(signal) {
+      if (this.resolvedEndpoint) return this.resolvedEndpoint;
+      if (this.endpointPromise) return this.endpointPromise;
+      this.endpointPromise = (async () => {
+        const errors = [];
+        for (const candidate of this.probeCandidates) {
+          try {
+            const url = this.buildUrl(candidate, SITEINFO_PARAMS);
+            const res = await this.dispatchFetch(url, { method: "GET" }, signal);
+            if (!res.ok) {
+              errors.push(`${candidate} -> HTTP ${res.status}`);
+              continue;
+            }
+            const json2 = await res.json();
+            if (json2?.query?.general?.sitename) {
+              this.resolvedEndpoint = candidate;
+              this.siteInfoCache = parseSiteInfo(json2);
+              return candidate;
+            }
+            errors.push(`${candidate} -> missing query.general.sitename`);
+          } catch (err) {
+            if (signal?.aborted) throw err;
+            errors.push(`${candidate} -> ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        throw new MediaWikiApiError(
+          "ENDPOINT_DISCOVERY_FAILED",
+          `Unable to discover MediaWiki api.php endpoint (${errors.join("; ")})`
+        );
+      })().finally(() => {
+        this.endpointPromise = null;
+      });
+      return this.endpointPromise;
+    }
+    async request(params, reqOptions = {}) {
+      const endpoint = await this.resolveEndpoint(reqOptions.signal);
+      return this.requestAtEndpoint(endpoint, params, reqOptions);
+    }
+    async requestAtEndpoint(endpoint, params, reqOptions = {}) {
+      if (!reqOptions.skipAutoLogin && this.hasBotCredentials && !this.loggedIn && this.isPrimaryEndpointOrigin(endpoint)) {
+        await this.login(reqOptions.signal);
+      }
+      const method = reqOptions.method ?? "GET";
+      let res;
+      if (method === "POST") {
+        const body = new URLSearchParams();
+        for (const [k, v] of Object.entries(params)) {
+          if (v === void 0 || v === false) continue;
+          body.set(k, v === true ? "1" : String(v));
+        }
+        body.set("format", "json");
+        body.set("formatversion", "2");
+        const postUrl = this.shouldSendAnonymousOrigin(endpoint) ? `${endpoint}${endpoint.includes("?") ? "&" : "?"}origin=*` : endpoint;
+        res = await this.dispatchFetch(
+          postUrl,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+            body: body.toString()
+          },
+          reqOptions.signal
+        );
+      } else {
+        const url = this.buildUrl(endpoint, params);
+        res = await this.dispatchFetch(url, { method: "GET" }, reqOptions.signal);
+      }
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        throw new MediaWikiApiError(
+          `HTTP_${res.status}`,
+          `MediaWiki HTTP ${res.status} ${res.statusText}: ${text}`,
+          res.status
+        );
+      }
+      const payload = await res.json();
+      if (payload && typeof payload === "object" && payload.error) {
+        throw new MediaWikiApiError(
+          payload.error.code ?? "MEDIAWIKI_ERROR",
+          payload.error.info ?? "Unknown MediaWiki API error"
+        );
+      }
+      return payload;
+    }
+    invalidateSiteInfo() {
+      this.siteInfoCache = null;
+    }
+    invalidateCurrentUser() {
+      this.currentUserCache = null;
+    }
+    async login(signal) {
+      if (!this.username || !this.password) {
+        throw new MediaWikiApiError(
+          "MISSING_CREDENTIALS",
+          "MediaWiki login requires username and password (BotPassword)."
+        );
+      }
+      if (this.loginPromise) return this.loginPromise;
+      this.loginPromise = (async () => {
+        const endpoint = await this.resolveEndpoint(signal);
+        const tokenResp = await this.requestAtEndpoint(
+          endpoint,
+          { action: "query", meta: "tokens", type: "login" },
+          { signal, skipAutoLogin: true }
+        );
+        const lgtoken = tokenResp.query?.tokens?.logintoken;
+        if (!lgtoken) {
+          throw new MediaWikiApiError("LOGIN_TOKEN_MISSING", "MediaWiki did not return a login token");
+        }
+        const loginResp = await this.requestAtEndpoint(
+          endpoint,
+          {
+            action: "login",
+            lgname: this.username,
+            lgpassword: this.password,
+            lgtoken
+          },
+          { method: "POST", signal, skipAutoLogin: true }
+        );
+        const res = loginResp.login;
+        if (!res || res.result !== "Success") {
+          throw new MediaWikiApiError(
+            "LOGIN_FAILED",
+            `MediaWiki login failed (${res?.result ?? "Unknown"}): ${res?.reason ?? "Authentication rejected"}`
+          );
+        }
+        this.loggedIn = true;
+        this.currentUserCache = null;
+        return {
+          userid: res.lguserid ?? 0,
+          username: res.lgusername ?? this.username
+        };
+      })().finally(() => {
+        this.loginPromise = null;
+      });
+      return this.loginPromise;
+    }
+    async getCurrentUser(options = {}) {
+      if (this.currentUserCache && !options.refresh) {
+        return this.currentUserCache;
+      }
+      if (this.currentUserPromise && !options.refresh) {
+        return this.currentUserPromise;
+      }
+      this.currentUserPromise = (async () => {
+        const raw = await this.request(
+          {
+            action: "query",
+            meta: "userinfo",
+            uiprop: "groups|rights|editcount"
+          },
+          { signal: options.signal }
+        );
+        const ui = raw.query?.userinfo;
+        const id = typeof ui?.id === "number" ? ui.id : 0;
+        const anon = Boolean(ui?.anon) || Boolean(ui?.temp) || id <= 0 || !ui?.name;
+        const user = {
+          id,
+          name: ui?.name ?? "",
+          anon,
+          editcount: ui?.editcount,
+          groups: ui?.groups ?? [],
+          rights: ui?.rights ?? []
+        };
+        this.currentUserCache = user;
+        return user;
+      })().finally(() => {
+        this.currentUserPromise = null;
+      });
+      return this.currentUserPromise;
+    }
+    async getSiteInfo(signal) {
+      if (this.siteInfoCache) return this.siteInfoCache;
+      if (this.siteInfoPromise) return this.siteInfoPromise;
+      this.siteInfoPromise = (async () => {
+        await this.resolveEndpoint(signal);
+        if (this.siteInfoCache) return this.siteInfoCache;
+        const raw = await this.request(SITEINFO_PARAMS, { signal });
+        const parsed = parseSiteInfo(raw);
+        this.siteInfoCache = parsed;
+        return parsed;
+      })().finally(() => {
+        this.siteInfoPromise = null;
+      });
+      return this.siteInfoPromise;
+    }
+    async queryPagesBatch(key, items, options) {
+      if (items.length === 0) {
+        return { pages: [], normalizedMap: {}, redirectMap: {} };
+      }
+      const normalizedMap = {};
+      const redirectMap = {};
+      const pages = [];
+      const propList = options.includeExtracts === false ? "info|pageprops|categories|description|revisions" : "info|extracts|pageprops|categories|description|revisions";
+      const categoryPrefix = this.siteInfoCache?.namespaces[14]?.name;
+      for (let i = 0; i < items.length; i += MAX_MEDIAWIKI_BATCH_SIZE) {
+        const chunk = items.slice(i, i + MAX_MEDIAWIKI_BATCH_SIZE);
+        const params = {
+          action: "query",
+          [key]: chunk.join("|"),
+          prop: propList,
+          inprop: "protection|url|watchers",
+          rvprop: "ids|timestamp|user",
+          cllimit: "max",
+          redirects: options.followRedirects ? 1 : void 0
+        };
+        if (options.includeExtracts !== false) {
+          params.exintro = 1;
+          params.explaintext = 1;
+        }
+        const raw = await this.request(params, { signal: options.signal });
+        for (const n of raw.query?.normalized ?? []) {
+          if (n.from && n.to) normalizedMap[n.from] = n.to;
+        }
+        for (const r of raw.query?.redirects ?? []) {
+          if (r.from && r.to) redirectMap[r.from] = r.to;
+        }
+        const reverseRedirect = /* @__PURE__ */ new Map();
+        for (const [from, to] of Object.entries(redirectMap)) {
+          reverseRedirect.set(to, from);
+        }
+        for (const p of raw.query?.pages ?? []) {
+          const title = p.title ?? "";
+          const protection = (p.protection ?? []).filter((rule) => rule.type && rule.level).map((rule) => ({
+            type: rule.type,
+            level: rule.level,
+            expiry: rule.expiry
+          }));
+          const categories = (p.categories ?? []).map((c) => c.title).filter((t) => Boolean(t)).map((t) => stripCategoryPrefix(t, categoryPrefix));
+          pages.push({
+            pageid: p.pageid,
+            ns: p.ns ?? 0,
+            title,
+            missing: Boolean(p.missing),
+            redirect: Boolean(p.redirect) || reverseRedirect.has(title),
+            redirectTarget: options.followRedirects && reverseRedirect.has(title) ? title : void 0,
+            length: p.length,
+            touched: p.touched,
+            lastrevid: p.lastrevid,
+            watchers: typeof p.watchers === "number" ? p.watchers : void 0,
+            contentmodel: p.contentmodel,
+            pagelanguage: p.pagelanguage,
+            fullurl: p.fullurl,
+            extract: p.extract,
+            description: p.description,
+            wikibaseItem: p.pageprops?.wikibase_item,
+            lastrevUser: p.revisions?.[0]?.user,
+            categories,
+            protection
+          });
+        }
+      }
+      return { pages, normalizedMap, redirectMap };
+    }
+    async getPagesByTitle(titles, options = {}) {
+      const clean = titles.map((t) => t.trim()).filter(Boolean);
+      return this.queryPagesBatch("titles", clean, options);
+    }
+    async getPagesById(pageIds, options = {}) {
+      const clean = pageIds.map((id) => String(id).trim()).filter(Boolean);
+      return this.queryPagesBatch("pageids", clean, options);
+    }
+    async resolveRedirectTarget(title, signal) {
+      const raw = await this.request(
+        {
+          action: "query",
+          titles: title,
+          redirects: 1,
+          prop: "info"
+        },
+        { signal }
+      );
+      const page = raw.query?.pages?.[0];
+      if (!page || page.missing || !page.title) return null;
+      return {
+        targetTitle: page.title,
+        targetNs: page.ns ?? 0
+      };
+    }
+    async getLatestRevision(title, signal) {
+      const raw = await this.request(
+        {
+          action: "query",
+          titles: title,
+          prop: "revisions",
+          rvprop: "ids|timestamp|user|size|comment|content",
+          rvslots: "main",
+          rvlimit: 1
+        },
+        { signal }
+      );
+      const page = raw.query?.pages?.[0];
+      const rev = page?.revisions?.[0];
+      if (!page || page.missing || !rev || typeof rev.revid !== "number") return null;
+      const content = rev.slots?.main?.content ?? rev.content ?? "";
+      return {
+        pageid: page.pageid,
+        ns: page.ns,
+        title: page.title,
+        revid: rev.revid,
+        parentid: rev.parentid,
+        user: rev.user,
+        timestamp: rev.timestamp,
+        size: rev.size,
+        comment: rev.comment,
+        content
+      };
+    }
+    async getPageRevisions(title, options = {}) {
+      const raw = await this.request(
+        {
+          action: "query",
+          titles: title,
+          prop: "revisions",
+          rvprop: "ids|timestamp|user|size|comment",
+          rvlimit: options.limit ?? 20
+        },
+        { signal: options.signal }
+      );
+      const page = raw.query?.pages?.[0];
+      if (!page || page.missing) return [];
+      return (page.revisions ?? []).filter((r) => typeof r.revid === "number").map((r) => ({
+        revid: r.revid,
+        parentid: r.parentid,
+        user: r.user,
+        timestamp: r.timestamp,
+        size: r.size,
+        comment: r.comment
+      }));
+    }
+    async getRevisionById(revid, signal) {
+      const raw = await this.request(
+        {
+          action: "query",
+          revids: String(revid),
+          prop: "revisions",
+          rvprop: "ids|timestamp|user|size|comment|content",
+          rvslots: "main"
+        },
+        { signal }
+      );
+      if (raw.query?.badrevids && String(revid) in raw.query.badrevids) {
+        return null;
+      }
+      const page = raw.query?.pages?.[0];
+      const rev = page?.revisions?.find((r) => r.revid === revid) ?? page?.revisions?.[0];
+      if (!page || !rev || typeof rev.revid !== "number") return null;
+      return {
+        pageid: page.pageid,
+        ns: page.ns,
+        title: page.title,
+        revid: rev.revid,
+        parentid: rev.parentid,
+        user: rev.user,
+        timestamp: rev.timestamp,
+        size: rev.size,
+        comment: rev.comment,
+        content: rev.slots?.main?.content ?? rev.content ?? ""
+      };
+    }
+    async getPageStructure(title, signal) {
+      const raw = await this.request(
+        {
+          action: "parse",
+          page: title,
+          prop: "sections|links|templates"
+        },
+        { signal }
+      );
+      const p = raw.parse ?? {};
+      const sections = [];
+      for (const s of p.sections ?? []) {
+        const idx = Number(s.index);
+        if (!Number.isFinite(idx) || idx < 1) continue;
+        const cleanLine = (s.line ?? "").replace(/<[^>]+>/g, "").trim();
+        sections.push({
+          index: idx,
+          line: cleanLine,
+          anchor: s.anchor ?? "",
+          number: s.number ?? String(idx),
+          level: Number(s.level) || 2,
+          byteoffset: typeof s.byteoffset === "number" ? s.byteoffset : void 0
+        });
+      }
+      const mapLinks = (items) => (items ?? []).filter((l) => typeof l.title === "string" && l.title.length > 0).map((l) => ({
+        ns: l.ns ?? 0,
+        title: l.title,
+        exists: Boolean(l.exists)
+      }));
+      return {
+        pageid: p.pageid,
+        title: p.title ?? title,
+        revid: p.revid,
+        sections,
+        links: mapLinks(p.links),
+        templates: mapLinks(p.templates)
+      };
+    }
+    async getSectionWikitext(title, sectionIndex, signal) {
+      const raw = await this.request(
+        {
+          action: "parse",
+          page: title,
+          prop: "wikitext",
+          section: String(sectionIndex)
+        },
+        { signal }
+      );
+      const wt = raw.parse?.wikitext;
+      if (typeof wt === "string") return wt;
+      if (wt && typeof wt === "object" && typeof wt["*"] === "string") return wt["*"];
+      return "";
+    }
+    async getPageHtml(title, signal) {
+      const raw = await this.request(
+        {
+          action: "parse",
+          page: title,
+          prop: "text"
+        },
+        { signal }
+      );
+      const html = raw.parse?.text;
+      if (typeof html === "string") return html;
+      if (html && typeof html === "object" && typeof html["*"] === "string") return html["*"];
+      return "";
+    }
+    async getRandomPages(limit = 10, signal) {
+      const raw = await this.request(
+        {
+          action: "query",
+          list: "random",
+          rnnamespace: 0,
+          rnfilterredir: "nonredirects",
+          rnlimit: Math.max(1, Math.min(50, limit))
+        },
+        { signal }
+      );
+      return (raw.query?.random ?? []).filter((r) => typeof r.id === "number" && typeof r.title === "string").map((r) => ({
+        id: r.id,
+        ns: r.ns ?? 0,
+        title: r.title
+      }));
+    }
+    async getCategoryMembers(categoryTitle, options = {}) {
+      const catNs = this.siteInfoCache?.namespaces[14]?.name || "Category";
+      const fullCatTitle = categoryTitle.startsWith(`${catNs}:`) || /^Category:/i.test(categoryTitle) ? categoryTitle : `${catNs}:${categoryTitle}`;
+      const raw = await this.request(
+        {
+          action: "query",
+          list: "categorymembers",
+          cmtitle: fullCatTitle,
+          cmprop: "ids|title|type|timestamp|size",
+          cmlimit: Math.max(1, Math.min(500, options.limit ?? 100))
+        },
+        { signal: options.signal }
+      );
+      return (raw.query?.categorymembers ?? []).filter((m) => typeof m.pageid === "number" && typeof m.title === "string").map((m) => ({
+        pageid: m.pageid,
+        ns: m.ns ?? 0,
+        title: m.title,
+        type: m.type === "subcat" || m.type === "file" ? m.type : "page",
+        timestamp: m.timestamp,
+        size: m.size
+      }));
+    }
+    async searchPages(query, options = {}) {
+      const raw = await this.request(
+        {
+          action: "query",
+          list: "search",
+          srsearch: query,
+          srprop: "size|wordcount|timestamp|snippet",
+          srlimit: Math.max(1, Math.min(50, options.limit ?? 30)),
+          srnamespace: options.namespace
+        },
+        { signal: options.signal }
+      );
+      return (raw.query?.search ?? []).filter((s) => typeof s.title === "string").map((s) => ({
+        pageid: s.pageid,
+        ns: s.ns ?? 0,
+        title: s.title,
+        size: s.size,
+        wordcount: s.wordcount,
+        timestamp: s.timestamp,
+        snippet: s.snippet ? s.snippet.replace(/<[^>]+>/g, "").trim() : void 0
+      }));
+    }
+    async prefixSearch(prefix, options = {}) {
+      const raw = await this.request(
+        {
+          action: "query",
+          list: "prefixsearch",
+          pssearch: prefix,
+          pslimit: Math.max(1, Math.min(50, options.limit ?? 20)),
+          psnamespace: options.namespace ?? 0
+        },
+        { signal: options.signal }
+      );
+      return (raw.query?.prefixsearch ?? []).filter((s) => typeof s.title === "string").map((s) => ({
+        pageid: s.pageid,
+        ns: s.ns ?? (options.namespace ?? 0),
+        title: s.title
+      }));
+    }
+    async getRecentChanges(options = {}) {
+      const raw = await this.request(
+        {
+          action: "query",
+          list: "recentchanges",
+          rcnamespace: 0,
+          rctype: "edit|new",
+          rcprop: "title|ids|sizes|timestamp|user|comment",
+          rclimit: Math.max(1, Math.min(50, options.limit ?? 30))
+        },
+        { signal: options.signal }
+      );
+      return (raw.query?.recentchanges ?? []).filter((rc) => typeof rc.pageid === "number" && typeof rc.title === "string").map((rc) => ({
+        rcid: rc.rcid,
+        pageid: rc.pageid,
+        revid: rc.revid ?? 0,
+        ns: rc.ns ?? 0,
+        title: rc.title,
+        user: rc.user,
+        timestamp: rc.timestamp,
+        newlen: rc.newlen,
+        comment: rc.comment
+      }));
+    }
+    async getUserProfileAndContribs(username, options = {}) {
+      const raw = await this.request(
+        {
+          action: "query",
+          list: "users|usercontribs",
+          ususers: username,
+          usprop: "editcount|groups|registration",
+          ucuser: username,
+          ucprop: "ids|title|timestamp|comment|size",
+          uclimit: Math.max(1, Math.min(50, options.limit ?? 25))
+        },
+        { signal: options.signal }
+      );
+      const rawUser = raw.query?.users?.[0];
+      const user = {
+        userid: rawUser?.userid,
+        name: rawUser?.name ?? username,
+        missing: Boolean(rawUser?.missing) || !rawUser,
+        editcount: rawUser?.editcount,
+        registration: rawUser?.registration,
+        groups: rawUser?.groups ?? []
+      };
+      const contribs = (raw.query?.usercontribs ?? []).filter((c) => typeof c.pageid === "number" && typeof c.title === "string").map((c) => ({
+        userid: c.userid,
+        user: c.user ?? user.name,
+        pageid: c.pageid,
+        revid: c.revid ?? 0,
+        parentid: c.parentid,
+        ns: c.ns ?? 0,
+        title: c.title,
+        timestamp: c.timestamp,
+        comment: c.comment,
+        size: c.size
+      }));
+      return { user, contribs };
+    }
+    async getAllPages(options) {
+      const raw = await this.request(
+        {
+          action: "query",
+          list: "allpages",
+          apnamespace: options.namespace ?? 0,
+          apprefix: options.prefix,
+          aplimit: Math.max(1, Math.min(100, options.limit ?? 50))
+        },
+        { signal: options.signal }
+      );
+      return (raw.query?.allpages ?? []).filter((p) => typeof p.pageid === "number" && typeof p.title === "string").map((p) => ({
+        pageid: p.pageid,
+        ns: p.ns ?? (options.namespace ?? 0),
+        title: p.title
+      }));
+    }
+    get wikibaseDisabled() {
+      return this.wikibaseEndpointOpt === false;
+    }
+    hasKnownWikibaseSupportSync() {
+      if (this.wikibaseDisabled) return false;
+      if (typeof this.wikibaseEndpointOpt === "string" && this.wikibaseEndpointOpt.trim()) {
+        return true;
+      }
+      if (this.siteInfoCache?.wikibaseRepoUrl || this.siteInfoCache?.dbname === "wikidatawiki") {
+        return true;
+      }
+      if (this.resolvedEndpoint) {
+        try {
+          const host = new URL(this.resolvedEndpoint).hostname;
+          if (/(^|\.)((wikipedia|wiktionary|wikisource|wikibooks|wikiversity|wikiquote|wikivoyage|wikinews|wikidata|wikimedia|mediawiki)\.org)$/i.test(
+            host
+          )) {
+            return true;
+          }
+        } catch {
+        }
+      }
+      return false;
+    }
+    async resolveWikibaseEndpoint(signal) {
+      if (this.wikibaseDisabled) return null;
+      if (typeof this.wikibaseEndpointOpt === "string" && this.wikibaseEndpointOpt.trim()) {
+        return this.wikibaseEndpointOpt.trim();
+      }
+      const siteInfo = await this.getSiteInfo(signal);
+      const primaryEndpoint = await this.resolveEndpoint(signal);
+      if (siteInfo.dbname === "wikidatawiki") {
+        return primaryEndpoint;
+      }
+      try {
+        const host = new URL(primaryEndpoint).hostname;
+        if (/(^|\.)wikidata\.org$/i.test(host)) {
+          return primaryEndpoint;
+        }
+      } catch {
+      }
+      if (siteInfo.wikibaseRepoUrl) {
+        const repo = siteInfo.wikibaseRepoUrl.trim().replace(/\/+$/, "");
+        if (repo.endsWith("api.php")) return repo;
+        if (repo) return `${repo}/w/api.php`;
+      }
+      return "https://www.wikidata.org/w/api.php";
+    }
+    async getWikibaseEntity(id, options = {}) {
+      const normId = normalizeWikibaseId(id);
+      if (!normId) return null;
+      const wbEndpoint = await this.resolveWikibaseEndpoint(options.signal);
+      if (!wbEndpoint) return null;
+      const siteInfo = this.siteInfoCache ?? await this.getSiteInfo(options.signal).catch(() => null);
+      const lang = options.lang ?? siteInfo?.lang ?? "en";
+      const preferredSite = options.preferredSite ?? (siteInfo?.dbname || void 0);
+      const raw = await this.requestAtEndpoint(
+        wbEndpoint,
+        {
+          action: "wbgetentities",
+          ids: normId,
+          props: "info|sitelinks|aliases|labels|descriptions|claims"
+        },
+        { signal: options.signal }
+      );
+      const rawEntity = raw.entities?.[normId] ?? Object.values(raw.entities ?? {})[0];
+      if (!rawEntity || rawEntity.missing !== void 0 && rawEntity.missing !== false) {
+        return null;
+      }
+      const referencedIds = collectReferencedWikibaseIds(rawEntity, MAX_MEDIAWIKI_BATCH_SIZE);
+      const missingLabelIds = referencedIds.filter((refId) => !this.entityLabelCache.has(refId));
+      if (missingLabelIds.length > 0) {
+        const languages = lang === "en" ? "en" : `${lang}|en`;
+        try {
+          const labelResp = await this.requestAtEndpoint(
+            wbEndpoint,
+            {
+              action: "wbgetentities",
+              ids: missingLabelIds.join("|"),
+              props: "labels",
+              languages
+            },
+            { signal: options.signal }
+          );
+          for (const reqId of missingLabelIds) {
+            const ent = labelResp.entities?.[reqId];
+            const val = ent?.labels?.[lang]?.value ?? ent?.labels?.en?.value ?? Object.values(ent?.labels ?? {})[0]?.value ?? "";
+            this.entityLabelCache.set(reqId, val);
+          }
+        } catch {
+        }
+      }
+      const labelMap = /* @__PURE__ */ new Map();
+      for (const refId of referencedIds) {
+        const cached = this.entityLabelCache.get(refId);
+        if (cached) labelMap.set(refId, cached);
+      }
+      if (rawEntity.id) {
+        const selfLabel = rawEntity.labels?.[lang]?.value ?? rawEntity.labels?.en?.value ?? Object.values(rawEntity.labels ?? {})[0]?.value;
+        if (selfLabel) labelMap.set(rawEntity.id.toUpperCase(), selfLabel);
+      }
+      return normalizeWikibaseEntity(rawEntity, {
+        requestedId: normId,
+        lang,
+        preferredSite,
+        labels: labelMap
+      });
+    }
+    invalidateTokens() {
+      this.csrfTokenCache = null;
+      this.watchTokenCache = null;
+    }
+    async getActionToken(type2, options = {}) {
+      if (!options.refresh) {
+        const cached = type2 === "csrf" ? this.csrfTokenCache : this.watchTokenCache;
+        if (cached) return cached;
+      }
+      const raw = await this.request(
+        {
+          action: "query",
+          meta: "tokens",
+          type: type2
+        },
+        { signal: options.signal }
+      );
+      const token = raw.query?.tokens?.[`${type2}token`];
+      if (!token) {
+        throw new MediaWikiApiError(
+          `${type2.toUpperCase()}_TOKEN_MISSING`,
+          `MediaWiki did not return a ${type2} token`
+        );
+      }
+      if (type2 === "csrf") {
+        this.csrfTokenCache = token;
+      } else {
+        this.watchTokenCache = token;
+      }
+      return token;
+    }
+    async runWithActionToken(type2, signal, fn) {
+      const exec = async () => {
+        const token = await this.getActionToken(type2, { signal });
+        try {
+          return await fn(token);
+        } catch (err) {
+          if (err instanceof MediaWikiApiError && err.code === "badtoken") {
+            const freshToken = await this.getActionToken(type2, { refresh: true, signal });
+            return await fn(freshToken);
+          }
+          throw err;
+        }
+      };
+      if (this.mutationLimiter) {
+        return this.mutationLimiter.schedule(exec, signal);
+      }
+      return exec();
+    }
+    async editPage(options) {
+      return this.runWithActionToken("csrf", options.signal, async (token) => {
+        const params = {
+          action: "edit",
+          title: options.title,
+          text: options.text,
+          summary: options.summary?.trim() || "Edited via Schemanix",
+          section: options.section !== void 0 ? String(options.section) : void 0,
+          baserevid: options.baserevid,
+          createonly: options.createonly ? true : void 0,
+          nocreate: options.nocreate ? true : void 0,
+          minor: options.minor ? true : void 0,
+          maxlag: this.maxlag === false ? void 0 : this.maxlag,
+          token
+        };
+        const raw = await this.request(params, { method: "POST", signal: options.signal });
+        const edit = raw.edit;
+        if (!edit || edit.result !== "Success") {
+          throw new MediaWikiApiError(
+            "EDIT_FAILED",
+            `MediaWiki edit failed for '${options.title}' (${edit?.result ?? "Unknown"})`
+          );
+        }
+        return {
+          result: edit.result,
+          pageid: edit.pageid,
+          title: edit.title ?? options.title,
+          newrevid: edit.newrevid,
+          oldrevid: edit.oldrevid,
+          newtimestamp: edit.newtimestamp,
+          nochange: edit.nochange
+        };
+      });
+    }
+    async movePage(options) {
+      return this.runWithActionToken("csrf", options.signal, async (token) => {
+        const raw = await this.request(
+          {
+            action: "move",
+            from: options.from,
+            to: options.to,
+            reason: options.reason?.trim() || "Moved via Schemanix",
+            movetalk: options.movetalk ?? true,
+            noredirect: options.noredirect ? true : void 0,
+            maxlag: this.maxlag === false ? void 0 : this.maxlag,
+            token
+          },
+          { method: "POST", signal: options.signal }
+        );
+        const move = raw.move;
+        if (!move) {
+          throw new MediaWikiApiError(
+            "MOVE_FAILED",
+            `MediaWiki move failed from '${options.from}' to '${options.to}'`
+          );
+        }
+        return {
+          from: move.from ?? options.from,
+          to: move.to ?? options.to,
+          reason: move.reason,
+          redirectcreated: move.redirectcreated,
+          talkfrom: move.talkfrom,
+          talkto: move.talkto
+        };
+      });
+    }
+    async watchPage(title, options = {}) {
+      return this.runWithActionToken("watch", options.signal, async (token) => {
+        const raw = await this.request(
+          {
+            action: "watch",
+            titles: title,
+            unwatch: options.unwatch ? true : void 0,
+            maxlag: this.maxlag === false ? void 0 : this.maxlag,
+            token
+          },
+          { method: "POST", signal: options.signal }
+        );
+        const item = raw.watch?.[0];
+        return {
+          title: item?.title ?? title,
+          watched: Boolean(item?.watched),
+          unwatched: Boolean(item?.unwatched)
+        };
+      });
+    }
+    async getWatchlist(options = {}) {
+      const raw = await this.request(
+        {
+          action: "query",
+          list: "watchlistraw",
+          wrprop: "changed",
+          wrlimit: Math.max(1, Math.min(500, options.limit ?? 100))
+        },
+        { signal: options.signal }
+      );
+      return (raw.query?.watchlistraw ?? []).filter((w) => typeof w.title === "string" && w.title.length > 0).map((w) => ({
+        ns: w.ns ?? 0,
+        title: w.title,
+        changed: w.changed
+      }));
+    }
+  };
+  var textEncoder2 = new TextEncoder();
+  var textDecoder2 = new TextDecoder();
+  function byteLength(text) {
+    return textEncoder2.encode(text).byteLength;
+  }
+  function parseDate(iso) {
+    if (!iso) return /* @__PURE__ */ new Date(0);
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? /* @__PURE__ */ new Date(0) : d;
+  }
+  function toJsonText(value) {
+    return JSON.stringify(value, null, 2) + "\n";
+  }
+  function ensureTrailingNewline(text) {
+    if (!text) return "";
+    return text.endsWith("\n") ? text : `${text}
+`;
+  }
+  function stripNsPrefix(fullTitle, nsName) {
+    if (nsName) {
+      const pfx = `${nsName}:`;
+      if (fullTitle.startsWith(pfx)) return fullTitle.slice(pfx.length);
+      if (fullTitle.toLowerCase().startsWith(pfx.toLowerCase())) {
+        return fullTitle.slice(pfx.length);
+      }
+    }
+    const colonIdx = fullTitle.indexOf(":");
+    return colonIdx > 0 ? fullTitle.slice(colonIdx + 1) : fullTitle;
+  }
+  var MediaWikiDriver = class {
+    id = "mediawiki";
+    name = "MediaWiki Action API Driver";
+    capabilities;
+    scopeDescriptions = {
+      "/site": "Wiki siteinfo metadata (sitename, lang, namespaces)",
+      "/pages": "Mainspace articles, sections, revisions, and redirects",
+      "/categories": "Category hierarchy browser (subcategories & pages)",
+      "/namespaces": "Non-main namespaces (Talk, Template, Help, User, ...)",
+      "/search": "Recent changes, full-text query, prefix, and by-id lookup",
+      "/wikidata": "Structured Wikibase / Wikidata entity JSON trees (Q-IDs)",
+      "/home/<user> (~)": "Public contributor profile, userpage, subpages & contributions"
+    };
+    statColumns = [
+      { key: "rev", aliases: ["revisions", "revid", "lastrevid"], header: "REV", align: "right", defaultSortDesc: true },
+      { key: "watchers", aliases: ["watch"], header: "WATCH", align: "right", unit: "", defaultSortDesc: true },
+      { key: "ns", aliases: ["namespace"], header: "NS", align: "right", defaultSortDesc: false },
+      { key: "qid", aliases: ["wikidata"], header: "QID", align: "left", defaultSortDesc: false },
+      { key: "words", aliases: ["wordcount"], header: "WORDS", align: "right", unit: "", defaultSortDesc: true }
+    ];
+    flagBadges = [
+      { metadataKey: "isRedirect", badge: "redir", aliases: ["redir", "redirect"] },
+      { metadataKey: "semiProtected", badge: "semi", aliases: ["semi", "autoconfirmed"] },
+      { metadataKey: "extendedProtected", badge: "ext", aliases: ["ext", "extendedconfirmed"] },
+      { metadataKey: "sysopProtected", badge: "sysop", aliases: ["sysop", "fullprotected"] }
+    ];
+    manualTopics = (() => {
+      const baseTopic = {
+        summary: "Universal MediaWiki Action API & Wikibase/Wikidata Schema Driver",
+        synopsis: [
+          "cat '/pages/<Title>/summary'",
+          "ls -lH -O rev,watchers,qid,flags /pages",
+          "ls -1N '/pages/<Title>/sections'",
+          "cd /wikidata/<QID>/claims"
+        ],
+        options: [
+          { flags: "rev, revisions", description: "Latest revision ID (sort/filter via -O rev, -s rev)" },
+          { flags: "watchers", description: "Number of watchers on the page (when reported by wiki)" },
+          { flags: "ns", description: "MediaWiki namespace ID (0=main, 1=Talk, 14=Category, ...)" },
+          { flags: "qid, wikidata", description: "Linked Wikibase/Wikidata item ID (e.g. Q7251)" },
+          { flags: "words", description: "Word count on /search/query results" },
+          { flags: "redir, semi, ext, sysop", description: "Flag badges for redirects and edit-protection levels" }
+        ],
+        notes: [
+          "/pages is an unbounded mainspace directory: stat/cd/cat resolve any valid title lazily on demand, while ls /pages shows active, random/, and recently visited pages.",
+          "MediaWiki #REDIRECT pages project as native POSIX symlinks; titles containing slashes (such as TCP/IP or OS/2) work both as /pages/TCP/IP and /pages/TCP\u2215IP.",
+          "Page sections under sections/ are fetched lazily per section to avoid downloading large reference lists, and /pages/<Title>/wikidata exposes normalized Wikibase JSON trees.",
+          "Use `originof` on any page to get its /wikidata/<QID> path, `pathof <QID|pageid|url>` to jump to a page, and `cd -o` to inspect the latest editor's /home/<user> space."
+        ],
+        examples: [
+          "cat '/pages/Alan Turing/summary'",
+          "ls -1N '/pages/Alan Turing/sections'",
+          "ls -lH -O rev,watchers,qid,flags /pages",
+          "ls -1N -w semi -s watchers /pages",
+          "json -r '.claims.date_of_birth[0].value' '/pages/Alan Turing/wikidata'",
+          "cd $(originof '/pages/Alan Turing')/claims",
+          "pathof Q7251",
+          "cd -o '/pages/Alan Turing'"
+        ]
+      };
+      return [
+        { name: "mediawiki", ...baseTopic },
+        { name: "wikipedia", ...baseTopic }
+      ];
+    })();
+    client;
+    activePage;
+    getActivePageFn;
+    publicEditPolicy;
+    defaultEditSummary;
+    optionsGetEnv;
+    shellGetEnv;
+    cacheTtlMs;
+    maxVisitedPages;
+    randomSampleSize;
+    now;
+    pageSummaryCache = /* @__PURE__ */ new Map();
+    pageByIdCache = /* @__PURE__ */ new Map();
+    redirectCache = /* @__PURE__ */ new Map();
+    latestRevisionCache = /* @__PURE__ */ new Map();
+    structureCache = /* @__PURE__ */ new Map();
+    sectionCache = /* @__PURE__ */ new Map();
+    htmlCache = /* @__PURE__ */ new Map();
+    revisionListCache = /* @__PURE__ */ new Map();
+    revisionByIdCache = /* @__PURE__ */ new Map();
+    categoryMembersCache = /* @__PURE__ */ new Map();
+    searchQueryCache = /* @__PURE__ */ new Map();
+    prefixQueryCache = /* @__PURE__ */ new Map();
+    userProfileCache = /* @__PURE__ */ new Map();
+    userSubpagesCache = /* @__PURE__ */ new Map();
+    visitedPages = /* @__PURE__ */ new Map();
+    visitedCategories = /* @__PURE__ */ new Set();
+    visitedNamespacePages = /* @__PURE__ */ new Map();
+    visitedSearchQueries = /* @__PURE__ */ new Set();
+    visitedPrefixes = /* @__PURE__ */ new Set();
+    visitedUsers = /* @__PURE__ */ new Set();
+    wikibaseEntityCache = /* @__PURE__ */ new Map();
+    visitedWikidataEntities = /* @__PURE__ */ new Map();
+    seenWikibaseItem = false;
+    authenticatedUser = null;
+    watchlistCache;
+    pendingSubpages = /* @__PURE__ */ new Set();
+    recentChangesCache;
+    randomCache;
+    constructor(options = {}) {
+      this.client = options.client ?? new MediaWikiClient(options);
+      this.activePage = options.activePage;
+      this.getActivePageFn = options.getActivePage;
+      this.publicEditPolicy = options.allowPublicEdit ? "allow-public" : options.publicEditPolicy ?? "user-only";
+      this.defaultEditSummary = options.defaultEditSummary?.trim() || "Edited via Schemanix";
+      this.optionsGetEnv = options.getEnv;
+      this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? 6e4);
+      this.maxVisitedPages = Math.max(10, options.maxVisitedPages ?? 100);
+      this.randomSampleSize = Math.max(1, Math.min(50, options.randomSampleSize ?? 10));
+      this.now = options.now ?? (() => Date.now());
+      const writable = this.client.mayHaveAuthSession;
+      this.capabilities = {
+        readOnly: !writable,
+        supportsRename: writable,
+        supportsSymlinks: writable,
+        supportsMkdir: writable,
+        maxRequestsPerSecond: 10
+      };
+    }
+    bindEnv(getEnv) {
+      this.shellGetEnv = getEnv;
+    }
+    getEnvValue(key) {
+      const shellVal = this.shellGetEnv?.(key);
+      if (shellVal !== void 0) return shellVal;
+      return this.optionsGetEnv?.(key);
+    }
+    isPublicEditAllowed() {
+      if (this.publicEditPolicy === "allow-public") return true;
+      const envVal = this.getEnvValue("SNX_MW_ALLOW_PUBLIC_EDIT");
+      return Boolean(envVal && /^(1|true|yes)$/i.test(envVal.trim()));
+    }
+    isOwnUserTitle(fullTitle, username, siteInfo) {
+      const userNs = siteInfo.namespaces[2]?.name || "User";
+      const userTalkNs = siteInfo.namespaces[3]?.name || "User talk";
+      const colonIdx = fullTitle.indexOf(":");
+      if (colonIdx <= 0) return false;
+      const nsPrefix = fullTitle.slice(0, colonIdx).trim().toLowerCase();
+      if (nsPrefix !== userNs.toLowerCase() && nsPrefix !== userTalkNs.toLowerCase() && nsPrefix !== "user" && nsPrefix !== "user talk") {
+        return false;
+      }
+      const bare = fullTitle.slice(colonIdx + 1).replace(/_/g, " ").trim();
+      const normUser = username.replace(/_/g, " ").trim();
+      return bare.toLowerCase() === normUser.toLowerCase() || bare.toLowerCase().startsWith(`${normUser.toLowerCase()}/`);
+    }
+    canWriteTitleSync(fullTitle, siteInfo) {
+      const me = this.authenticatedUser;
+      if (!me || me.anon || !me.name) return false;
+      return this.isOwnUserTitle(fullTitle, me.name, siteInfo) || this.isPublicEditAllowed();
+    }
+    async requireAuthenticatedUser(vfsPath, signal) {
+      if (!this.client.mayHaveAuthSession) {
+        throw VFSError.erofs(
+          vfsPath,
+          `EROFS: anonymous MediaWiki mount is read-only ('${vfsPath}'). Configure MW_OAUTH_TOKEN or MW_USERNAME/MW_PASSWORD.`
+        );
+      }
+      if (!this.authenticatedUser) {
+        await this.resolveHomeDirectory(signal);
+      }
+      if (!this.authenticatedUser || this.authenticatedUser.anon || !this.authenticatedUser.name) {
+        throw VFSError.erofs(vfsPath, `EROFS: authentication required to modify '${vfsPath}'.`);
+      }
+      return this.authenticatedUser;
+    }
+    async assertCanMutateTitle(fullTitle, vfsPath, siteInfo, actionType, signal) {
+      const me = await this.requireAuthenticatedUser(vfsPath, signal);
+      if (!this.isOwnUserTitle(fullTitle, me.name, siteInfo) && !this.isPublicEditAllowed()) {
+        throw VFSError.erofs(
+          vfsPath,
+          `EROFS: Public namespace writes are locked by default; pass '--allow-public-edit' (or 'export SNX_MW_ALLOW_PUBLIC_EDIT=1') to edit live wiki pages ('${fullTitle}').`
+        );
+      }
+      const summary = await this.getPageSummary(fullTitle, signal).catch(() => null);
+      if (summary && !summary.missing) {
+        for (const rule of summary.protection) {
+          if (rule.type === actionType && rule.level) {
+            const level = rule.level.toLowerCase();
+            const hasRight = me.groups.some((g) => g.toLowerCase() === level) || me.rights.some((r) => r.toLowerCase() === level);
+            if (!hasRight) {
+              throw VFSError.erofs(
+                vfsPath,
+                `EROFS: '${fullTitle}' is ${rule.level}-protected against ${actionType}.`
+              );
+            }
+          }
+        }
+      }
+      return { me, summary };
+    }
+    mapMutationApiError(err, vfsPath) {
+      if (err instanceof MediaWikiApiError) {
+        if (err.code === "editconflict" || err.code === "articleexists") {
+          throw VFSError.eexist(
+            vfsPath,
+            `EEXIST: Edit conflict or target already exists at '${vfsPath}': ${err.message}`
+          );
+        }
+        if (err.code === "missingtitle" || err.code === "cantcreate") {
+          throw VFSError.enoent(vfsPath, `ENOENT: ${err.message}`);
+        }
+        if (err.code === "protectedpage" || err.code === "readonly" || err.code === "permissiondenied" || err.code === "blocked" || err.code === "cantmove") {
+          throw VFSError.erofs(vfsPath, `EROFS: ${err.message}`);
+        }
+      }
+      throw err;
+    }
+    async getWatchlistCached(signal) {
+      const hit = this.getCached(this.watchlistCache);
+      if (hit) return hit;
+      const list = await this.client.getWatchlist({ signal });
+      this.watchlistCache = this.makeTimed(list);
+      return list;
+    }
+    setActivePage(page) {
+      this.activePage = page;
+    }
+    getActivePage() {
+      const raw = this.getActivePageFn?.() || this.activePage;
+      const trimmed = raw?.trim();
+      return trimmed ? trimmed.replace(/_/g, " ") : void 0;
+    }
+    async resolveActivePageVfsTarget(active, signal) {
+      if (!active.includes(":")) {
+        return `/pages/${encodeTitleSegment(active)}`;
+      }
+      const siteInfo = await this.client.getSiteInfo(signal);
+      return this.resolveTitleStringToVfsPath(active, siteInfo);
+    }
+    async resolveHomeDirectory(signal) {
+      if (!this.client.mayHaveAuthSession) {
+        return null;
+      }
+      const me = await this.client.getCurrentUser({ signal });
+      if (me.anon || !me.name) {
+        this.authenticatedUser = null;
+        return null;
+      }
+      this.authenticatedUser = me;
+      this.visitedUsers.add(me.name);
+      return {
+        username: me.name,
+        homePath: `/home/${encodeTitleSegment(me.name)}`
+      };
+    }
+    getCached(entry) {
+      if (!entry) return void 0;
+      if (this.now() >= entry.expiresAt) return void 0;
+      return entry.value;
+    }
+    makeTimed(value) {
+      return {
+        value,
+        expiresAt: this.now() + this.cacheTtlMs
+      };
+    }
+    touchVisitedPage(summary) {
+      if (summary.missing || summary.redirect || summary.ns !== 0) return;
+      const key = summary.title;
+      if (this.visitedPages.has(key)) {
+        this.visitedPages.delete(key);
+      }
+      this.visitedPages.set(key, summary);
+      while (this.visitedPages.size > this.maxVisitedPages) {
+        const oldest = this.visitedPages.keys().next().value;
+        if (oldest === void 0) break;
+        this.visitedPages.delete(oldest);
+      }
+    }
+    invalidatePath(path) {
+      const norm = normalizePath(path);
+      const segs = splitPath(norm);
+      if (segs.length === 0) {
+        this.pageSummaryCache.clear();
+        this.redirectCache.clear();
+        this.latestRevisionCache.clear();
+        this.structureCache.clear();
+        this.sectionCache.clear();
+        this.htmlCache.clear();
+        this.revisionListCache.clear();
+        this.wikibaseEntityCache.clear();
+        this.authenticatedUser = null;
+        this.watchlistCache = void 0;
+        this.client.invalidateCurrentUser();
+        this.randomCache = void 0;
+        return;
+      }
+      if (segs[0] === "home" && segs.length >= 2) {
+        const rawUser = decodeTitleSegment(segs[1]).replace(/_/g, " ");
+        this.userProfileCache.delete(rawUser);
+        this.userSubpagesCache.delete(rawUser);
+        if (segs[2] === "watchlist") {
+          this.watchlistCache = void 0;
+        }
+        return;
+      }
+      if (segs[0] === "site") {
+        this.client.invalidateSiteInfo();
+        return;
+      }
+      if (segs[0] === "wikidata") {
+        if (segs.length === 1) {
+          this.wikibaseEntityCache.clear();
+        } else {
+          const qid = normalizeWikibaseId(segs[1]);
+          if (qid) this.wikibaseEntityCache.delete(qid);
+        }
+        return;
+      }
+      if (segs[0] === "pages") {
+        if (segs.length === 1 || segs[1] === "random") {
+          this.randomCache = void 0;
+        }
+        if (segs.length >= 2 && segs[1] !== "random" && segs[1] !== "active") {
+          const { rawTitle } = splitPageAndAttrSegments(segs.slice(1));
+          this.invalidatePageTitle(rawTitle);
+        }
+      }
+    }
+    invalidatePageTitle(rawTitle) {
+      const keys = /* @__PURE__ */ new Set([rawTitle, rawTitle.replace(/_/g, " ")]);
+      for (const k of keys) {
+        const cachedQid = this.pageSummaryCache.get(k)?.value.wikibaseItem;
+        if (cachedQid) {
+          const normQid = normalizeWikibaseId(cachedQid);
+          if (normQid) this.wikibaseEntityCache.delete(normQid);
+        }
+        this.pageSummaryCache.delete(k);
+        this.redirectCache.delete(k);
+        this.latestRevisionCache.delete(k);
+        this.structureCache.delete(k);
+        this.revisionListCache.delete(k);
+        for (const secKey of this.sectionCache.keys()) {
+          if (secKey.startsWith(`${k}\0`)) {
+            this.sectionCache.delete(secKey);
+          }
+        }
+        this.htmlCache.delete(k);
+      }
+    }
+    async getPageSummary(rawTitle, signal) {
+      const cacheKey = rawTitle.replace(/_/g, " ");
+      const hit = this.getCached(this.pageSummaryCache.get(cacheKey));
+      if (hit) return hit;
+      const batch = await this.client.getPagesByTitle([rawTitle], {
+        followRedirects: false,
+        includeExtracts: true,
+        signal
+      });
+      const page = batch.pages[0];
+      if (!page) {
+        return {
+          ns: 0,
+          title: rawTitle,
+          missing: true,
+          redirect: false,
+          categories: [],
+          protection: []
+        };
+      }
+      const timed = this.makeTimed(page);
+      this.pageSummaryCache.set(cacheKey, timed);
+      if (page.title && page.title !== cacheKey) {
+        this.pageSummaryCache.set(page.title, timed);
+      }
+      return page;
+    }
+    async getLatestRevisionCached(title, signal) {
+      const hit = this.getCached(this.latestRevisionCache.get(title));
+      if (hit !== void 0) return hit;
+      const rev = await this.client.getLatestRevision(title, signal);
+      this.latestRevisionCache.set(title, this.makeTimed(rev));
+      return rev;
+    }
+    async getStructureCached(title, signal) {
+      const hit = this.getCached(this.structureCache.get(title));
+      if (hit) return hit;
+      const structure = await this.client.getPageStructure(title, signal);
+      this.structureCache.set(title, this.makeTimed(structure));
+      return structure;
+    }
+    async getSectionWikitextCached(title, sectionIndex, signal) {
+      const key = `${title}\0${sectionIndex}`;
+      const hit = this.getCached(this.sectionCache.get(key));
+      if (hit !== void 0) return hit;
+      const wt = await this.client.getSectionWikitext(title, sectionIndex, signal);
+      this.sectionCache.set(key, this.makeTimed(wt));
+      return wt;
+    }
+    async getHtmlCached(title, signal) {
+      const hit = this.getCached(this.htmlCache.get(title));
+      if (hit !== void 0) return hit;
+      const html = await this.client.getPageHtml(title, signal);
+      this.htmlCache.set(title, this.makeTimed(html));
+      return html;
+    }
+    async getRevisionListCached(title, signal) {
+      const hit = this.getCached(this.revisionListCache.get(title));
+      if (hit) return hit;
+      const revs = await this.client.getPageRevisions(title, { signal });
+      this.revisionListCache.set(title, this.makeTimed(revs));
+      return revs;
+    }
+    async getRevisionByIdCached(revid, signal) {
+      const hit = this.revisionByIdCache.get(revid);
+      if (hit) return hit;
+      const rev = await this.client.getRevisionById(revid, signal);
+      if (rev) {
+        this.revisionByIdCache.set(revid, rev);
+      }
+      return rev;
+    }
+    async getRandomPagesCached(signal) {
+      const hit = this.getCached(this.randomCache);
+      if (hit) return hit;
+      const entries = await this.client.getRandomPages(this.randomSampleSize, signal);
+      this.randomCache = this.makeTimed(entries);
+      return entries;
+    }
+    formatPageVfsPath(ns, fullTitle, siteInfo) {
+      if (ns === 0) {
+        return `/pages/${encodeTitleSegment(fullTitle)}`;
+      }
+      if (ns === 14) {
+        const catNs = siteInfo.namespaces[14]?.name || "Category";
+        return `/categories/${encodeTitleSegment(stripNsPrefix(fullTitle, catNs))}`;
+      }
+      const nsName = siteInfo.namespaces[ns]?.name || `NS${ns}`;
+      const bare = stripNsPrefix(fullTitle, nsName);
+      return `/namespaces/${encodeTitleSegment(nsName)}/${encodeTitleSegment(bare)}`;
+    }
+    async getPageSummaryById(pageId, signal) {
+      const hit = this.getCached(this.pageByIdCache.get(pageId));
+      if (hit) return hit;
+      const batch = await this.client.getPagesById([pageId], {
+        followRedirects: false,
+        includeExtracts: true,
+        signal
+      });
+      const page = batch.pages[0];
+      if (!page || page.missing) {
+        return {
+          ns: 0,
+          title: String(pageId),
+          missing: true,
+          redirect: false,
+          categories: [],
+          protection: []
+        };
+      }
+      const timed = this.makeTimed(page);
+      this.pageByIdCache.set(pageId, timed);
+      this.pageSummaryCache.set(page.title, timed);
+      return page;
+    }
+    async getCategoryMembersCached(catName, signal) {
+      const key = catName.replace(/_/g, " ");
+      const hit = this.getCached(this.categoryMembersCache.get(key));
+      if (hit) return hit;
+      const members = await this.client.getCategoryMembers(key, { signal });
+      this.categoryMembersCache.set(key, this.makeTimed(members));
+      return members;
+    }
+    async getUserProfileCached(username, signal) {
+      const key = username.replace(/_/g, " ");
+      const hit = this.getCached(this.userProfileCache.get(key));
+      if (hit) return hit;
+      const res = await this.client.getUserProfileAndContribs(key, { signal });
+      const timed = this.makeTimed(res);
+      this.userProfileCache.set(key, timed);
+      if (res.user.name && res.user.name !== key) {
+        this.userProfileCache.set(res.user.name, timed);
+      }
+      return res;
+    }
+    async getUserSubpagesCached(username, signal) {
+      const hit = this.getCached(this.userSubpagesCache.get(username));
+      if (hit) return hit;
+      const list = await this.client.getAllPages({
+        namespace: 2,
+        prefix: `${username}/`,
+        signal
+      });
+      this.userSubpagesCache.set(username, this.makeTimed(list));
+      return list;
+    }
+    resolveNamespaceBySegment(seg, siteInfo) {
+      const decoded = decodeTitleSegment(seg).replace(/_/g, " ");
+      const lower = decoded.toLowerCase();
+      const idByName = siteInfo.namespaceByName[lower];
+      if (typeof idByName === "number" && idByName > 0 && siteInfo.namespaces[idByName]) {
+        return siteInfo.namespaces[idByName];
+      }
+      for (const ns of Object.values(siteInfo.namespaces)) {
+        if (ns.id <= 0) continue;
+        if (ns.name.toLowerCase() === lower || ns.canonical && ns.canonical.toLowerCase() === lower) {
+          return ns;
+        }
+      }
+      return null;
+    }
+    touchVisitedNamespacePage(nsId, summary) {
+      if (summary.missing || summary.redirect) return;
+      let bucket = this.visitedNamespacePages.get(nsId);
+      if (!bucket) {
+        bucket = /* @__PURE__ */ new Map();
+        this.visitedNamespacePages.set(nsId, bucket);
+      }
+      bucket.set(summary.title, summary);
+    }
+    touchVisitedWikidataEntity(entity) {
+      const key = entity.id;
+      if (this.visitedWikidataEntities.has(key)) {
+        this.visitedWikidataEntities.delete(key);
+      }
+      this.visitedWikidataEntities.set(key, entity);
+      while (this.visitedWikidataEntities.size > this.maxVisitedPages) {
+        const oldest = this.visitedWikidataEntities.keys().next().value;
+        if (oldest === void 0) break;
+        this.visitedWikidataEntities.delete(oldest);
+      }
+    }
+    resolvePageWikibaseId(summary, siteInfo) {
+      if (summary.wikibaseItem) {
+        const norm = normalizeWikibaseId(summary.wikibaseItem);
+        if (norm) {
+          this.seenWikibaseItem = true;
+          return norm;
+        }
+      }
+      if (siteInfo.dbname === "wikidatawiki" || summary.contentmodel && summary.contentmodel.startsWith("wikibase-")) {
+        const nsName = siteInfo.namespaces[summary.ns]?.name;
+        const bare = summary.ns === 0 ? summary.title : stripNsPrefix(summary.title, nsName);
+        const norm = normalizeWikibaseId(bare);
+        if (norm) {
+          this.seenWikibaseItem = true;
+          return norm;
+        }
+      }
+      return null;
+    }
+    async isWikibaseEnabled(signal) {
+      if (this.client.wikibaseDisabled) return false;
+      if (this.seenWikibaseItem || this.visitedWikidataEntities.size > 0 || this.client.hasKnownWikibaseSupportSync()) {
+        return true;
+      }
+      const siteInfo = await this.client.getSiteInfo(signal).catch(() => null);
+      if (!siteInfo) return false;
+      return Boolean(siteInfo.wikibaseRepoUrl) || siteInfo.dbname === "wikidatawiki";
+    }
+    async getWikibaseEntityCached(id, siteInfo, signal) {
+      const normId = normalizeWikibaseId(id);
+      if (!normId) return null;
+      const hit = this.getCached(this.wikibaseEntityCache.get(normId));
+      if (hit !== void 0) return hit;
+      const entity = await this.client.getWikibaseEntity(normId, {
+        lang: siteInfo.lang || "en",
+        preferredSite: siteInfo.dbname || void 0,
+        signal
+      });
+      const timed = this.makeTimed(entity);
+      this.wikibaseEntityCache.set(normId, timed);
+      if (entity && entity.id !== normId) {
+        this.wikibaseEntityCache.set(entity.id, timed);
+      }
+      return entity;
+    }
+    resolveTitleStringToVfsPath(fullTitle, siteInfo) {
+      const colonIdx = fullTitle.indexOf(":");
+      if (colonIdx > 0) {
+        const prefix = fullTitle.slice(0, colonIdx).trim();
+        const nsId = siteInfo.namespaceByName[prefix.toLowerCase()];
+        if (typeof nsId === "number" && nsId > 0) {
+          return this.formatPageVfsPath(nsId, fullTitle, siteInfo);
+        }
+      }
+      return this.formatPageVfsPath(0, fullTitle, siteInfo);
+    }
+    async resolveRedirectVfsTarget(title, signal) {
+      const hit = this.getCached(this.redirectCache.get(title));
+      if (hit) return hit;
+      const resolved = await this.client.resolveRedirectTarget(title, signal);
+      let targetTitle = resolved?.targetTitle;
+      let targetNs = resolved?.targetNs ?? 0;
+      if (!targetTitle || targetTitle === title) {
+        const rev = await this.getLatestRevisionCached(title, signal);
+        const parsedTarget = rev ? parseRedirectFromWikitext(rev.content) : null;
+        if (parsedTarget) {
+          targetTitle = parsedTarget;
+          targetNs = 0;
+        }
+      }
+      if (!targetTitle) return null;
+      let vfsTarget;
+      if (targetNs === 0) {
+        vfsTarget = `/pages/${encodeTitleSegment(targetTitle)}`;
+      } else if (targetNs === 14) {
+        vfsTarget = `/categories/${encodeTitleSegment(targetTitle.replace(/^Category:/i, ""))}`;
+      } else {
+        const siteInfo = await this.client.getSiteInfo(signal);
+        const nsName = siteInfo.namespaces[targetNs]?.name || `NS${targetNs}`;
+        const prefix = `${nsName}:`;
+        const bare = targetTitle.startsWith(prefix) ? targetTitle.slice(prefix.length) : targetTitle;
+        vfsTarget = `/namespaces/${encodeTitleSegment(nsName)}/${encodeTitleSegment(bare)}`;
+      }
+      this.redirectCache.set(title, this.makeTimed(vfsTarget));
+      return vfsTarget;
+    }
+    buildPageNodeMetadata(summary, wikibaseId) {
+      let semiProtected = false;
+      let extendedProtected = false;
+      let sysopProtected = false;
+      const extraFlags = [];
+      for (const p of summary.protection) {
+        if (p.type === "edit" && p.level) {
+          if (p.level === "autoconfirmed") semiProtected = true;
+          else if (p.level === "extendedconfirmed") extendedProtected = true;
+          else if (p.level === "sysop") sysopProtected = true;
+          else extraFlags.push(p.level);
+        }
+      }
+      const qid = wikibaseId ?? (summary.wikibaseItem ? normalizeWikibaseId(summary.wikibaseItem) ?? summary.wikibaseItem : void 0);
+      return {
+        ns: summary.ns,
+        rev: summary.lastrevid,
+        watchers: summary.watchers,
+        qid,
+        originPath: qid ? `/wikidata/${qid}` : void 0,
+        isRedirect: summary.redirect ? true : void 0,
+        semiProtected: semiProtected || void 0,
+        extendedProtected: extendedProtected || void 0,
+        sysopProtected: sysopProtected || void 0,
+        flags: extraFlags.length > 0 ? extraFlags : void 0,
+        tags: summary.categories.length > 0 ? summary.categories : void 0
+      };
+    }
+    async resolvePageSummaryText(summary, signal) {
+      if (summary.extract !== void 0) {
+        return ensureTrailingNewline(summary.extract);
+      }
+      const rev = await this.getLatestRevisionCached(summary.title, signal);
+      if (!rev) return "";
+      return synthesizeLeadSummary(rev.content);
+    }
+    async resolvePageNode(rawTitle, attrSegments, fullPath, followFinalSymlink, signal, depth = 0) {
+      if (depth > 8) {
+        throw VFSError.eloop(fullPath);
+      }
+      const summary = await this.getPageSummary(rawTitle, signal);
+      if (summary.missing) {
+        throw VFSError.enoent(fullPath);
+      }
+      if (summary.redirect) {
+        const targetVfs = await this.resolveRedirectVfsTarget(summary.title, signal);
+        if (!targetVfs) {
+          throw VFSError.enoent(fullPath);
+        }
+        if (attrSegments.length === 0 && !followFinalSymlink) {
+          return {
+            kind: "symlink",
+            target: targetVfs,
+            mtime: parseDate(summary.touched),
+            modeTag: "l:lnk",
+            owner: summary.lastrevUser,
+            entityId: summary.pageid ? String(summary.pageid) : void 0,
+            metric: summary.length !== void 0 ? { value: summary.length, unit: "B" } : void 0,
+            metadata: this.buildPageNodeMetadata(summary)
+          };
+        }
+        const nextFull = attrSegments.length > 0 ? joinPath(targetVfs, ...attrSegments) : targetVfs;
+        return this.resolveNode(nextFull, followFinalSymlink, signal, depth + 1);
+      }
+      if (summary.ns === 0) {
+        this.touchVisitedPage(summary);
+      } else if (summary.ns > 0) {
+        this.touchVisitedNamespacePage(summary.ns, summary);
+      }
+      const siteInfo = await this.client.getSiteInfo(signal);
+      const mtime = parseDate(summary.touched);
+      const entityId = summary.pageid ? String(summary.pageid) : void 0;
+      const owner = summary.lastrevUser;
+      const wikibaseId = this.resolvePageWikibaseId(summary, siteInfo);
+      const nodeMeta = this.buildPageNodeMetadata(summary, wikibaseId);
+      const bareTitle = summary.ns === 0 ? summary.title : stripNsPrefix(summary.title, siteInfo.namespaces[summary.ns]?.name);
+      const companionVfsTarget = summary.ns % 2 === 1 ? summary.ns === 1 ? `/pages/${encodeTitleSegment(bareTitle)}` : `/namespaces/${encodeTitleSegment(siteInfo.namespaces[summary.ns - 1]?.name || `NS${summary.ns - 1}`)}/${encodeTitleSegment(bareTitle)}` : `/namespaces/${encodeTitleSegment(siteInfo.namespaces[summary.ns + 1]?.name || "Talk")}/${encodeTitleSegment(bareTitle)}`;
+      if (attrSegments.length === 0) {
+        const pageJson = toJsonText({
+          pageid: summary.pageid ?? null,
+          ns: summary.ns,
+          title: summary.title,
+          lastrevid: summary.lastrevid ?? null,
+          touched: summary.touched ?? null,
+          length: summary.length ?? null,
+          contentmodel: summary.contentmodel ?? null,
+          pagelanguage: summary.pagelanguage ?? null,
+          fullurl: summary.fullurl ?? null,
+          description: summary.description ?? null,
+          wikibaseItem: wikibaseId ?? null,
+          categories: summary.categories,
+          protection: summary.protection,
+          extract: summary.extract ?? null
+        });
+        const cachedRev = this.getCached(this.latestRevisionCache.get(summary.title));
+        const cachedHtml = this.getCached(this.htmlCache.get(summary.title));
+        const sourceModeTag = this.canWriteTitleSync(summary.title, siteInfo) ? "f:rw" : "f:ro";
+        const entries = [
+          { name: "title", type: "file", size: byteLength(ensureTrailingNewline(summary.title)), mtime, modeTag: "f:ro", entityId },
+          {
+            name: "summary",
+            type: "file",
+            size: summary.extract !== void 0 ? byteLength(ensureTrailingNewline(summary.extract)) : void 0,
+            mtime,
+            modeTag: "f:ro",
+            entityId,
+            metadata: { extension: ".md" }
+          },
+          {
+            name: "source",
+            type: "file",
+            size: cachedRev ? byteLength(ensureTrailingNewline(cachedRev.content)) : void 0,
+            mtime,
+            modeTag: sourceModeTag,
+            entityId,
+            metric: summary.length !== void 0 ? { value: summary.length, unit: "B" } : void 0,
+            metadata: { extension: ".wiki" }
+          },
+          {
+            name: "html",
+            type: "file",
+            size: cachedHtml !== void 0 ? byteLength(ensureTrailingNewline(cachedHtml)) : void 0,
+            mtime,
+            modeTag: "f:ro",
+            entityId,
+            metadata: { extension: ".html" }
+          },
+          { name: "sections", type: "directory", size: 0, mtime, modeTag: "j:ro", entityId },
+          { name: "categories", type: "directory", size: 0, mtime, modeTag: "d:dir", entityId },
+          { name: "links", type: "file", size: 0, mtime, modeTag: "j:ro", entityId },
+          { name: "templates", type: "file", size: 0, mtime, modeTag: "j:ro", entityId },
+          { name: "revisions", type: "directory", size: 0, mtime, modeTag: "j:ro", entityId },
+          {
+            name: "talk",
+            type: "symlink",
+            target: companionVfsTarget,
+            mtime,
+            modeTag: "l:lnk",
+            entityId
+          }
+        ];
+        if (wikibaseId && !this.client.wikibaseDisabled) {
+          entries.push({
+            name: "wikidata",
+            type: "file",
+            size: 0,
+            mtime,
+            modeTag: "j:ro",
+            entityId: wikibaseId
+          });
+        }
+        return {
+          kind: "dir",
+          entries,
+          jsonContent: pageJson,
+          mtime,
+          modeTag: "j:ro",
+          owner,
+          entityId,
+          metric: summary.length !== void 0 ? { value: summary.length, unit: "B" } : void 0,
+          metadata: nodeMeta
+        };
+      }
+      const attr = attrSegments[0];
+      if (attr === "title" && attrSegments.length === 1) {
+        return {
+          kind: "file",
+          content: ensureTrailingNewline(summary.title),
+          mtime,
+          modeTag: "f:ro",
+          owner,
+          entityId
+        };
+      }
+      if (attr === "summary" && attrSegments.length === 1) {
+        const text = await this.resolvePageSummaryText(summary, signal);
+        return {
+          kind: "file",
+          content: text,
+          mtime,
+          modeTag: "f:ro",
+          owner,
+          entityId,
+          metadata: { extension: ".md" }
+        };
+      }
+      if (attr === "source" && attrSegments.length === 1) {
+        const rev = await this.getLatestRevisionCached(summary.title, signal);
+        if (!rev) throw VFSError.enoent(fullPath);
+        return {
+          kind: "file",
+          content: ensureTrailingNewline(rev.content),
+          mtime: parseDate(rev.timestamp ?? summary.touched),
+          modeTag: this.canWriteTitleSync(summary.title, siteInfo) ? "f:rw" : "f:ro",
+          owner: rev.user,
+          entityId,
+          metadata: { extension: ".wiki", revid: rev.revid }
+        };
+      }
+      if (attr === "html" && attrSegments.length === 1) {
+        const html = await this.getHtmlCached(summary.title, signal);
+        return {
+          kind: "file",
+          content: ensureTrailingNewline(html),
+          mtime,
+          modeTag: "f:ro",
+          entityId,
+          metadata: { extension: ".html" }
+        };
+      }
+      if (attr === "links" && attrSegments.length === 1) {
+        const structure = await this.getStructureCached(summary.title, signal);
+        return {
+          kind: "file",
+          content: toJsonText(structure.links),
+          mtime,
+          modeTag: "j:ro",
+          entityId
+        };
+      }
+      if (attr === "templates" && attrSegments.length === 1) {
+        const structure = await this.getStructureCached(summary.title, signal);
+        return {
+          kind: "file",
+          content: toJsonText(structure.templates),
+          mtime,
+          modeTag: "j:ro",
+          entityId
+        };
+      }
+      if (attr === "talk" && attrSegments.length === 1) {
+        return {
+          kind: "symlink",
+          target: companionVfsTarget,
+          mtime,
+          modeTag: "l:lnk",
+          owner,
+          entityId
+        };
+      }
+      if (attr === "wikidata") {
+        if (!wikibaseId || this.client.wikibaseDisabled) {
+          throw VFSError.enoent(fullPath);
+        }
+        const entity = await this.getWikibaseEntityCached(wikibaseId, siteInfo, signal);
+        if (!entity) {
+          throw VFSError.enoent(fullPath);
+        }
+        this.touchVisitedWikidataEntity(entity);
+        if (attrSegments.length > 1) {
+          throw VFSError.enotdir(fullPath);
+        }
+        return {
+          kind: "file",
+          content: toJsonText(entity),
+          mtime: parseDate(entity.modified ?? summary.touched),
+          modeTag: "j:ro",
+          owner,
+          entityId: entity.id,
+          metadata: {
+            qid: entity.id,
+            label: entity.label ?? void 0,
+            description: entity.description ?? void 0
+          }
+        };
+      }
+      if (attr === "categories") {
+        if (attrSegments.length === 1) {
+          return {
+            kind: "dir",
+            mtime,
+            modeTag: "d:dir",
+            entityId,
+            entries: summary.categories.map((cat) => ({
+              name: encodeTitleSegment(cat),
+              type: "symlink",
+              target: `/categories/${encodeTitleSegment(cat)}`,
+              mtime,
+              modeTag: "l:lnk"
+            }))
+          };
+        }
+        if (attrSegments.length === 2) {
+          const match = summary.categories.find(
+            (c) => encodeTitleSegment(c) === attrSegments[1] || c === attrSegments[1]
+          );
+          if (!match) throw VFSError.enoent(fullPath);
+          return {
+            kind: "symlink",
+            target: `/categories/${encodeTitleSegment(match)}`,
+            mtime,
+            modeTag: "l:lnk"
+          };
+        }
+        throw VFSError.enoent(fullPath);
+      }
+      if (attr === "sections") {
+        const structure = await this.getStructureCached(summary.title, signal);
+        const mapped = buildSectionEntryMap(structure.sections);
+        if (attrSegments.length === 1) {
+          return {
+            kind: "dir",
+            mtime,
+            modeTag: "j:ro",
+            jsonContent: toJsonText(
+              mapped.map((m) => ({
+                index: m.sectionIndex,
+                fileName: m.fileName,
+                title: m.title,
+                level: m.level,
+                number: m.number,
+                anchor: m.anchor
+              }))
+            ),
+            entityId,
+            entries: mapped.map((m) => {
+              const cachedSec = this.getCached(this.sectionCache.get(`${summary.title}\0${m.sectionIndex}`));
+              return {
+                name: m.fileName,
+                type: "file",
+                size: cachedSec !== void 0 ? byteLength(ensureTrailingNewline(cachedSec)) : void 0,
+                mtime,
+                modeTag: this.canWriteTitleSync(summary.title, siteInfo) ? "f:rw" : "f:ro",
+                metadata: { extension: ".wiki", sectionIndex: m.sectionIndex }
+              };
+            })
+          };
+        }
+        if (attrSegments.length === 2) {
+          const secEntry = mapped.find((m) => m.fileName === attrSegments[1]);
+          if (!secEntry) throw VFSError.enoent(fullPath);
+          const wt = await this.getSectionWikitextCached(summary.title, secEntry.sectionIndex, signal);
+          return {
+            kind: "file",
+            content: ensureTrailingNewline(wt),
+            mtime,
+            modeTag: this.canWriteTitleSync(summary.title, siteInfo) ? "f:rw" : "f:ro",
+            entityId,
+            metadata: { extension: ".wiki", sectionIndex: secEntry.sectionIndex }
+          };
+        }
+        throw VFSError.enoent(fullPath);
+      }
+      if (attr === "revisions") {
+        const revs = await this.getRevisionListCached(summary.title, signal);
+        if (attrSegments.length === 1) {
+          return {
+            kind: "dir",
+            mtime,
+            modeTag: "j:ro",
+            jsonContent: toJsonText(revs),
+            entityId,
+            entries: revs.map((r) => ({
+              name: String(r.revid),
+              type: "file",
+              size: void 0,
+              mtime: parseDate(r.timestamp),
+              modeTag: "f:ro",
+              owner: r.user,
+              entityId: String(r.revid),
+              metric: r.size !== void 0 ? { value: r.size, unit: "B" } : void 0,
+              metadata: { extension: ".wiki", comment: r.comment }
+            }))
+          };
+        }
+        if (attrSegments.length === 2) {
+          const revId = Number(attrSegments[1]);
+          if (!Number.isInteger(revId) || revId <= 0) {
+            throw VFSError.enoent(fullPath);
+          }
+          const rev = await this.getRevisionByIdCached(revId, signal);
+          if (!rev) throw VFSError.enoent(fullPath);
+          return {
+            kind: "file",
+            content: ensureTrailingNewline(rev.content),
+            mtime: parseDate(rev.timestamp),
+            modeTag: "f:ro",
+            owner: rev.user,
+            entityId: String(rev.revid),
+            metadata: { extension: ".wiki", comment: rev.comment }
+          };
+        }
+        throw VFSError.enoent(fullPath);
+      }
+      throw VFSError.enoent(fullPath);
+    }
+    async resolveNode(rawPath, followFinalSymlink, signal, depth = 0) {
+      if (signal?.aborted) {
+        throw VFSError.eintr(rawPath, "EINTR: operation aborted");
+      }
+      if (depth > 8) {
+        throw VFSError.eloop(rawPath);
+      }
+      const norm = normalizePath(rawPath);
+      const segments = splitPath(norm);
+      if (segments.length === 0) {
+        const entries = [
+          { name: "categories", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" },
+          { name: "home", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" },
+          { name: "namespaces", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" },
+          { name: "pages", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" },
+          { name: "search", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" },
+          { name: "site", type: "file", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "j:ro" }
+        ];
+        if (await this.isWikibaseEnabled(signal)) {
+          entries.push({ name: "wikidata", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" });
+        }
+        return {
+          kind: "dir",
+          mtime: /* @__PURE__ */ new Date(0),
+          modeTag: "d:dir",
+          entries
+        };
+      }
+      if (segments[0] === "site") {
+        if (segments.length > 1) throw VFSError.enotdir(norm);
+        const info = await this.client.getSiteInfo(signal);
+        const siteJson = toJsonText({
+          sitename: info.sitename,
+          dbname: info.dbname,
+          lang: info.lang,
+          base: info.base,
+          mainpage: info.mainpage,
+          generator: info.generator,
+          scriptpath: info.scriptpath,
+          articlepath: info.articlepath,
+          case: info.case,
+          wikibaseRepoUrl: info.wikibaseRepoUrl ?? null,
+          namespaces: info.namespaces
+        });
+        return {
+          kind: "file",
+          content: siteJson,
+          mtime: /* @__PURE__ */ new Date(0),
+          modeTag: "j:ro"
+        };
+      }
+      if (segments[0] === "pages") {
+        if (segments.length === 1) {
+          const entries = [];
+          const active = this.getActivePage();
+          if (active) {
+            entries.push({
+              name: "active",
+              type: "symlink",
+              target: await this.resolveActivePageVfsTarget(active, signal),
+              mtime: /* @__PURE__ */ new Date(0),
+              modeTag: "l:lnk"
+            });
+          }
+          entries.push({
+            name: "random",
+            type: "directory",
+            size: 0,
+            mtime: /* @__PURE__ */ new Date(0),
+            modeTag: "d:dir"
+          });
+          for (const page of this.visitedPages.values()) {
+            entries.push({
+              name: encodeTitleSegment(page.title),
+              type: "directory",
+              size: page.length ?? 0,
+              mtime: parseDate(page.touched),
+              modeTag: "j:ro",
+              owner: page.lastrevUser,
+              entityId: page.pageid ? String(page.pageid) : void 0,
+              metric: page.length !== void 0 ? { value: page.length, unit: "B" } : void 0,
+              metadata: this.buildPageNodeMetadata(page)
+            });
+          }
+          return {
+            kind: "dir",
+            mtime: /* @__PURE__ */ new Date(0),
+            modeTag: "d:dir",
+            unbounded: true,
+            entries
+          };
+        }
+        if (segments[1] === "active") {
+          const active = this.getActivePage();
+          if (!active) throw VFSError.enoent(norm);
+          const target = await this.resolveActivePageVfsTarget(active, signal);
+          if (segments.length === 2 && !followFinalSymlink) {
+            return {
+              kind: "symlink",
+              target,
+              mtime: /* @__PURE__ */ new Date(0),
+              modeTag: "l:lnk"
+            };
+          }
+          const rest = segments.slice(2);
+          return this.resolveNode(
+            rest.length > 0 ? joinPath(target, ...rest) : target,
+            followFinalSymlink,
+            signal,
+            depth + 1
+          );
+        }
+        if (segments[1] === "random") {
+          const randomList = await this.getRandomPagesCached(signal);
+          if (segments.length === 2) {
+            return {
+              kind: "dir",
+              mtime: /* @__PURE__ */ new Date(0),
+              modeTag: "d:dir",
+              unbounded: true,
+              entries: randomList.map((r) => ({
+                name: encodeTitleSegment(r.title),
+                type: "symlink",
+                target: `/pages/${encodeTitleSegment(r.title)}`,
+                mtime: /* @__PURE__ */ new Date(0),
+                modeTag: "l:lnk",
+                entityId: String(r.id)
+              }))
+            };
+          }
+          const match = randomList.find(
+            (r) => encodeTitleSegment(r.title) === segments[2] || r.title === segments[2]
+          );
+          if (!match) throw VFSError.enoent(norm);
+          const target = `/pages/${encodeTitleSegment(match.title)}`;
+          if (segments.length === 3 && !followFinalSymlink) {
+            return {
+              kind: "symlink",
+              target,
+              mtime: /* @__PURE__ */ new Date(0),
+              modeTag: "l:lnk",
+              entityId: String(match.id)
+            };
+          }
+          const rest = segments.slice(3);
+          return this.resolveNode(
+            rest.length > 0 ? joinPath(target, ...rest) : target,
+            followFinalSymlink,
+            signal,
+            depth + 1
+          );
+        }
+        const { rawTitle, attrSegments } = splitPageAndAttrSegments(segments.slice(1));
+        const resolved = await this.resolvePageNode(
+          rawTitle,
+          attrSegments,
+          norm,
+          followFinalSymlink,
+          signal,
+          depth
+        );
+        if (resolved.kind === "symlink" && followFinalSymlink) {
+          const targetAbs = resolved.target.startsWith("/") ? normalizePath(resolved.target) : joinPath(dirname(norm), resolved.target);
+          return this.resolveNode(targetAbs, true, signal, depth + 1);
+        }
+        return resolved;
+      }
+      if (segments[0] === "categories") {
+        if (segments.length === 1) {
+          return {
+            kind: "dir",
+            mtime: /* @__PURE__ */ new Date(0),
+            modeTag: "d:dir",
+            unbounded: true,
+            entries: Array.from(this.visitedCategories).sort((a, b) => a.localeCompare(b)).map((cat) => ({
+              name: encodeTitleSegment(cat),
+              type: "directory",
+              size: 0,
+              mtime: /* @__PURE__ */ new Date(0),
+              modeTag: "j:ro"
+            }))
+          };
+        }
+        const siteInfo = await this.client.getSiteInfo(signal);
+        const catNs = siteInfo.namespaces[14]?.name || "Category";
+        const rawCatName = decodeTitleSegment(segments[1]);
+        const fullCatTitle = `${catNs}:${rawCatName}`;
+        const [summary, members] = await Promise.all([
+          this.getPageSummary(fullCatTitle, signal),
+          this.getCategoryMembersCached(rawCatName, signal)
+        ]);
+        if (summary.missing && members.length === 0) {
+          throw VFSError.enoent(norm);
+        }
+        const canonicalCatName = summary.missing ? rawCatName : stripNsPrefix(summary.title, catNs);
+        this.visitedCategories.add(canonicalCatName);
+        const mtime = parseDate(summary.touched);
+        const entityId = summary.pageid ? String(summary.pageid) : void 0;
+        const subcats = members.filter((m) => m.type === "subcat");
+        const memberPages = members.filter((m) => m.type !== "subcat");
+        if (segments.length === 2) {
+          const catJson = toJsonText({
+            name: canonicalCatName,
+            pageid: summary.pageid ?? null,
+            subcategories: subcats.map((s) => stripNsPrefix(s.title, catNs)),
+            pages: memberPages.map((p) => p.title)
+          });
+          return {
+            kind: "dir",
+            mtime,
+            modeTag: "j:ro",
+            owner: summary.lastrevUser,
+            entityId,
+            jsonContent: catJson,
+            entries: [
+              { name: "pages", type: "directory", size: 0, mtime, modeTag: "d:dir" },
+              {
+                name: "source",
+                type: "file",
+                size: void 0,
+                mtime,
+                modeTag: "f:ro",
+                metric: summary.length !== void 0 ? { value: summary.length, unit: "B" } : void 0,
+                metadata: { extension: ".wiki" }
+              },
+              { name: "subcategories", type: "directory", size: 0, mtime, modeTag: "d:dir" }
+            ]
+          };
+        }
+        const sub = segments[2];
+        if (sub === "source" && segments.length === 3) {
+          if (summary.missing) {
+            return { kind: "file", content: "", mtime, modeTag: "f:ro", metadata: { extension: ".wiki" } };
+          }
+          const rev = await this.getLatestRevisionCached(fullCatTitle, signal);
+          return {
+            kind: "file",
+            content: ensureTrailingNewline(rev?.content ?? ""),
+            mtime: parseDate(rev?.timestamp ?? summary.touched),
+            modeTag: "f:ro",
+            owner: rev?.user ?? summary.lastrevUser,
+            entityId,
+            metadata: { extension: ".wiki" }
+          };
+        }
+        if (sub === "subcategories") {
+          const syms = subcats.map((s) => {
+            const bare = stripNsPrefix(s.title, catNs);
+            return {
+              name: encodeTitleSegment(bare),
+              type: "symlink",
+              target: `/categories/${encodeTitleSegment(bare)}`,
+              mtime: parseDate(s.timestamp),
+              modeTag: "l:lnk",
+              entityId: String(s.pageid)
+            };
+          });
+          if (segments.length === 3) {
+            return { kind: "dir", mtime, modeTag: "d:dir", unbounded: true, entries: syms };
+          }
+          const match = syms.find((e) => e.name === segments[3]);
+          if (!match) throw VFSError.enoent(norm);
+          if (segments.length === 4 && !followFinalSymlink) {
+            return { kind: "symlink", target: match.target, mtime: match.mtime, modeTag: "l:lnk", entityId: match.entityId };
+          }
+          const rest = segments.slice(4);
+          return this.resolveNode(
+            rest.length > 0 ? joinPath(match.target, ...rest) : match.target,
+            followFinalSymlink,
+            signal,
+            depth + 1
+          );
+        }
+        if (sub === "pages") {
+          const syms = memberPages.map((m) => ({
+            name: encodeTitleSegment(m.title),
+            type: "symlink",
+            target: this.formatPageVfsPath(m.ns, m.title, siteInfo),
+            mtime: parseDate(m.timestamp),
+            modeTag: "l:lnk",
+            entityId: String(m.pageid)
+          }));
+          if (segments.length === 3) {
+            return { kind: "dir", mtime, modeTag: "d:dir", unbounded: true, entries: syms };
+          }
+          const match = syms.find((e) => e.name === segments[3]);
+          if (!match) throw VFSError.enoent(norm);
+          if (segments.length === 4 && !followFinalSymlink) {
+            return { kind: "symlink", target: match.target, mtime: match.mtime, modeTag: "l:lnk", entityId: match.entityId };
+          }
+          const rest = segments.slice(4);
+          return this.resolveNode(
+            rest.length > 0 ? joinPath(match.target, ...rest) : match.target,
+            followFinalSymlink,
+            signal,
+            depth + 1
+          );
+        }
+        throw VFSError.enoent(norm);
+      }
+      if (segments[0] === "namespaces") {
+        const siteInfo = await this.client.getSiteInfo(signal);
+        if (segments.length === 1) {
+          const entries = Object.values(siteInfo.namespaces).filter((ns) => ns.id > 0 && ns.id !== 14 && ns.name).sort((a, b) => a.name.localeCompare(b.name)).map((ns) => ({
+            name: encodeTitleSegment(ns.name),
+            type: "directory",
+            size: 0,
+            mtime: /* @__PURE__ */ new Date(0),
+            modeTag: "d:dir",
+            metadata: { ns: ns.id }
+          }));
+          return { kind: "dir", mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir", unbounded: true, entries };
+        }
+        const nsInfo = this.resolveNamespaceBySegment(segments[1], siteInfo);
+        if (!nsInfo) throw VFSError.enoent(norm);
+        if (segments.length === 2) {
+          const visited = this.visitedNamespacePages.get(nsInfo.id);
+          const entries = visited ? Array.from(visited.values()).map((p) => ({
+            name: encodeTitleSegment(stripNsPrefix(p.title, nsInfo.name)),
+            type: "directory",
+            size: p.length ?? 0,
+            mtime: parseDate(p.touched),
+            modeTag: "j:ro",
+            owner: p.lastrevUser,
+            entityId: p.pageid ? String(p.pageid) : void 0,
+            metric: p.length !== void 0 ? { value: p.length, unit: "B" } : void 0,
+            metadata: this.buildPageNodeMetadata(p)
+          })) : [];
+          return { kind: "dir", mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir", unbounded: true, entries };
+        }
+        const { rawTitle, attrSegments } = splitPageAndAttrSegments(segments.slice(2));
+        const fullTitle = `${nsInfo.name}:${rawTitle}`;
+        const resolved = await this.resolvePageNode(
+          fullTitle,
+          attrSegments,
+          norm,
+          followFinalSymlink,
+          signal,
+          depth
+        );
+        if (resolved.kind === "symlink" && followFinalSymlink) {
+          const targetAbs = resolved.target.startsWith("/") ? normalizePath(resolved.target) : joinPath(dirname(norm), resolved.target);
+          return this.resolveNode(targetAbs, true, signal, depth + 1);
+        }
+        return resolved;
+      }
+      if (segments[0] === "search") {
+        if (segments.length === 1) {
+          return {
+            kind: "dir",
+            mtime: /* @__PURE__ */ new Date(0),
+            modeTag: "d:dir",
+            unbounded: true,
+            entries: [
+              { name: "by-id", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" },
+              { name: "prefix", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" },
+              { name: "query", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" },
+              { name: "recent", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" }
+            ]
+          };
+        }
+        const siteInfo = await this.client.getSiteInfo(signal);
+        const lane = segments[1];
+        if (lane === "recent") {
+          let changes = this.getCached(this.recentChangesCache);
+          if (!changes) {
+            changes = await this.client.getRecentChanges({ signal });
+            this.recentChangesCache = this.makeTimed(changes);
+          }
+          const seen = /* @__PURE__ */ new Set();
+          const syms = [];
+          for (const rc of changes) {
+            if (seen.has(rc.title)) continue;
+            seen.add(rc.title);
+            syms.push({
+              name: encodeTitleSegment(rc.title),
+              type: "symlink",
+              target: this.formatPageVfsPath(rc.ns, rc.title, siteInfo),
+              mtime: parseDate(rc.timestamp),
+              modeTag: "l:lnk",
+              owner: rc.user,
+              entityId: String(rc.pageid),
+              metadata: { ns: rc.ns, rev: rc.revid }
+            });
+          }
+          if (segments.length === 2) {
+            return { kind: "dir", mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir", unbounded: true, entries: syms };
+          }
+          const match = syms.find((e) => e.name === segments[2]);
+          if (!match) throw VFSError.enoent(norm);
+          if (segments.length === 3 && !followFinalSymlink) {
+            return { kind: "symlink", target: match.target, mtime: match.mtime, modeTag: "l:lnk", owner: match.owner, entityId: match.entityId };
+          }
+          const rest = segments.slice(3);
+          return this.resolveNode(
+            rest.length > 0 ? joinPath(match.target, ...rest) : match.target,
+            followFinalSymlink,
+            signal,
+            depth + 1
+          );
+        }
+        if (lane === "query" || lane === "prefix") {
+          const isPrefix = lane === "prefix";
+          const visitedSet = isPrefix ? this.visitedPrefixes : this.visitedSearchQueries;
+          if (segments.length === 2) {
+            return {
+              kind: "dir",
+              mtime: /* @__PURE__ */ new Date(0),
+              modeTag: "d:dir",
+              unbounded: true,
+              entries: Array.from(visitedSet).map((q) => ({
+                name: encodeTitleSegment(q),
+                type: "directory",
+                size: 0,
+                mtime: /* @__PURE__ */ new Date(0),
+                modeTag: "d:dir"
+              }))
+            };
+          }
+          const qText = decodeTitleSegment(segments[2]);
+          visitedSet.add(qText);
+          const cacheMap = isPrefix ? this.prefixQueryCache : this.searchQueryCache;
+          let hits = this.getCached(cacheMap.get(qText));
+          if (!hits) {
+            hits = isPrefix ? await this.client.prefixSearch(qText, { signal }) : await this.client.searchPages(qText, { signal });
+            cacheMap.set(qText, this.makeTimed(hits));
+          }
+          const syms = hits.map((h) => ({
+            name: encodeTitleSegment(h.title),
+            type: "symlink",
+            target: this.formatPageVfsPath(h.ns, h.title, siteInfo),
+            mtime: parseDate(h.timestamp),
+            modeTag: "l:lnk",
+            entityId: h.pageid ? String(h.pageid) : void 0,
+            metric: h.size !== void 0 ? { value: h.size, unit: "B" } : void 0,
+            metadata: {
+              ns: h.ns,
+              ...h.wordcount !== void 0 ? { words: h.wordcount } : {},
+              ...h.snippet ? { snippet: h.snippet } : {}
+            }
+          }));
+          if (segments.length === 3) {
+            return { kind: "dir", mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir", unbounded: true, entries: syms };
+          }
+          const match = syms.find((e) => e.name === segments[3]);
+          if (!match) throw VFSError.enoent(norm);
+          if (segments.length === 4 && !followFinalSymlink) {
+            return { kind: "symlink", target: match.target, mtime: match.mtime, modeTag: "l:lnk", entityId: match.entityId };
+          }
+          const rest = segments.slice(4);
+          return this.resolveNode(
+            rest.length > 0 ? joinPath(match.target, ...rest) : match.target,
+            followFinalSymlink,
+            signal,
+            depth + 1
+          );
+        }
+        if (lane === "by-id") {
+          if (segments.length === 2) {
+            return {
+              kind: "dir",
+              mtime: /* @__PURE__ */ new Date(0),
+              modeTag: "d:dir",
+              unbounded: true,
+              entries: Array.from(this.pageByIdCache.entries()).map(([id, timed]) => ({
+                name: String(id),
+                type: "symlink",
+                target: this.formatPageVfsPath(timed.value.ns, timed.value.title, siteInfo),
+                mtime: parseDate(timed.value.touched),
+                modeTag: "l:lnk",
+                entityId: String(id)
+              }))
+            };
+          }
+          const pageId = Number(segments[2]);
+          if (!Number.isInteger(pageId) || pageId <= 0) {
+            throw VFSError.enoent(norm);
+          }
+          const summary = await this.getPageSummaryById(pageId, signal);
+          if (summary.missing) throw VFSError.enoent(norm);
+          const target = this.formatPageVfsPath(summary.ns, summary.title, siteInfo);
+          if (segments.length === 3 && !followFinalSymlink) {
+            return {
+              kind: "symlink",
+              target,
+              mtime: parseDate(summary.touched),
+              modeTag: "l:lnk",
+              owner: summary.lastrevUser,
+              entityId: String(pageId)
+            };
+          }
+          const rest = segments.slice(3);
+          return this.resolveNode(
+            rest.length > 0 ? joinPath(target, ...rest) : target,
+            followFinalSymlink,
+            signal,
+            depth + 1
+          );
+        }
+        throw VFSError.enoent(norm);
+      }
+      if (segments[0] === "wikidata") {
+        if (this.client.wikibaseDisabled) {
+          throw VFSError.enoent(norm);
+        }
+        if (segments.length === 1) {
+          return {
+            kind: "dir",
+            mtime: /* @__PURE__ */ new Date(0),
+            modeTag: "d:dir",
+            unbounded: true,
+            entries: Array.from(this.visitedWikidataEntities.values()).map((ent) => ({
+              name: ent.id,
+              type: "file",
+              size: 0,
+              mtime: parseDate(ent.modified),
+              modeTag: "j:ro",
+              entityId: ent.id,
+              metadata: {
+                qid: ent.id,
+                label: ent.label ?? void 0,
+                description: ent.description ?? void 0
+              }
+            }))
+          };
+        }
+        const qid = normalizeWikibaseId(segments[1]);
+        if (!qid) throw VFSError.enoent(norm);
+        const siteInfo = await this.client.getSiteInfo(signal);
+        const entity = await this.getWikibaseEntityCached(qid, siteInfo, signal);
+        if (!entity) throw VFSError.enoent(norm);
+        this.seenWikibaseItem = true;
+        this.touchVisitedWikidataEntity(entity);
+        if (entity.id !== qid) {
+          const target = `/wikidata/${entity.id}`;
+          if (segments.length === 2 && !followFinalSymlink) {
+            return {
+              kind: "symlink",
+              target,
+              mtime: parseDate(entity.modified),
+              modeTag: "l:lnk",
+              entityId: entity.id
+            };
+          }
+          const rest = segments.slice(2);
+          return this.resolveNode(
+            rest.length > 0 ? joinPath(target, ...rest) : target,
+            followFinalSymlink,
+            signal,
+            depth + 1
+          );
+        }
+        if (segments.length > 2) {
+          throw VFSError.enotdir(norm);
+        }
+        return {
+          kind: "file",
+          content: toJsonText(entity),
+          mtime: parseDate(entity.modified),
+          modeTag: "j:ro",
+          entityId: entity.id,
+          metadata: {
+            qid: entity.id,
+            label: entity.label ?? void 0,
+            description: entity.description ?? void 0
+          }
+        };
+      }
+      if (segments[0] === "home") {
+        if (segments.length === 1) {
+          return {
+            kind: "dir",
+            mtime: /* @__PURE__ */ new Date(0),
+            modeTag: "d:dir",
+            unbounded: true,
+            entries: Array.from(this.visitedUsers).sort((a, b) => a.localeCompare(b)).map((u) => ({
+              name: encodeTitleSegment(u),
+              type: "directory",
+              size: 0,
+              mtime: /* @__PURE__ */ new Date(0),
+              modeTag: "j:ro",
+              owner: u
+            }))
+          };
+        }
+        const siteInfo = await this.client.getSiteInfo(signal);
+        const userNsName = siteInfo.namespaces[2]?.name || "User";
+        const userTalkNsName = siteInfo.namespaces[3]?.name || "User talk";
+        const rawUser = decodeTitleSegment(segments[1]).replace(/_/g, " ");
+        if (this.client.mayHaveAuthSession && !this.authenticatedUser) {
+          await this.resolveHomeDirectory(signal).catch(() => null);
+        }
+        const { user: fetchedUser, contribs } = await this.getUserProfileCached(rawUser, signal);
+        let user = fetchedUser;
+        if (user.missing && contribs.length === 0) {
+          if (this.authenticatedUser && !this.authenticatedUser.anon && this.authenticatedUser.name.toLowerCase() === rawUser.toLowerCase()) {
+            user = {
+              userid: this.authenticatedUser.id,
+              name: this.authenticatedUser.name,
+              missing: false,
+              editcount: this.authenticatedUser.editcount ?? 0,
+              groups: this.authenticatedUser.groups
+            };
+          } else {
+            throw VFSError.enoent(norm);
+          }
+        }
+        const canonicalUser = user.name || rawUser;
+        const isSelf = Boolean(
+          this.authenticatedUser && !this.authenticatedUser.anon && this.authenticatedUser.name.toLowerCase() === canonicalUser.toLowerCase()
+        );
+        this.visitedUsers.add(canonicalUser);
+        const mtime = parseDate(user.registration);
+        const entityId = user.userid ? String(user.userid) : canonicalUser;
+        const profileJson = toJsonText({
+          userid: user.userid ?? null,
+          name: canonicalUser,
+          editcount: user.editcount ?? 0,
+          registration: user.registration ?? null,
+          groups: user.groups
+        });
+        if (segments.length === 2) {
+          const homeEntries = [
+            { name: "contributions", type: "file", size: 0, mtime, modeTag: "j:ro", owner: canonicalUser },
+            { name: "profile", type: "file", size: byteLength(profileJson), mtime, modeTag: "j:ro", owner: canonicalUser },
+            { name: "source", type: "file", size: void 0, mtime, modeTag: isSelf ? "f:rw" : "f:ro", owner: canonicalUser, metadata: { extension: ".wiki" } },
+            { name: "subpages", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: canonicalUser },
+            { name: "talk", type: "file", size: void 0, mtime, modeTag: isSelf ? "f:rw" : "f:ro", owner: canonicalUser, metadata: { extension: ".wiki" } }
+          ];
+          if (isSelf) {
+            homeEntries.push(
+              { name: "sandbox", type: "directory", size: 0, mtime, modeTag: "j:rw", owner: canonicalUser },
+              { name: "watchlist", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: canonicalUser }
+            );
+            homeEntries.sort((a, b) => a.name.localeCompare(b.name));
+          }
+          return {
+            kind: "dir",
+            mtime,
+            modeTag: isSelf ? "j:rw" : "j:ro",
+            owner: canonicalUser,
+            entityId,
+            jsonContent: profileJson,
+            entries: homeEntries
+          };
+        }
+        const area = segments[2];
+        if (area === "profile" && segments.length === 3) {
+          return { kind: "file", content: profileJson, mtime, modeTag: "j:ro", owner: canonicalUser, entityId };
+        }
+        if (area === "contributions" && segments.length === 3) {
+          return {
+            kind: "file",
+            content: toJsonText(contribs),
+            mtime,
+            modeTag: "j:ro",
+            owner: canonicalUser,
+            entityId
+          };
+        }
+        if ((area === "source" || area === "talk") && segments.length === 3) {
+          const targetTitle = area === "source" ? `${userNsName}:${canonicalUser}` : `${userTalkNsName}:${canonicalUser}`;
+          const rev = await this.getLatestRevisionCached(targetTitle, signal);
+          return {
+            kind: "file",
+            content: ensureTrailingNewline(rev?.content ?? ""),
+            mtime: parseDate(rev?.timestamp ?? user.registration),
+            modeTag: isSelf ? "f:rw" : "f:ro",
+            owner: canonicalUser,
+            entityId,
+            metadata: { extension: ".wiki" }
+          };
+        }
+        if (area === "sandbox") {
+          if (!isSelf) throw VFSError.enoent(norm);
+          const sandboxTitle = `${userNsName}:${canonicalUser}/sandbox`;
+          const subSegs = segments.slice(3);
+          const isPageAttr = subSegs.length === 0 || ["title", "summary", "source", "html", "sections", "categories", "links", "templates", "revisions", "talk", "wikidata"].includes(subSegs[0]);
+          if (!isPageAttr) {
+            const { rawTitle: subName, attrSegments: subAttrs } = splitPageAndAttrSegments(subSegs);
+            const subFullTitle = `${sandboxTitle}/${subName}`;
+            const subSummary = await this.getPageSummary(subFullTitle, signal);
+            if (!subSummary.missing) {
+              return this.resolvePageNode(subFullTitle, subAttrs, norm, followFinalSymlink, signal, depth);
+            }
+            if (this.pendingSubpages.has(subFullTitle)) {
+              return this.resolveDraftPageNode(subFullTitle, subAttrs, canonicalUser, norm, siteInfo);
+            }
+            throw VFSError.enoent(norm);
+          }
+          const sbSummary = await this.getPageSummary(sandboxTitle, signal);
+          if (!sbSummary.missing) {
+            return this.resolvePageNode(sandboxTitle, subSegs, norm, followFinalSymlink, signal, depth);
+          }
+          return this.resolveDraftPageNode(sandboxTitle, subSegs, canonicalUser, norm, siteInfo);
+        }
+        if (area === "watchlist") {
+          if (!isSelf) throw VFSError.enoent(norm);
+          const list = await this.getWatchlistCached(signal);
+          const syms = list.map((w) => ({
+            name: encodeTitleSegment(w.title),
+            type: "symlink",
+            target: this.formatPageVfsPath(w.ns, w.title, siteInfo),
+            mtime: parseDate(w.changed),
+            modeTag: "l:lnk"
+          }));
+          if (segments.length === 3) {
+            return { kind: "dir", mtime, modeTag: "d:dir", owner: canonicalUser, unbounded: true, entries: syms };
+          }
+          const match = syms.find((e) => e.name === segments[3]);
+          if (!match) throw VFSError.enoent(norm);
+          if (segments.length === 4 && !followFinalSymlink) {
+            return { kind: "symlink", target: match.target, mtime: match.mtime, modeTag: "l:lnk" };
+          }
+          const rest = segments.slice(4);
+          return this.resolveNode(
+            rest.length > 0 ? joinPath(match.target, ...rest) : match.target,
+            followFinalSymlink,
+            signal,
+            depth + 1
+          );
+        }
+        if (area === "subpages") {
+          const pages = await this.getUserSubpagesCached(canonicalUser, signal);
+          const prefix = `${userNsName}:${canonicalUser}/`;
+          const seenNames = /* @__PURE__ */ new Set();
+          const syms = [];
+          for (const p of pages) {
+            const subName = p.title.startsWith(prefix) ? p.title.slice(prefix.length) : stripNsPrefix(p.title, userNsName);
+            const bareUserTitle = stripNsPrefix(p.title, userNsName);
+            const encodedName = encodeTitleSegment(subName);
+            seenNames.add(encodedName);
+            syms.push({
+              name: encodedName,
+              type: "symlink",
+              target: `/namespaces/${encodeTitleSegment(userNsName)}/${encodeTitleSegment(bareUserTitle)}`,
+              mtime,
+              modeTag: "l:lnk",
+              owner: canonicalUser,
+              entityId: String(p.pageid)
+            });
+          }
+          for (const pendingTitle of this.pendingSubpages) {
+            if (!pendingTitle.startsWith(prefix)) continue;
+            const subName = pendingTitle.slice(prefix.length);
+            const encodedName = encodeTitleSegment(subName);
+            if (seenNames.has(encodedName)) continue;
+            seenNames.add(encodedName);
+            syms.push({
+              name: encodedName,
+              type: "directory",
+              size: 0,
+              mtime,
+              modeTag: "j:rw",
+              owner: canonicalUser
+            });
+          }
+          if (segments.length === 3) {
+            return { kind: "dir", mtime, modeTag: "d:dir", owner: canonicalUser, unbounded: true, entries: syms };
+          }
+          const match = syms.find((e) => e.name === segments[3]);
+          if (match?.type === "symlink") {
+            if (segments.length === 4 && !followFinalSymlink) {
+              return { kind: "symlink", target: match.target, mtime, modeTag: "l:lnk", owner: canonicalUser, entityId: match.entityId };
+            }
+            const rest = segments.slice(4);
+            return this.resolveNode(
+              rest.length > 0 ? joinPath(match.target, ...rest) : match.target,
+              followFinalSymlink,
+              signal,
+              depth + 1
+            );
+          }
+          if (match?.type === "directory") {
+            const { rawTitle: subName, attrSegments: subAttrs } = splitPageAndAttrSegments(segments.slice(3));
+            const pendingFull = `${prefix}${subName}`;
+            if (this.pendingSubpages.has(pendingFull)) {
+              return this.resolveDraftPageNode(pendingFull, subAttrs, canonicalUser, norm, siteInfo);
+            }
+          }
+          throw VFSError.enoent(norm);
+        }
+        throw VFSError.enoent(norm);
+      }
+      throw VFSError.enoent(norm);
+    }
+    async completePath(dirPath, prefix, signal) {
+      const cleanPrefix = decodeTitleSegment(prefix).trim();
+      if (!cleanPrefix) return null;
+      const norm = normalizePath(dirPath);
+      if (norm === "/pages") {
+        const hits = await this.client.prefixSearch(cleanPrefix, {
+          limit: 20,
+          namespace: 0,
+          signal
+        });
+        return hits.map((h) => `${encodeTitleSegment(h.title)}/`);
+      }
+      if (norm === "/categories") {
+        const siteInfo = await this.client.getSiteInfo(signal);
+        const catNs = siteInfo.namespaces[14]?.name || "Category";
+        const hits = await this.client.prefixSearch(cleanPrefix, {
+          limit: 20,
+          namespace: 14,
+          signal
+        });
+        return hits.map((h) => `${encodeTitleSegment(stripNsPrefix(h.title, catNs))}/`);
+      }
+      return null;
+    }
+    async resolveEntity(ref, signal) {
+      const clean = ref.trim();
+      if (!clean) return null;
+      const siteInfo = await this.client.getSiteInfo(signal);
+      if (/^\d+$/.test(clean)) {
+        const page = await this.getPageSummaryById(Number(clean), signal);
+        if (page.missing) return null;
+        return this.formatPageVfsPath(page.ns, page.title, siteInfo);
+      }
+      const qidFromRef = normalizeWikibaseId(clean) ?? (/^https?:\/\//i.test(clean) ? extractWikibaseIdFromUrl(clean) : null);
+      if (qidFromRef && !this.client.wikibaseDisabled) {
+        const entity = await this.getWikibaseEntityCached(qidFromRef, siteInfo, signal);
+        if (!entity) return null;
+        this.seenWikibaseItem = true;
+        this.touchVisitedWikidataEntity(entity);
+        const siteKey = siteInfo.dbname || void 0;
+        const sitelink = siteKey && siteKey !== "wikidatawiki" ? entity.sitelinks[siteKey] : void 0;
+        if (sitelink?.title) {
+          const summary = await this.getPageSummary(sitelink.title, signal);
+          if (!summary.missing) {
+            return this.formatPageVfsPath(summary.ns, summary.title, siteInfo);
+          }
+          return this.resolveTitleStringToVfsPath(sitelink.title, siteInfo);
+        }
+        return `/wikidata/${entity.id}`;
+      }
+      if (/^https?:\/\//i.test(clean)) {
+        let rawTitle;
+        try {
+          const u = new URL(clean);
+          const titleParam = u.searchParams.get("title")?.trim();
+          if (titleParam) {
+            rawTitle = decodeURIComponent(titleParam).replace(/_/g, " ");
+          } else {
+            const artPrefix = siteInfo.articlepath.replace(/\$1.*$/, "") || "/wiki/";
+            if (u.pathname.startsWith(artPrefix)) {
+              rawTitle = decodeURIComponent(u.pathname.slice(artPrefix.length)).replace(/_/g, " ");
+            }
+          }
+        } catch {
+          return null;
+        }
+        if (!rawTitle) return null;
+        const summary = await this.getPageSummary(rawTitle, signal);
+        if (summary.missing) return null;
+        return this.formatPageVfsPath(summary.ns, summary.title, siteInfo);
+      }
+      return null;
+    }
+    nodeToStat(node) {
+      const mtime = node.mtime ?? /* @__PURE__ */ new Date(0);
+      const extra = {
+        modeTag: node.modeTag,
+        owner: node.owner,
+        metric: node.metric,
+        metadata: node.metadata
+      };
+      if (node.kind === "dir") {
+        return {
+          type: "directory",
+          size: node.jsonContent !== void 0 ? byteLength(node.jsonContent) : 0,
+          mtime,
+          entityId: node.entityId,
+          ...extra
+        };
+      }
+      if (node.kind === "symlink") {
+        return {
+          type: "symlink",
+          size: byteLength(node.target),
+          mtime,
+          target: node.target,
+          entityId: node.entityId,
+          ...extra
+        };
+      }
+      return {
+        type: "file",
+        size: byteLength(node.content),
+        mtime,
+        entityId: node.entityId,
+        ...extra
+      };
+    }
+    async stat(path, signal) {
+      const node = await this.resolveNode(path, true, signal);
+      return this.nodeToStat(node);
+    }
+    async lstat(path, signal) {
+      const node = await this.resolveNode(path, false, signal);
+      return this.nodeToStat(node);
+    }
+    async readdir(path, signal) {
+      const node = await this.resolveNode(path, true, signal);
+      if (node.kind !== "dir") {
+        throw VFSError.enotdir(path);
+      }
+      return node.entries;
+    }
+    async readFile(path, encoding = "utf-8", signal) {
+      const node = await this.resolveNode(path, true, signal);
+      if (node.kind === "dir") {
+        if (node.jsonContent !== void 0) {
+          return encoding === "binary" ? textEncoder2.encode(node.jsonContent) : node.jsonContent;
+        }
+        if (node.unbounded) {
+          throw VFSError.e2big(path);
+        }
+        throw VFSError.eisdir(path);
+      }
+      if (node.kind !== "file") {
+        throw VFSError.enoent(path);
+      }
+      return encoding === "binary" ? textEncoder2.encode(node.content) : node.content;
+    }
+    async readlink(linkPath, signal) {
+      const node = await this.resolveNode(linkPath, false, signal);
+      if (node.kind !== "symlink") {
+        throw VFSError.einval(linkPath, `EINVAL: not a symbolic link, '${linkPath}'`);
+      }
+      return node.target;
+    }
+    resolveDraftPageNode(fullTitle, attrSegments, owner, fullPath, siteInfo) {
+      const userTalkNs = siteInfo.namespaces[3]?.name || "User talk";
+      const userNs = siteInfo.namespaces[2]?.name || "User";
+      const bare = stripNsPrefix(fullTitle, userNs);
+      const talkTarget = `/namespaces/${encodeTitleSegment(userTalkNs)}/${encodeTitleSegment(bare)}`;
+      const mtime = /* @__PURE__ */ new Date(0);
+      if (attrSegments.length === 0) {
+        const pageJson = toJsonText({
+          pageid: null,
+          ns: 2,
+          title: fullTitle,
+          lastrevid: null,
+          missing: true
+        });
+        return {
+          kind: "dir",
+          mtime,
+          modeTag: "j:rw",
+          owner,
+          jsonContent: pageJson,
+          entries: [
+            { name: "title", type: "file", size: byteLength(ensureTrailingNewline(fullTitle)), mtime, modeTag: "f:ro", owner },
+            { name: "summary", type: "file", size: 0, mtime, modeTag: "f:ro", owner, metadata: { extension: ".md" } },
+            { name: "source", type: "file", size: 0, mtime, modeTag: "f:rw", owner, metadata: { extension: ".wiki" } },
+            { name: "sections", type: "directory", size: 0, mtime, modeTag: "j:ro", owner },
+            { name: "revisions", type: "directory", size: 0, mtime, modeTag: "j:ro", owner },
+            { name: "talk", type: "symlink", target: talkTarget, mtime, modeTag: "l:lnk", owner }
+          ]
+        };
+      }
+      const attr = attrSegments[0];
+      if (attr === "title" && attrSegments.length === 1) {
+        return { kind: "file", content: ensureTrailingNewline(fullTitle), mtime, modeTag: "f:ro", owner };
+      }
+      if (attr === "summary" && attrSegments.length === 1) {
+        return { kind: "file", content: "", mtime, modeTag: "f:ro", owner, metadata: { extension: ".md" } };
+      }
+      if (attr === "source" && attrSegments.length === 1) {
+        return { kind: "file", content: "", mtime, modeTag: "f:rw", owner, metadata: { extension: ".wiki" } };
+      }
+      if (attr === "sections") {
+        if (attrSegments.length === 1) {
+          return {
+            kind: "dir",
+            mtime,
+            modeTag: "j:ro",
+            owner,
+            jsonContent: toJsonText([{ index: 0, fileName: "00 Lead", title: "Lead", level: 0, number: "0", anchor: "" }]),
+            entries: [{ name: "00 Lead", type: "file", size: 0, mtime, modeTag: "f:rw", metadata: { extension: ".wiki", sectionIndex: 0 } }]
+          };
+        }
+        if (attrSegments.length === 2 && attrSegments[1] === "00 Lead") {
+          return { kind: "file", content: "", mtime, modeTag: "f:rw", owner, metadata: { extension: ".wiki", sectionIndex: 0 } };
+        }
+        throw VFSError.enoent(fullPath);
+      }
+      if (attr === "revisions" && attrSegments.length === 1) {
+        return { kind: "dir", mtime, modeTag: "j:ro", owner, jsonContent: "[]\n", entries: [] };
+      }
+      if (attr === "talk" && attrSegments.length === 1) {
+        return { kind: "symlink", target: talkTarget, mtime, modeTag: "l:lnk", owner };
+      }
+      throw VFSError.enoent(fullPath);
+    }
+    async resolveSectionIndexForWrite(fullTitle, secFileName, fullPath, signal) {
+      if (secFileName === "00 Lead") return 0;
+      const structure = await this.getStructureCached(fullTitle, signal);
+      const mapped = buildSectionEntryMap(structure.sections);
+      const secEntry = mapped.find((m) => m.fileName === secFileName);
+      if (!secEntry) {
+        throw VFSError.enoent(fullPath);
+      }
+      return secEntry.sectionIndex;
+    }
+    async resolveWritableTarget(rawPath, siteInfo, signal) {
+      const norm = normalizePath(rawPath);
+      const segments = splitPath(norm);
+      if (segments.length < 2) return null;
+      if (segments[0] === "pages") {
+        if (segments[1] === "active") {
+          const active = this.getActivePage();
+          if (!active) return null;
+          const activeBase = this.resolveTitleStringToVfsPath(active, siteInfo);
+          return this.resolveWritableTarget(joinPath(activeBase, ...segments.slice(2)), siteInfo, signal);
+        }
+        if (segments[1] === "random") return null;
+        const { rawTitle, attrSegments } = splitPageAndAttrSegments(segments.slice(1));
+        if (attrSegments.length === 1 && attrSegments[0] === "source") {
+          return { fullTitle: rawTitle };
+        }
+        if (attrSegments.length === 2 && attrSegments[0] === "sections") {
+          const sectionIndex = await this.resolveSectionIndexForWrite(rawTitle, attrSegments[1], norm, signal);
+          return { fullTitle: rawTitle, sectionIndex };
+        }
+        return null;
+      }
+      if (segments[0] === "namespaces" && segments.length >= 3) {
+        const nsInfo = this.resolveNamespaceBySegment(segments[1], siteInfo);
+        if (!nsInfo) return null;
+        const { rawTitle, attrSegments } = splitPageAndAttrSegments(segments.slice(2));
+        const fullTitle = `${nsInfo.name}:${rawTitle}`;
+        if (attrSegments.length === 1 && attrSegments[0] === "source") {
+          return { fullTitle };
+        }
+        if (attrSegments.length === 2 && attrSegments[0] === "sections") {
+          const sectionIndex = await this.resolveSectionIndexForWrite(fullTitle, attrSegments[1], norm, signal);
+          return { fullTitle, sectionIndex };
+        }
+        return null;
+      }
+      if (segments[0] === "categories" && segments.length === 3 && segments[2] === "source") {
+        const catNs = siteInfo.namespaces[14]?.name || "Category";
+        return { fullTitle: `${catNs}:${decodeTitleSegment(segments[1])}` };
+      }
+      if (segments[0] === "home" && segments.length >= 3) {
+        const userNs = siteInfo.namespaces[2]?.name || "User";
+        const userTalkNs = siteInfo.namespaces[3]?.name || "User talk";
+        const targetUser = decodeTitleSegment(segments[1]).replace(/_/g, " ");
+        const area = segments[2];
+        if (area === "source" && segments.length === 3) {
+          return { fullTitle: `${userNs}:${targetUser}` };
+        }
+        if (area === "talk" && segments.length === 3) {
+          return { fullTitle: `${userTalkNs}:${targetUser}` };
+        }
+        if (area === "sandbox") {
+          const sandboxTitle = `${userNs}:${targetUser}/sandbox`;
+          const sub = segments.slice(3);
+          if (sub.length === 0 || sub.length === 1 && sub[0] === "source") {
+            return { fullTitle: sandboxTitle };
+          }
+          if (sub.length === 2 && sub[0] === "sections") {
+            const sectionIndex = await this.resolveSectionIndexForWrite(sandboxTitle, sub[1], norm, signal);
+            return { fullTitle: sandboxTitle, sectionIndex };
+          }
+          const { rawTitle: subName, attrSegments: subAttrs } = splitPageAndAttrSegments(sub);
+          const subFull = `${sandboxTitle}/${subName}`;
+          if (subAttrs.length === 0 || subAttrs.length === 1 && subAttrs[0] === "source") {
+            return { fullTitle: subFull };
+          }
+          if (subAttrs.length === 2 && subAttrs[0] === "sections") {
+            const sectionIndex = await this.resolveSectionIndexForWrite(subFull, subAttrs[1], norm, signal);
+            return { fullTitle: subFull, sectionIndex };
+          }
+          return null;
+        }
+        if (area === "subpages" && segments.length >= 4) {
+          const { rawTitle: subName, attrSegments: subAttrs } = splitPageAndAttrSegments(segments.slice(3));
+          const subFull = `${userNs}:${targetUser}/${subName}`;
+          if (subAttrs.length === 0 || subAttrs.length === 1 && subAttrs[0] === "source") {
+            return { fullTitle: subFull };
+          }
+          if (subAttrs.length === 2 && subAttrs[0] === "sections") {
+            const sectionIndex = await this.resolveSectionIndexForWrite(subFull, subAttrs[1], norm, signal);
+            return { fullTitle: subFull, sectionIndex };
+          }
+          return null;
+        }
+      }
+      return null;
+    }
+    resolvePageContainerTitle(rawPath, siteInfo) {
+      const norm = normalizePath(rawPath);
+      const segments = splitPath(norm);
+      if (segments.length < 2) return null;
+      if (segments[0] === "pages") {
+        if (segments[1] === "active") {
+          const active = this.getActivePage();
+          return active ? segments.length === 2 ? active : null : null;
+        }
+        if (segments[1] === "random") return null;
+        const { rawTitle, attrSegments } = splitPageAndAttrSegments(segments.slice(1));
+        return attrSegments.length === 0 ? rawTitle : null;
+      }
+      if (segments[0] === "namespaces" && segments.length >= 3) {
+        const nsInfo = this.resolveNamespaceBySegment(segments[1], siteInfo);
+        if (!nsInfo) return null;
+        const { rawTitle, attrSegments } = splitPageAndAttrSegments(segments.slice(2));
+        return attrSegments.length === 0 ? `${nsInfo.name}:${rawTitle}` : null;
+      }
+      if (segments[0] === "categories" && segments.length === 2) {
+        const catNs = siteInfo.namespaces[14]?.name || "Category";
+        return `${catNs}:${decodeTitleSegment(segments[1])}`;
+      }
+      if (segments[0] === "home" && segments.length >= 3) {
+        const userNs = siteInfo.namespaces[2]?.name || "User";
+        const targetUser = decodeTitleSegment(segments[1]).replace(/_/g, " ");
+        if (segments[2] === "sandbox") {
+          if (segments.length === 3) return `${userNs}:${targetUser}/sandbox`;
+          const { rawTitle: subName, attrSegments } = splitPageAndAttrSegments(segments.slice(3));
+          return attrSegments.length === 0 ? `${userNs}:${targetUser}/sandbox/${subName}` : null;
+        }
+        if (segments[2] === "subpages" && segments.length >= 4) {
+          const { rawTitle: subName, attrSegments } = splitPageAndAttrSegments(segments.slice(3));
+          return attrSegments.length === 0 ? `${userNs}:${targetUser}/${subName}` : null;
+        }
+      }
+      return null;
+    }
+    async writeFile(path, content, signal) {
+      const norm = normalizePath(path);
+      await this.requireAuthenticatedUser(norm, signal);
+      const siteInfo = await this.client.getSiteInfo(signal);
+      const target = await this.resolveWritableTarget(norm, siteInfo, signal);
+      if (!target) {
+        throw VFSError.erofs(norm, `EROFS: '${norm}' is not a writable MediaWiki file.`);
+      }
+      const { me, summary } = await this.assertCanMutateTitle(
+        target.fullTitle,
+        norm,
+        siteInfo,
+        "edit",
+        signal
+      );
+      const text = typeof content === "string" ? content : textDecoder2.decode(content);
+      const editSummary = this.getEnvValue("SNX_EDIT_SUMMARY")?.trim() || this.defaultEditSummary;
+      const baserevid = summary && !summary.missing ? summary.lastrevid : void 0;
+      try {
+        await this.client.editPage({
+          title: target.fullTitle,
+          text,
+          summary: editSummary,
+          section: target.sectionIndex,
+          baserevid,
+          signal
+        });
+      } catch (err) {
+        this.mapMutationApiError(err, norm);
+      }
+      this.pendingSubpages.delete(target.fullTitle);
+      this.invalidatePageTitle(target.fullTitle);
+      this.userSubpagesCache.delete(me.name);
+      this.userProfileCache.delete(me.name);
+    }
+    async rename(oldPath, newPath, signal) {
+      const oldNorm = normalizePath(oldPath);
+      const newNorm = normalizePath(newPath);
+      const me = await this.requireAuthenticatedUser(oldNorm, signal);
+      const siteInfo = await this.client.getSiteInfo(signal);
+      const fromTitle = this.resolvePageContainerTitle(oldNorm, siteInfo);
+      const toTitle = this.resolvePageContainerTitle(newNorm, siteInfo);
+      if (!fromTitle || !toTitle) {
+        throw VFSError.erofs(
+          oldNorm,
+          `EROFS: rename requires page-level source and destination paths ('${oldNorm}' -> '${newNorm}').`
+        );
+      }
+      await this.assertCanMutateTitle(fromTitle, oldNorm, siteInfo, "move", signal);
+      await this.assertCanMutateTitle(toTitle, newNorm, siteInfo, "move", signal);
+      const reason = this.getEnvValue("SNX_EDIT_SUMMARY")?.trim() || "Moved via Schemanix";
+      try {
+        await this.client.movePage({
+          from: fromTitle,
+          to: toTitle,
+          reason,
+          signal
+        });
+      } catch (err) {
+        this.mapMutationApiError(err, oldNorm);
+      }
+      if (this.pendingSubpages.delete(fromTitle)) {
+        this.pendingSubpages.add(toTitle);
+      }
+      this.visitedPages.delete(fromTitle);
+      this.invalidatePageTitle(fromTitle);
+      this.invalidatePageTitle(toTitle);
+      this.userSubpagesCache.delete(me.name);
+      this.userProfileCache.delete(me.name);
+    }
+    async unlink(path, signal) {
+      const norm = normalizePath(path);
+      const me = await this.requireAuthenticatedUser(norm, signal);
+      const segments = splitPath(norm);
+      const targetUser = segments[1] ? decodeTitleSegment(segments[1]).replace(/_/g, " ") : "";
+      if (segments.length !== 4 || segments[0] !== "home" || targetUser.toLowerCase() !== me.name.toLowerCase() || segments[2] !== "watchlist") {
+        throw VFSError.erofs(norm, `EROFS: unlink is only supported on '~/watchlist/<Title>'`);
+      }
+      const list = await this.getWatchlistCached(signal);
+      const entry = list.find((w) => encodeTitleSegment(w.title) === segments[3]);
+      if (!entry) {
+        throw VFSError.enoent(norm);
+      }
+      try {
+        await this.client.watchPage(entry.title, { unwatch: true, signal });
+      } catch (err) {
+        this.mapMutationApiError(err, norm);
+      }
+      this.watchlistCache = void 0;
+    }
+    async mkdir(path, signal) {
+      const norm = normalizePath(path);
+      const me = await this.requireAuthenticatedUser(norm, signal);
+      const siteInfo = await this.client.getSiteInfo(signal);
+      const segments = splitPath(norm);
+      if (segments.length < 4 || segments[0] !== "home" || decodeTitleSegment(segments[1]).replace(/_/g, " ").toLowerCase() !== me.name.toLowerCase() || segments[2] !== "subpages" && segments[2] !== "sandbox") {
+        throw VFSError.erofs(
+          norm,
+          `EROFS: mkdir is only supported for '~/subpages/<Name>' and '~/sandbox/<Name>'.`
+        );
+      }
+      const userNs = siteInfo.namespaces[2]?.name || "User";
+      const subName = segments.slice(3).map(decodeTitleSegment).join("/").replace(/_/g, " ");
+      if (!subName) throw VFSError.einval(norm);
+      const fullTitle = segments[2] === "sandbox" ? `${userNs}:${me.name}/sandbox/${subName}` : `${userNs}:${me.name}/${subName}`;
+      await this.assertCanMutateTitle(fullTitle, norm, siteInfo, "edit", signal);
+      this.pendingSubpages.add(fullTitle);
+      this.userSubpagesCache.delete(me.name);
+    }
+    async rmdir(path) {
+      throw VFSError.erofs(path);
+    }
+    async symlink(target, linkPath, signal) {
+      const norm = normalizePath(linkPath);
+      const me = await this.requireAuthenticatedUser(norm, signal);
+      const segments = splitPath(norm);
+      const targetUser = segments[1] ? decodeTitleSegment(segments[1]).replace(/_/g, " ") : "";
+      if (segments.length !== 4 || segments[0] !== "home" || targetUser.toLowerCase() !== me.name.toLowerCase() || segments[2] !== "watchlist") {
+        throw VFSError.erofs(norm, `EROFS: symlink is only supported on '~/watchlist/<Title>'`);
+      }
+      const siteInfo = await this.client.getSiteInfo(signal);
+      const absTarget = target.startsWith("/") ? normalizePath(target) : joinPath(dirname(norm), target);
+      let fullTitle = this.resolvePageContainerTitle(absTarget, siteInfo);
+      if (!fullTitle) {
+        const resolved = await this.resolveNode(absTarget, true, signal).catch(() => null);
+        if (resolved?.kind === "dir" && resolved.jsonContent) {
+          try {
+            const parsed = JSON.parse(resolved.jsonContent);
+            if (typeof parsed.title === "string" && parsed.title) {
+              fullTitle = parsed.title;
+            }
+          } catch {
+          }
+        }
+      }
+      if (!fullTitle) {
+        throw VFSError.enoent(absTarget, `ENOENT: unable to resolve MediaWiki page for '${target}'`);
+      }
+      try {
+        await this.client.watchPage(fullTitle, { unwatch: false, signal });
+      } catch (err) {
+        this.mapMutationApiError(err, norm);
+      }
+      this.watchlistCache = void 0;
+    }
+  };
 
   // ../shell/dist/index.js
   var import_aid_getopt = __toESM(require_aid_getopt(), 1);
@@ -20684,8 +24712,8 @@ WARNING: This link could potentially be dangerous`)) {
   var COMMAND_MANUALS = Object.fromEntries(
     Object.entries(COMMAND_SPECS).map(([name, spec]) => [name, formatCommandManual(spec)])
   );
-  var textEncoder2 = new TextEncoder();
-  var textDecoder2 = new TextDecoder();
+  var textEncoder3 = new TextEncoder();
+  var textDecoder3 = new TextDecoder();
   var ShellBinDriver = class {
     id = "bin";
     name = "Shell Builtin Executables Driver";
@@ -20719,7 +24747,7 @@ WARNING: This link could potentially be dangerous`)) {
         const text = this.getSpecJsonText(name);
         return {
           type: "file",
-          size: textEncoder2.encode(text).length,
+          size: textEncoder3.encode(text).length,
           mtime: /* @__PURE__ */ new Date(0),
           modeTag: "j:ro",
           owner: "root",
@@ -20745,7 +24773,7 @@ WARNING: This link could potentially be dangerous`)) {
         return {
           name: cmd,
           type: "file",
-          size: textEncoder2.encode(text).length,
+          size: textEncoder3.encode(text).length,
           mtime: /* @__PURE__ */ new Date(0),
           modeTag: "j:ro",
           owner: "root",
@@ -20761,9 +24789,9 @@ WARNING: This link could potentially be dangerous`)) {
       }
       const text = this.getSpecJsonText(name);
       if (encoding === "binary") {
-        return textEncoder2.encode(text);
+        return textEncoder3.encode(text);
       }
-      return textDecoder2.decode(textEncoder2.encode(text));
+      return textDecoder3.decode(textEncoder3.encode(text));
     }
     async readlink(path) {
       throw VFSError.einval(path, "EINVAL: not a symbolic link");
@@ -26098,7 +30126,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
     });
     return map2;
   }
-  var textDecoder3 = new TextDecoder();
+  var textDecoder32 = new TextDecoder();
   var ShellSession = class {
     vfs;
     env;
@@ -26347,7 +30375,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         return 1;
       }
       const raw = await this.vfs.readFile(scriptPath, "utf-8", ctx.signal);
-      const content = typeof raw === "string" ? raw : textDecoder3.decode(raw);
+      const content = typeof raw === "string" ? raw : textDecoder32.decode(raw);
       const activeLines = content.split(/\r?\n/).filter((line) => {
         const t = line.trim();
         return t.length > 0 && !t.startsWith("#");
@@ -26699,7 +30727,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
           const targetPath = resolvePath(this.cwd, redirRes.value, this.env.HOME);
           if (redir.kind === "<") {
             const content = await this.vfs.readFile(targetPath, "utf-8", signal);
-            effectiveStdin = typeof content === "string" ? content : textDecoder3.decode(content);
+            effectiveStdin = typeof content === "string" ? content : textDecoder32.decode(content);
           } else if (redir.kind === ">" || redir.kind === ">>") {
             outputRedirects.push({ kind: redir.kind, targetPath });
           }
@@ -26750,7 +30778,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
               let existing = "";
               try {
                 const raw = await this.vfs.readFile(redir.targetPath, "utf-8", signal);
-                existing = typeof raw === "string" ? raw : textDecoder3.decode(raw);
+                existing = typeof raw === "string" ? raw : textDecoder32.decode(raw);
               } catch {
                 existing = "";
               }
@@ -26787,7 +30815,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         }
         throw err;
       }
-      const content = typeof raw === "string" ? raw : textDecoder3.decode(raw);
+      const content = typeof raw === "string" ? raw : textDecoder32.decode(raw);
       const activeLines = content.split(/\r?\n/).filter((line) => {
         const t = line.trim();
         return t.length > 0 && !t.startsWith("#");
@@ -26803,7 +30831,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
       if (this.env.HOME && this.env.HOME !== "/") {
         try {
           const raw = await this.vfs.readFile(`${this.env.HOME}/settings`, "utf-8", signal);
-          const text = typeof raw === "string" ? raw : textDecoder3.decode(raw);
+          const text = typeof raw === "string" ? raw : textDecoder32.decode(raw);
           const parsed = JSON.parse(text);
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
             const schemanixBlock = parsed.schemanix;
@@ -26832,7 +30860,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         const settingsPath = `${this.env.HOME}/settings`;
         try {
           const raw = await this.vfs.readFile(settingsPath, "utf-8", signal);
-          const text = typeof raw === "string" ? raw : textDecoder3.decode(raw);
+          const text = typeof raw === "string" ? raw : textDecoder32.decode(raw);
           const parsed = JSON.parse(text);
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
             const root = { ...parsed };
@@ -26854,7 +30882,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
       let existing = "";
       try {
         const raw = await this.vfs.readFile(rcPath, "utf-8", signal);
-        existing = typeof raw === "string" ? raw : textDecoder3.decode(raw);
+        existing = typeof raw === "string" ? raw : textDecoder32.decode(raw);
       } catch {
         existing = "";
       }
@@ -27408,7 +31436,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
   }
 
   // src/local-fs-driver.ts
-  var textEncoder3 = new TextEncoder();
+  var textEncoder4 = new TextEncoder();
   var textDecoder4 = new TextDecoder();
   function checkAborted(signal, path) {
     if (signal?.aborted) {
@@ -27416,7 +31444,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
     }
   }
   function toBytes(content) {
-    return typeof content === "string" ? textEncoder3.encode(content) : new Uint8Array(content);
+    return typeof content === "string" ? textEncoder4.encode(content) : new Uint8Array(content);
   }
   function isNotFoundError(err) {
     const name = err?.name;
@@ -27809,7 +31837,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         return [
           {
             path: basename(norm),
-            content: typeof data === "string" ? textEncoder3.encode(data) : data
+            content: typeof data === "string" ? textEncoder4.encode(data) : data
           }
         ];
       }
@@ -27825,7 +31853,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
             const data = await this.readFile(childPath, "binary");
             out.push({
               path: childRel,
-              content: typeof data === "string" ? textEncoder3.encode(data) : data
+              content: typeof data === "string" ? textEncoder4.encode(data) : data
             });
           }
         }
@@ -30093,6 +34121,8 @@ ${completions.join("  ")}\r
     const wgScriptPath = typeof mwGet?.("wgScriptPath") === "string" ? String(mwGet("wgScriptPath")) : void 0;
     const wgArticlePath = typeof mwGet?.("wgArticlePath") === "string" ? String(mwGet("wgArticlePath")) : void 0;
     const wgPageName = typeof mwGet?.("wgPageName") === "string" ? String(mwGet("wgPageName")).replace(/_/g, " ") : void 0;
+    const wgNamespaceNumber = typeof mwGet?.("wgNamespaceNumber") === "number" ? Number(mwGet("wgNamespaceNumber")) : void 0;
+    const wgCanonicalNamespace = typeof mwGet?.("wgCanonicalNamespace") === "string" ? String(mwGet("wgCanonicalNamespace")) : void 0;
     const wgUserName = typeof mwGet?.("wgUserName") === "string" ? String(mwGet("wgUserName")) : void 0;
     const generatorMeta = targetDoc?.querySelector?.('meta[name="generator"]')?.getAttribute?.("content");
     const isMediaWikiMeta = Boolean(generatorMeta && /MediaWiki/i.test(generatorMeta));
@@ -30113,7 +34143,11 @@ ${completions.join("  ")}\r
       }
     }
     const articlePathPrefix = wgArticlePath ? wgArticlePath.replace(/\$1.*$/, "") : "/wiki/";
-    const activePage = wgPageName || parseMediaWikiPageFromUrl(`${pathname}${search}`, articlePathPrefix);
+    const urlPage = parseMediaWikiPageFromUrl(`${pathname}${search}`, articlePathPrefix);
+    const rawPage = urlPage && (!wgPageName || urlPage.toLowerCase() !== wgPageName.toLowerCase()) ? urlPage : wgPageName || urlPage;
+    const isSpecial = rawPage?.startsWith("Special:") || wgNamespaceNumber !== void 0 && wgNamespaceNumber < 0 && (!urlPage || urlPage.toLowerCase() === wgPageName?.toLowerCase()) || wgCanonicalNamespace === "Special" && (!urlPage || urlPage.toLowerCase() === wgPageName?.toLowerCase());
+    const displayPage = rawPage;
+    const activePage = isSpecial ? void 0 : rawPage;
     const hostname = targetWin?.location?.hostname || "mediawiki";
     const siteName = wgSiteName || hostname;
     const detected = Boolean(mwGet || isMediaWikiMeta || editUriHref);
@@ -30123,116 +34157,50 @@ ${completions.join("  ")}\r
       apiEndpoint,
       articlePathPrefix,
       activePage,
+      displayPage,
       username: wgUserName || void 0,
       pathname
     };
   }
-  var MediaWikiBootstrapStubDriver = class {
-    id = "mediawiki";
-    name = "MediaWiki Bootstrap Driver";
-    capabilities = {
-      readOnly: true,
-      supportsRename: false,
-      supportsSymlinks: false,
-      supportsMkdir: false
-    };
-    getContext;
-    encoder = new TextEncoder();
-    constructor(getContext) {
-      this.getContext = getContext;
-    }
-    siteJson() {
-      const ctx = this.getContext();
-      return JSON.stringify(
-        {
-          siteName: ctx.siteName,
-          apiEndpoint: ctx.apiEndpoint,
-          activePage: ctx.activePage ?? null,
-          username: ctx.username ?? null,
-          detected: ctx.detected
-        },
-        null,
-        2
-      ) + "\n";
-    }
-    async resolveHomeDirectory() {
-      return null;
-    }
-    async stat(path) {
-      if (path === "/" || path === "") {
-        return { type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" };
-      }
-      if (path === "/site") {
-        return {
-          type: "file",
-          size: this.encoder.encode(this.siteJson()).byteLength,
-          mtime: /* @__PURE__ */ new Date(0),
-          modeTag: "j:ro"
-        };
-      }
-      throw VFSError.enoent(path);
-    }
-    async lstat(path) {
-      return this.stat(path);
-    }
-    async readdir(path) {
-      if (path === "/" || path === "") {
-        return [
-          {
-            name: "site",
-            type: "file",
-            size: this.encoder.encode(this.siteJson()).byteLength,
-            mtime: /* @__PURE__ */ new Date(0),
-            modeTag: "j:ro"
-          }
-        ];
-      }
-      if (path === "/site") throw VFSError.enotdir(path);
-      throw VFSError.enoent(path);
-    }
-    async readFile(path, encoding = "utf-8") {
-      if (path === "/site") {
-        const json2 = this.siteJson();
-        return encoding === "binary" ? this.encoder.encode(json2) : json2;
-      }
-      if (path === "/" || path === "") throw VFSError.eisdir(path);
-      throw VFSError.enoent(path);
-    }
-    async writeFile(path) {
-      throw VFSError.erofs(path);
-    }
-    async rename(oldPath) {
-      throw VFSError.erofs(oldPath);
-    }
-    async unlink(path) {
-      throw VFSError.erofs(path);
-    }
-    async mkdir(path) {
-      throw VFSError.erofs(path);
-    }
-    async rmdir(path) {
-      throw VFSError.erofs(path);
-    }
-    async symlink(_target, linkPath) {
-      throw VFSError.erofs(linkPath);
-    }
-    async readlink(linkPath) {
-      throw VFSError.einval(linkPath);
-    }
-  };
   function createMediaWikiWebApp(options = {}) {
     const rawUnsafeWin = globalThis.unsafeWindow;
     const win = options.windowObj ?? (rawUnsafeWin ?? (typeof window !== "undefined" ? window : void 0));
     const doc = options.documentObj ?? (typeof document !== "undefined" ? document : void 0);
     let currentContext = detectMediaWikiSite(win, doc);
-    const driver = options.driver ?? options.createDriver?.(currentContext) ?? new MediaWikiBootstrapStubDriver(() => currentContext);
-    const formatBadge = (ctx) => ctx.activePage ? `${ctx.siteName} \xB7 ${ctx.activePage}` : ctx.siteName;
+    let prevActivePage = currentContext.activePage;
+    const browserOrigin = win?.location?.origin && win.location.origin !== "null" ? win.location.origin : void 0;
+    const driver = options.driver ?? options.createDriver?.(currentContext) ?? new MediaWikiDriver({
+      endpoint: currentContext.apiEndpoint,
+      isBrowser: true,
+      browserOrigin,
+      getActivePage: () => currentContext.activePage,
+      allowPublicEdit: options.allowPublicEdit,
+      fetchImpl: options.fetchImpl
+    });
+    const formatBadge = (ctx) => {
+      const label = ctx.displayPage ?? ctx.activePage;
+      return label ? `${ctx.siteName} \xB7 ${label}` : ctx.siteName;
+    };
     let host;
-    const refreshSiteContext = () => {
+    const syncContext = () => {
       currentContext = detectMediaWikiSite(win, doc);
-      host?.modal.setBadge(formatBadge(currentContext));
+      if (currentContext.activePage !== prevActivePage) {
+        prevActivePage = currentContext.activePage;
+        host?.vfs.cache.invalidatePath("/pages/active");
+        host?.vfs.cache.invalidatePath("/pages");
+      }
       return currentContext;
     };
+    const refreshSiteContext = () => {
+      const next = syncContext();
+      host?.modal.setBadge(formatBadge(next));
+      return next;
+    };
+    const mwContentHook = win?.mw?.hook?.("wikipage.content");
+    const onWikiPageContent = () => {
+      refreshSiteContext();
+    };
+    mwContentHook?.add?.(onWikiPageContent);
     host = createWebSchemanixHost({
       driver,
       hotkey: options.hotkey,
@@ -30240,14 +34208,18 @@ ${completions.join("  ")}\r
       windowObj: win,
       documentObj: doc,
       pickUploadFiles: options.pickUploadFiles,
+      title: `Schemanix \xB7 ${currentContext.siteName}`,
       initialBadge: formatBadge(currentContext),
       adapter: {
         getBadge: () => formatBadge(currentContext),
         onBeforeOpen: () => {
-          currentContext = detectMediaWikiSite(win, doc);
+          syncContext();
         },
         onUrlChange: () => {
-          currentContext = detectMediaWikiSite(win, doc);
+          syncContext();
+        },
+        dispose: () => {
+          mwContentHook?.remove?.(onWikiPageContent);
         }
       }
     });
@@ -30273,6 +34245,9 @@ ${completions.join("  ")}\r
     const targetWindow = typeof unsafeWindow !== "undefined" ? unsafeWindow : typeof window !== "undefined" ? window : void 0;
     const site = detectMediaWikiSite(targetWindow);
     if (!site.detected && !/wikipedia|wiktionary|wikisource|wikidata|wikimedia|uesp|wiki/i.test(targetWindow?.location?.hostname || "")) {
+      return;
+    }
+    if (targetWindow?.Schemanix) {
       return;
     }
     const app = createMediaWikiWebApp({

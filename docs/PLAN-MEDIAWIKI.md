@@ -283,7 +283,7 @@ Just as `AidDriver` hard-blocks accidental `publishScenario`, `MediaWikiDriver` 
 ### Phase 5: Universal / MediaWiki Browser Userscript & Documentation
 *Goal: Press ``Alt+Ctrl+` `` on Wikipedia or any MediaWiki wiki to pop open the Schemanix terminal.*
 
-- [ ] **Milestone 5.1: Browser MediaWiki Bridge & Userscript (`dist/schemanix-mediawiki.user.js`)**
+- [x] **Milestone 5.1: Browser MediaWiki Bridge & Userscript (`dist/schemanix-mediawiki.user.js`)**
   - Build dedicated `dist/schemanix-mediawiki.user.js` (keeping `dist/schemanix.user.js` undisturbed for AI Dungeon, with modular site adapters so a combined bundle remains trivial later).
   - Auto-detect MediaWiki API paths via `window.mw?.config` or `<meta name="generator" content="MediaWiki ...">`.
   - Bind `/pages/active` dynamically to the current page (`wgPageName` or URL `/wiki/<Title>`), updating on SPA/VisualEditor navigation.
