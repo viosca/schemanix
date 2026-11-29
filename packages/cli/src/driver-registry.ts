@@ -209,6 +209,9 @@ registerCliDriver({
     new MediaWikiDriver({
       site: ctx.site,
       endpoint: ctx.endpoint,
-      activePage: ctx.page
+      activePage: ctx.page,
+      oauthToken: ctx.token || ctx.env.MW_OAUTH_TOKEN?.trim() || undefined,
+      username: ctx.env.MW_USERNAME?.trim() || undefined,
+      password: ctx.env.MW_PASSWORD?.trim() || undefined
     })
 });

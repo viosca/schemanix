@@ -433,5 +433,20 @@ describe("@schemanix/cli", () => {
     });
     expect(mountHelp.exitCode).toBe(0);
     expect(mountHelp.stdout).toContain("--page <title>");
+
+    // Auth env vars wire through resolveCliDriver into MediaWikiClient
+    const oauthResolved = resolveCliDriver({
+      site: "wikipedia",
+      env: { MW_OAUTH_TOKEN: "env-oauth-tok" }
+    });
+    expect((oauthResolved.driver as MediaWikiDriver).client.mayHaveAuthSession).toBe(true);
+    expect((oauthResolved.driver as MediaWikiDriver).client.hasBotCredentials).toBe(false);
+
+    const botResolved = resolveCliDriver({
+      site: "wikipedia",
+      env: { MW_USERNAME: "User@Bot", MW_PASSWORD: "pw" }
+    });
+    expect((botResolved.driver as MediaWikiDriver).client.mayHaveAuthSession).toBe(true);
+    expect((botResolved.driver as MediaWikiDriver).client.hasBotCredentials).toBe(true);
   });
 });

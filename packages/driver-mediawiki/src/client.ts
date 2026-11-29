@@ -3,11 +3,13 @@ import {
   TokenBucketLimiter,
   type HttpTransport
 } from "@schemanix/core";
+import { MediaWikiCookieJar, formatOAuthBearerHeader } from "./auth.js";
 import { resolveSiteEndpointCandidates } from "./presets.js";
 import type {
   GetPagesOptions,
   MediaWikiBatchPagesResult,
   MediaWikiCategoryMember,
+  MediaWikiCurrentUser,
   MediaWikiNamespaceInfo,
   MediaWikiPageStructure,
   MediaWikiPageSummary,
@@ -60,6 +62,11 @@ export interface MediaWikiClientOptions {
   isBrowser?: boolean;
   browserOrigin?: string;
   authenticated?: boolean;
+  oauthToken?: string;
+  getOAuthToken?: () => string | undefined | Promise<string | undefined>;
+  username?: string;
+  password?: string;
+  cookieJar?: MediaWikiCookieJar;
   corsOriginMode?: "auto" | "anonymous" | "omit";
   maxRequestsPerSecond?: number;
   disableRateLimiting?: boolean;
@@ -193,6 +200,12 @@ export class MediaWikiClient {
   private readonly authenticated: boolean;
   private readonly corsOriginMode: "auto" | "anonymous" | "omit";
   private readonly wikibaseEndpointOpt?: string | false;
+  private readonly oauthToken?: string;
+  private readonly getOAuthToken?: () => string | undefined | Promise<string | undefined>;
+  private readonly username?: string;
+  private readonly password?: string;
+  private readonly cookieJar: MediaWikiCookieJar;
+  private readonly customTransportProvided: boolean;
   private readonly limiter: TokenBucketLimiter | null;
   private readonly entityLabelCache = new Map<string, string>();
 
@@ -200,6 +213,10 @@ export class MediaWikiClient {
   private siteInfoCache: MediaWikiSiteInfo | null = null;
   private siteInfoPromise: Promise<MediaWikiSiteInfo> | null = null;
   private endpointPromise: Promise<string> | null = null;
+  private loggedIn = false;
+  private loginPromise: Promise<{ userid: number; username: string }> | null = null;
+  private currentUserCache: MediaWikiCurrentUser | null = null;
+  private currentUserPromise: Promise<MediaWikiCurrentUser> | null = null;
 
   constructor(options: MediaWikiClientOptions = {}) {
     this.isBrowser =
@@ -212,25 +229,17 @@ export class MediaWikiClient {
       typeof (globalThis as { location?: { origin?: string } }).location?.origin === "string"
         ? (globalThis as { location: { origin: string } }).location.origin
         : undefined);
-    this.authenticated = Boolean(options.authenticated);
+    this.oauthToken = options.oauthToken?.trim() || undefined;
+    this.getOAuthToken = options.getOAuthToken;
+    this.username = options.username?.trim() || undefined;
+    this.password = options.password;
+    this.cookieJar = options.cookieJar ?? new MediaWikiCookieJar();
+    this.customTransportProvided = Boolean(options.transport);
+    this.authenticated =
+      options.authenticated ??
+      Boolean(this.oauthToken || this.getOAuthToken || (this.username && this.password));
     this.corsOriginMode = options.corsOriginMode ?? "auto";
     this.wikibaseEndpointOpt = options.wikibaseEndpoint;
-
-    this.transport =
-      options.transport ??
-      new FetchHttpTransport({
-        userAgent: this.isBrowser ? undefined : (options.userAgent ?? SCHEMANIX_MW_USER_AGENT),
-        apiUserAgent: options.apiUserAgent ?? SCHEMANIX_MW_API_USER_AGENT,
-        fetchImpl: options.fetchImpl
-      });
-
-    this.limiter = options.disableRateLimiting
-      ? null
-      : new TokenBucketLimiter({
-          requestsPerSecond: options.maxRequestsPerSecond ?? 10,
-          burstCapacity: Math.max(1, Math.ceil(options.maxRequestsPerSecond ?? 10)),
-          maxConcurrent: 4
-        });
 
     if (options.endpoint?.trim()) {
       this.resolvedEndpoint = options.endpoint.trim();
@@ -242,10 +251,71 @@ export class MediaWikiClient {
         ? [spec.directEndpoint]
         : (spec.probeCandidates ?? []);
     }
+
+    this.transport =
+      options.transport ??
+      new FetchHttpTransport({
+        userAgent: this.isBrowser ? undefined : (options.userAgent ?? SCHEMANIX_MW_USER_AGENT),
+        apiUserAgent: options.apiUserAgent ?? SCHEMANIX_MW_API_USER_AGENT,
+        getAuthHeaders: async (url): Promise<Record<string, string>> => {
+          if (!this.isPrimaryEndpointOrigin(url)) return {};
+          const rawTok = this.oauthToken ?? (await this.getOAuthToken?.());
+          if (!rawTok?.trim()) return {};
+          const headerVal = formatOAuthBearerHeader(rawTok);
+          return headerVal ? { Authorization: headerVal } : {};
+        },
+        getCookieHeader: (url) =>
+          this.isPrimaryEndpointOrigin(url) ? this.cookieJar.getCookieHeader(url) : undefined,
+        onSetCookie: (url, setCookies) => {
+          if (this.isPrimaryEndpointOrigin(url)) {
+            this.cookieJar.setCookiesFromUrl(url, setCookies);
+          }
+        },
+        fetchImpl: options.fetchImpl
+      });
+
+    this.limiter = options.disableRateLimiting
+      ? null
+      : new TokenBucketLimiter({
+          requestsPerSecond: options.maxRequestsPerSecond ?? 10,
+          burstCapacity: Math.max(1, Math.ceil(options.maxRequestsPerSecond ?? 10)),
+          maxConcurrent: 4
+        });
   }
 
   get endpoint(): string | null {
     return this.resolvedEndpoint;
+  }
+
+  get hasBotCredentials(): boolean {
+    return Boolean(this.username && this.password && !this.oauthToken && !this.getOAuthToken);
+  }
+
+  get mayHaveAuthSession(): boolean {
+    return this.authenticated || this.isBrowser || this.customTransportProvided;
+  }
+
+  private isPrimaryEndpointOrigin(url: string): boolean {
+    let targetOrigin: string;
+    try {
+      targetOrigin = new URL(url).origin;
+    } catch {
+      return false;
+    }
+    if (this.resolvedEndpoint) {
+      try {
+        return new URL(this.resolvedEndpoint).origin === targetOrigin;
+      } catch {
+        return false;
+      }
+    }
+    return this.probeCandidates.some((cand) => {
+      try {
+        return new URL(cand).origin === targetOrigin;
+      } catch {
+        return false;
+      }
+    });
   }
 
   private shouldSendAnonymousOrigin(endpointUrl: string): boolean {
@@ -286,7 +356,11 @@ export class MediaWikiClient {
     if (signal?.aborted) {
       throw new MediaWikiApiError("ABORTED", "MediaWiki request aborted");
     }
-    const exec = () => this.transport.fetch(url, { ...init, signal });
+    const finalInit: RequestInit = { ...init, signal };
+    if (this.isBrowser && finalInit.credentials === undefined) {
+      finalInit.credentials = this.shouldSendAnonymousOrigin(url) ? "omit" : "include";
+    }
+    const exec = () => this.transport.fetch(url, finalInit);
     if (this.limiter) {
       return this.limiter.schedule(exec, signal);
     }
@@ -334,7 +408,7 @@ export class MediaWikiClient {
 
   async request<T = Record<string, unknown>>(
     params: Record<string, string | number | boolean | undefined>,
-    reqOptions: { method?: "GET" | "POST"; signal?: AbortSignal } = {}
+    reqOptions: { method?: "GET" | "POST"; signal?: AbortSignal; skipAutoLogin?: boolean } = {}
   ): Promise<T> {
     const endpoint = await this.resolveEndpoint(reqOptions.signal);
     return this.requestAtEndpoint<T>(endpoint, params, reqOptions);
@@ -343,8 +417,16 @@ export class MediaWikiClient {
   async requestAtEndpoint<T = Record<string, unknown>>(
     endpoint: string,
     params: Record<string, string | number | boolean | undefined>,
-    reqOptions: { method?: "GET" | "POST"; signal?: AbortSignal } = {}
+    reqOptions: { method?: "GET" | "POST"; signal?: AbortSignal; skipAutoLogin?: boolean } = {}
   ): Promise<T> {
+    if (
+      !reqOptions.skipAutoLogin &&
+      this.hasBotCredentials &&
+      !this.loggedIn &&
+      this.isPrimaryEndpointOrigin(endpoint)
+    ) {
+      await this.login(reqOptions.signal);
+    }
     const method = reqOptions.method ?? "GET";
 
     let res: Response;
@@ -396,6 +478,123 @@ export class MediaWikiClient {
 
   invalidateSiteInfo(): void {
     this.siteInfoCache = null;
+  }
+
+  invalidateCurrentUser(): void {
+    this.currentUserCache = null;
+  }
+
+  async login(signal?: AbortSignal): Promise<{ userid: number; username: string }> {
+    if (!this.username || !this.password) {
+      throw new MediaWikiApiError(
+        "MISSING_CREDENTIALS",
+        "MediaWiki login requires username and password (BotPassword)."
+      );
+    }
+    if (this.loginPromise) return this.loginPromise;
+
+    this.loginPromise = (async () => {
+      const endpoint = await this.resolveEndpoint(signal);
+      const tokenResp = await this.requestAtEndpoint<{
+        query?: { tokens?: { logintoken?: string } };
+      }>(
+        endpoint,
+        { action: "query", meta: "tokens", type: "login" },
+        { signal, skipAutoLogin: true }
+      );
+      const lgtoken = tokenResp.query?.tokens?.logintoken;
+      if (!lgtoken) {
+        throw new MediaWikiApiError("LOGIN_TOKEN_MISSING", "MediaWiki did not return a login token");
+      }
+
+      const loginResp = await this.requestAtEndpoint<{
+        login?: {
+          result?: string;
+          reason?: string;
+          lguserid?: number;
+          lgusername?: string;
+        };
+      }>(
+        endpoint,
+        {
+          action: "login",
+          lgname: this.username!,
+          lgpassword: this.password!,
+          lgtoken
+        },
+        { method: "POST", signal, skipAutoLogin: true }
+      );
+
+      const res = loginResp.login;
+      if (!res || res.result !== "Success") {
+        throw new MediaWikiApiError(
+          "LOGIN_FAILED",
+          `MediaWiki login failed (${res?.result ?? "Unknown"}): ${res?.reason ?? "Authentication rejected"}`
+        );
+      }
+
+      this.loggedIn = true;
+      this.currentUserCache = null;
+      return {
+        userid: res.lguserid ?? 0,
+        username: res.lgusername ?? this.username!
+      };
+    })().finally(() => {
+      this.loginPromise = null;
+    });
+
+    return this.loginPromise;
+  }
+
+  async getCurrentUser(
+    options: { refresh?: boolean; signal?: AbortSignal } = {}
+  ): Promise<MediaWikiCurrentUser> {
+    if (this.currentUserCache && !options.refresh) {
+      return this.currentUserCache;
+    }
+    if (this.currentUserPromise && !options.refresh) {
+      return this.currentUserPromise;
+    }
+
+    this.currentUserPromise = (async () => {
+      const raw = await this.request<{
+        query?: {
+          userinfo?: {
+            id?: number;
+            name?: string;
+            anon?: boolean;
+            temp?: boolean;
+            editcount?: number;
+            groups?: string[];
+            rights?: string[];
+          };
+        };
+      }>(
+        {
+          action: "query",
+          meta: "userinfo",
+          uiprop: "groups|rights|editcount"
+        },
+        { signal: options.signal }
+      );
+      const ui = raw.query?.userinfo;
+      const id = typeof ui?.id === "number" ? ui.id : 0;
+      const anon = Boolean(ui?.anon) || Boolean(ui?.temp) || id <= 0 || !ui?.name;
+      const user: MediaWikiCurrentUser = {
+        id,
+        name: ui?.name ?? "",
+        anon,
+        editcount: ui?.editcount,
+        groups: ui?.groups ?? [],
+        rights: ui?.rights ?? []
+      };
+      this.currentUserCache = user;
+      return user;
+    })().finally(() => {
+      this.currentUserPromise = null;
+    });
+
+    return this.currentUserPromise;
   }
 
   async getSiteInfo(signal?: AbortSignal): Promise<MediaWikiSiteInfo> {

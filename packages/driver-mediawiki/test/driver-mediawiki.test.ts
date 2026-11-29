@@ -4,9 +4,11 @@ import { ShellSession } from "@schemanix/shell";
 import {
   MediaWikiApiError,
   MediaWikiClient,
+  MediaWikiCookieJar,
   MediaWikiDriver,
   SCHEMANIX_MW_API_USER_AGENT,
   SCHEMANIX_MW_USER_AGENT,
+  formatOAuthBearerHeader,
   resolveSiteEndpointCandidates
 } from "@schemanix/driver-mediawiki";
 
@@ -1488,5 +1490,308 @@ describe("@schemanix/driver-mediawiki (Milestone 2.2 — statColumns, flagBadges
     const manAlias = await session.execute("man wikipedia");
     expect(manAlias.exitCode).toBe(0);
     expect(manAlias.stdout).toContain("wikipedia - Universal MediaWiki Action API");
+  });
+});
+
+describe("@schemanix/driver-mediawiki (Milestone 4.1 — Auth Transports & resolveHomeDirectory)", () => {
+  it("returns null with zero network calls in anonymous CLI mode", async () => {
+    let fetchCalls = 0;
+    const client = new MediaWikiClient({
+      site: "wikipedia",
+      isBrowser: false,
+      disableRateLimiting: true,
+      fetchImpl: async () => {
+        fetchCalls++;
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+    const driver = new MediaWikiDriver({ client });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    expect(await vfs.resolveHomeDirectory()).toBeNull();
+    expect(fetchCalls).toBe(0);
+  });
+
+  it("supports OAuth2 Bearer headers scoped to primary origin and resolves brand-new 0-edit user home", async () => {
+    expect(formatOAuthBearerHeader("  Bearer my-tok  ")).toBe("Bearer my-tok");
+
+    const authHeadersSeen: Array<{ host: string; auth: string | null }> = [];
+    const client = new MediaWikiClient({
+      site: "wikipedia",
+      isBrowser: false,
+      oauthToken: "secret-oauth-token",
+      disableRateLimiting: true,
+      fetchImpl: async (input, init) => {
+        const u = new URL(String(input));
+        const headers = new Headers(init?.headers);
+        authHeadersSeen.push({ host: u.hostname, auth: headers.get("authorization") });
+
+        if (u.hostname === "www.wikidata.org") {
+          return new Response(
+            JSON.stringify({
+              entities: {
+                Q7251: {
+                  id: "Q7251",
+                  type: "item",
+                  labels: { en: { language: "en", value: "Alan Turing" } },
+                  claims: {},
+                  sitelinks: {}
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (u.searchParams.get("meta") === "siteinfo") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                general: { sitename: "Wikipedia", dbname: "enwiki", lang: "en", articlepath: "/wiki/$1" },
+                namespaces: {
+                  "0": { id: 0, name: "", content: true, subpages: false },
+                  "2": { id: 2, name: "User", canonical: "User", content: false, subpages: true },
+                  "3": { id: 3, name: "User talk", canonical: "User talk", content: false, subpages: true }
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (u.searchParams.get("meta") === "userinfo") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                userinfo: {
+                  id: 42,
+                  name: "Viosca",
+                  editcount: 0,
+                  groups: ["*", "user", "autoconfirmed"],
+                  rights: ["read", "edit"]
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (u.searchParams.get("list") === "users|usercontribs") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                users: [{ name: "Viosca", missing: true }],
+                usercontribs: []
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+
+    const driver = new MediaWikiDriver({ client });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    const home = await vfs.resolveHomeDirectory();
+    expect(home).toEqual({ username: "Viosca", homePath: "/home/Viosca" });
+
+    // Brand-new 0-edit user still gets /home/Viosca/profile
+    const session = new ShellSession({ vfs, color: false });
+    session.setHomeUser(home!.username);
+    expect(session.cwd).toBe("/home/Viosca");
+    expect((await session.execute("json -r .name profile")).stdout.trim()).toBe("Viosca");
+
+    // Primary wiki got Bearer token; cross-origin Wikidata did NOT
+    await vfs.readFile("/wikidata/Q7251");
+    expect(authHeadersSeen.filter((h) => h.host === "en.wikipedia.org").every((h) => h.auth === "Bearer secret-oauth-token")).toBe(true);
+    expect(authHeadersSeen.filter((h) => h.host === "www.wikidata.org").every((h) => h.auth === null)).toBe(true);
+  });
+
+  it("supports CLI BotPassword login with MediaWikiCookieJar, strips @Bot suffix via userinfo, and surfaces login failures", async () => {
+    const jar = new MediaWikiCookieJar();
+    const requestCookies: Array<{ host: string; action: string | null; cookie: string | null }> = [];
+    let loggedInSession = false;
+
+    const client = new MediaWikiClient({
+      site: "wikipedia",
+      isBrowser: false,
+      username: "Viosca@Schemanix",
+      password: "bot-password-123",
+      cookieJar: jar,
+      disableRateLimiting: true,
+      fetchImpl: async (input, init) => {
+        const u = new URL(String(input));
+        const headers = new Headers(init?.headers);
+        const bodyParams = typeof init?.body === "string" ? new URLSearchParams(init.body) : null;
+        const action = bodyParams?.get("action") ?? u.searchParams.get("action");
+        requestCookies.push({ host: u.hostname, action, cookie: headers.get("cookie") });
+
+        if (u.hostname === "www.wikidata.org") {
+          return new Response(
+            JSON.stringify({
+              entities: {
+                Q7251: { id: "Q7251", type: "item", labels: { en: { language: "en", value: "Alan Turing" } }, claims: {}, sitelinks: {} }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (u.searchParams.get("meta") === "tokens" && u.searchParams.get("type") === "login") {
+          return new Response(
+            JSON.stringify({ query: { tokens: { logintoken: "tok-login-xyz+\\" } } }),
+            {
+              status: 200,
+              headers: {
+                "set-cookie": "enwikiSession=sess123; Path=/; HttpOnly"
+              }
+            }
+          );
+        }
+
+        if (action === "login" && init?.method === "POST") {
+          expect(headers.get("cookie")).toContain("enwikiSession=sess123");
+          expect(bodyParams?.get("lgname")).toBe("Viosca@Schemanix");
+          expect(bodyParams?.get("lgpassword")).toBe("bot-password-123");
+          expect(bodyParams?.get("lgtoken")).toBe("tok-login-xyz+\\");
+          loggedInSession = true;
+          return new Response(
+            JSON.stringify({
+              login: { result: "Success", lguserid: 777, lgusername: "Viosca" }
+            }),
+            {
+              status: 200,
+              headers: {
+                "set-cookie": "enwikiUserID=777; Path=/, enwikiUserName=Viosca; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/"
+              }
+            }
+          );
+        }
+
+        if (u.searchParams.get("meta") === "userinfo") {
+          if (!loggedInSession || !headers.get("cookie")?.includes("enwikiUserID=777")) {
+            return new Response(
+              JSON.stringify({ query: { userinfo: { id: 0, name: "127.0.0.1", anon: true } } }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              query: {
+                userinfo: {
+                  id: 777,
+                  name: "Viosca",
+                  editcount: 15,
+                  groups: ["*", "user"],
+                  rights: ["read", "edit"]
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+
+    const driver = new MediaWikiDriver({ client });
+    const home = await driver.resolveHomeDirectory();
+    expect(home).toEqual({ username: "Viosca", homePath: "/home/Viosca" });
+    expect(jar.getCookieHeader("https://en.wikipedia.org/w/api.php")).toContain("enwikiUserID=777");
+    expect(jar.getCookieHeader("https://en.wikipedia.org/w/api.php")).toContain("enwikiUserName=Viosca");
+
+    // Cookies do NOT leak to cross-origin Wikidata
+    await client.getWikibaseEntity("Q7251");
+    expect(requestCookies.filter((r) => r.host === "www.wikidata.org").every((r) => r.cookie === null)).toBe(true);
+
+    // Failed BotPassword login throws MediaWikiApiError("LOGIN_FAILED")
+    const badClient = new MediaWikiClient({
+      site: "wikipedia",
+      username: "Viosca@Bot",
+      password: "wrong",
+      disableRateLimiting: true,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        if (u.searchParams.get("meta") === "tokens") {
+          return new Response(JSON.stringify({ query: { tokens: { logintoken: "t1" } } }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({ login: { result: "Failed", reason: "Incorrect username or password" } }),
+          { status: 200 }
+        );
+      }
+    });
+    await expect(badClient.getCurrentUser()).rejects.toMatchObject({
+      name: "MediaWikiApiError",
+      code: "LOGIN_FAILED"
+    });
+  });
+
+  it("uses credentials: 'include' on same-origin browser requests and 'omit' + origin=* on cross-origin Wikibase requests", async () => {
+    const seenCredentials: Array<{ host: string; url: string; credentials?: RequestCredentials }> = [];
+    let browserAnon = false;
+
+    const client = new MediaWikiClient({
+      site: "wikipedia",
+      isBrowser: true,
+      browserOrigin: "https://en.wikipedia.org",
+      disableRateLimiting: true,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const u = new URL(url);
+        seenCredentials.push({ host: u.hostname, url, credentials: init?.credentials });
+
+        if (u.hostname === "www.wikidata.org") {
+          return new Response(
+            JSON.stringify({
+              entities: {
+                Q7251: { id: "Q7251", type: "item", labels: { en: { language: "en", value: "Alan Turing" } }, claims: {}, sitelinks: {} }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (u.searchParams.get("meta") === "userinfo") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                userinfo: browserAnon
+                  ? { id: 0, name: "127.0.0.1", anon: true }
+                  : { id: 99, name: "BrowserUser", groups: ["*", "user"], rights: ["read", "edit"] }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+
+    const driver = new MediaWikiDriver({ client });
+    expect(await driver.resolveHomeDirectory()).toEqual({
+      username: "BrowserUser",
+      homePath: "/home/BrowserUser"
+    });
+    await client.getWikibaseEntity("Q7251");
+
+    const sameOriginReq = seenCredentials.find((r) => r.host === "en.wikipedia.org");
+    const crossOriginReq = seenCredentials.find((r) => r.host === "www.wikidata.org");
+    expect(sameOriginReq?.credentials).toBe("include");
+    expect(sameOriginReq?.url).not.toContain("origin=");
+    expect(crossOriginReq?.credentials).toBe("omit");
+    expect(crossOriginReq?.url).toContain("origin=*");
+
+    // Anonymous browser session returns null from resolveHomeDirectory()
+    browserAnon = true;
+    client.invalidateCurrentUser();
+    expect(await driver.resolveHomeDirectory()).toBeNull();
   });
 });

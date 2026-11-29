@@ -148,6 +148,15 @@ export interface MediaWikiPublicUser {
   groups: string[];
 }
 
+export interface MediaWikiCurrentUser {
+  id: number;
+  name: string;
+  anon: boolean;
+  editcount?: number;
+  groups: string[];
+  rights: string[];
+}
+
 export interface MediaWikiUserContrib {
   userid?: number;
   user: string;

@@ -23,6 +23,7 @@ import {
 } from "./slug.js";
 import type {
   MediaWikiCategoryMember,
+  MediaWikiCurrentUser,
   MediaWikiNamespaceInfo,
   MediaWikiPageStructure,
   MediaWikiPageSummary,
@@ -213,6 +214,7 @@ export class MediaWikiDriver implements SchemanixDriver {
   private readonly wikibaseEntityCache = new Map<string, TimedEntry<NormalizedWikibaseEntity | null>>();
   private readonly visitedWikidataEntities = new Map<string, NormalizedWikibaseEntity>();
   private seenWikibaseItem = false;
+  private authenticatedUser: MediaWikiCurrentUser | null = null;
   private recentChangesCache?: TimedEntry<MediaWikiRecentChange[]>;
   private randomCache?: TimedEntry<MediaWikiRandomPageEntry[]>;
 
@@ -236,8 +238,21 @@ export class MediaWikiDriver implements SchemanixDriver {
     return trimmed ? trimmed.replace(/_/g, " ") : undefined;
   }
 
-  async resolveHomeDirectory(): Promise<DriverHomeResolution | null> {
-    return null;
+  async resolveHomeDirectory(signal?: AbortSignal): Promise<DriverHomeResolution | null> {
+    if (!this.client.mayHaveAuthSession) {
+      return null;
+    }
+    const me = await this.client.getCurrentUser({ signal });
+    if (me.anon || !me.name) {
+      this.authenticatedUser = null;
+      return null;
+    }
+    this.authenticatedUser = me;
+    this.visitedUsers.add(me.name);
+    return {
+      username: me.name,
+      homePath: `/home/${encodeTitleSegment(me.name)}`
+    };
   }
 
   private getCached<T>(entry: TimedEntry<T> | undefined): T | undefined {
@@ -279,6 +294,8 @@ export class MediaWikiDriver implements SchemanixDriver {
       this.htmlCache.clear();
       this.revisionListCache.clear();
       this.wikibaseEntityCache.clear();
+      this.authenticatedUser = null;
+      this.client.invalidateCurrentUser();
       this.randomCache = undefined;
       return;
     }
@@ -1748,9 +1765,24 @@ export class MediaWikiDriver implements SchemanixDriver {
       const userNsName = siteInfo.namespaces[2]?.name || "User";
       const userTalkNsName = siteInfo.namespaces[3]?.name || "User talk";
       const rawUser = decodeTitleSegment(segments[1]).replace(/_/g, " ");
-      const { user, contribs } = await this.getUserProfileCached(rawUser, signal);
+      const { user: fetchedUser, contribs } = await this.getUserProfileCached(rawUser, signal);
+      let user = fetchedUser;
       if (user.missing && contribs.length === 0) {
-        throw VFSError.enoent(norm);
+        if (
+          this.authenticatedUser &&
+          !this.authenticatedUser.anon &&
+          this.authenticatedUser.name.toLowerCase() === rawUser.toLowerCase()
+        ) {
+          user = {
+            userid: this.authenticatedUser.id,
+            name: this.authenticatedUser.name,
+            missing: false,
+            editcount: this.authenticatedUser.editcount ?? 0,
+            groups: this.authenticatedUser.groups
+          };
+        } else {
+          throw VFSError.enoent(norm);
+        }
       }
 
       const canonicalUser = user.name || rawUser;

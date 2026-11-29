@@ -105,7 +105,7 @@ export interface FetchHttpTransportOptions {
   headers?: Record<string, string>;
   userAgent?: string;
   apiUserAgent?: string;
-  getAuthHeaders?: () => Record<string, string> | Promise<Record<string, string>>;
+  getAuthHeaders?: (url: string) => Record<string, string> | Promise<Record<string, string>>;
   getCookieHeader?: (url: string) => string | undefined | Promise<string | undefined>;
   onSetCookie?: (url: string, setCookies: string[]) => void | Promise<void>;
   credentials?: RequestCredentials;
@@ -128,7 +128,7 @@ export class FetchHttpTransport implements HttpTransport {
   private readonly defaultHeaders: Record<string, string>;
   private readonly userAgent?: string;
   private readonly apiUserAgent?: string;
-  private readonly getAuthHeaders?: () => Record<string, string> | Promise<Record<string, string>>;
+  private readonly getAuthHeaders?: (url: string) => Record<string, string> | Promise<Record<string, string>>;
   private readonly getCookieHeader?: (
     url: string
   ) => string | undefined | Promise<string | undefined>;
@@ -164,7 +164,7 @@ export class FetchHttpTransport implements HttpTransport {
       mergedHeaders.set("Api-User-Agent", this.apiUserAgent);
     }
     if (this.getAuthHeaders) {
-      const authHeaders = await this.getAuthHeaders();
+      const authHeaders = await this.getAuthHeaders(url);
       for (const [k, v] of Object.entries(authHeaders)) {
         if (v) mergedHeaders.set(k, v);
       }

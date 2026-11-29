@@ -267,7 +267,7 @@ Just as `AidDriver` hard-blocks accidental `publishScenario`, `MediaWikiDriver` 
 ### Phase 4: Authenticated Mode, User Sandboxes & Safe Mutations
 *Goal: Full read/write support for personal `User:` sandboxes, watchlists, and opt-in wiki editing.*
 
-- [ ] **Milestone 4.1: Auth Transports (Browser Cookies, OAuth2 Bearer & CLI `BotPassword`)**
+- [x] **Milestone 4.1: Auth Transports (Browser Cookies, OAuth2 Bearer & CLI `BotPassword`)**
   - Implement OAuth2 bearer header (`MW_OAUTH_TOKEN`), CLI `BotPassword` login flow (`meta=tokens&type=login` ➔ `action=login` with in-memory session cookie jar), and browser same-origin cookie session mode.
   - Implement `resolveHomeDirectory()` returning `/home/<WikiUsername>` when authenticated (or `null` when anonymous).
 - [ ] **Milestone 4.2: Mutations (`writeFile`, `mkdir`/`touch` Subpages, `rename`, Watchlist `symlink`/`unlink`)**
