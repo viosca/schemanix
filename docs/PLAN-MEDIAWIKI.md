@@ -288,7 +288,7 @@ Just as `AidDriver` hard-blocks accidental `publishScenario`, `MediaWikiDriver` 
   - Auto-detect MediaWiki API paths via `window.mw?.config` or `<meta name="generator" content="MediaWiki ...">`.
   - Bind `/pages/active` dynamically to the current page (`wgPageName` or URL `/wiki/<Title>`), updating on SPA/VisualEditor navigation.
   - Display active wiki name + active page in the Schemanix modal header bar.
-- [ ] **Milestone 5.2: Documentation (`MANUAL-MEDIAWIKI.md` & `README.md`)**
+- [x] **Milestone 5.2: Documentation (`MANUAL-MEDIAWIKI.md` & `README.md`)**
   - Author `MANUAL-MEDIAWIKI.md` (mirroring `MANUAL-AID.md`) covering zero-auth browsing, section piping, Wikidata JSON queries, mounting wikis with `snx mount`, `User:` sandboxes, and cross-wiki / AI Dungeon lore workflows.
 
 ---

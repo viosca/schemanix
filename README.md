@@ -2,7 +2,7 @@
 
 ![Schemanix Hero Banner](assets/schemanix-banner.jpg)
 
-[![Version](https://img.shields.io/badge/version-v0.5.0-blue.svg)]()
+[![Version](https://img.shields.io/badge/version-v0.6.1-blue.svg)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![TypeScript ESM](https://img.shields.io/badge/TypeScript-ESM_Monorepo-3178c6.svg)]()
 [![Tests](https://img.shields.io/badge/tests-100%25_passing-brightgreen.svg)]()
@@ -24,9 +24,9 @@ Instead of clicking through nested web forms and rigid dashboards, Schemanix let
 * `diff -r` across `j:*` trees and mounts, `less`/`more` with `/pattern` regex search and `y` JSON ⇄ YAML toggle, and `nano`/`edit` with `Alt+D` pre-save diff preview.
 * Live `watch` (`-n 3` default) and `tail -f` with per-tick target path cache invalidation, plus `/local` host sync and `export` / `import`.
 
-Schemanix is architected as a **5-package TypeScript/ESM monorepo** targeting two execution environments from one universal core:
-1. **Embedded Web Shell (`@schemanix/web`)**: Runs inside browser userscripts like **[AID-QoL-Tool](https://github.com/viosca/AID-QoL-Tool)** (or standalone `schemanix.user.js`) in a lazy-loaded, keyboard-isolated, draggable Xterm.js modal.
-2. **Standalone Desktop CLI (`@schemanix/cli`)**: Runs via `snx` / `schemanix` in Node.js for terminal workflows, CI/CD automation, and direct local filesystem syncing.
+Schemanix is architected as a **6-package TypeScript/ESM monorepo** (`@schemanix/core`, `@schemanix/shell`, `@schemanix/driver-aid`, `@schemanix/driver-mediawiki`, `@schemanix/cli`, `@schemanix/web`) targeting two execution environments from one universal core:
+1. **Embedded Web Shell (`@schemanix/web`)**: Runs inside browser userscripts — **`dist/schemanix.user.js`** for AI Dungeon (standalone or alongside **[AID-QoL-Tool](https://github.com/viosca/AID-QoL-Tool)**) and **`dist/schemanix-mediawiki.user.js`** for Wikipedia, Wikidata, and any MediaWiki site — in a lazy-loaded, keyboard-isolated, draggable Xterm.js modal (`Alt+Ctrl+\``).
+2. **Standalone Desktop CLI (`@schemanix/cli`)**: Runs via `snx` / `schemanix` in Node.js (e.g. `snx` for AI Dungeon, `snx --site wikipedia` for zero-auth Wikipedia/MediaWiki browsing, or `snx mount W: --site wikipedia -p 8766` for WebDAV drive mounting) for terminal workflows, CI/CD automation, and direct local filesystem syncing.
 
 ---
 
@@ -67,6 +67,36 @@ viosca@schemanix:~/adventures/active/storyCards$ cp 'Molly Prime' /local/backup/
 
 ---
 
+## 🌐 Example Session (`@schemanix/driver-mediawiki`)
+
+Pressing ``Alt+Ctrl+` `` on Wikipedia / MediaWiki (or running `npx snx --site wikipedia` with zero auth):
+
+```bash
+snx:/$ ls -lH -O rev,watchers,qid,flags /pages/Alan\ Turing
+snx:/$ cat '/pages/Alan Turing/summary'
+Alan Mathison Turing OBE FRS (23 June 1912 – 7 June 1954) was an English mathematician, computer scientist, logician, cryptanalyst, philosopher, and theoretical biologist.
+
+# Lazy per-section reading without fetching massive reference lists:
+snx:/$ ls -1N '/pages/Alan Turing/sections'
+00 Lead
+01 Early life and education
+02 Career and research
+...
+snx:/$ cat '/pages/Alan Turing/sections/01 Early life and education' | grep -i Sherborne
+
+# Follow #REDIRECT symlinks and jump to linked Wikidata JSON trees:
+snx:/$ ls -ld -O rev,flags /pages/AI
+l:lnk  r3921  -  -  Nov 29 2026 12:00  AI -> /pages/Artificial intelligence  [redir]
+snx:/$ originof '/pages/Alan Turing'
+/wikidata/Q7251
+snx:/$ json '.claims' /wikidata/Q7251
+
+# Or mount Wikipedia as a local Explorer / VS Code / Obsidian drive:
+# npx snx mount W: --site wikipedia -p 8766 --page "Alan Turing"
+```
+
+---
+
 ## 🏗️ Architectural Foundations
 
 Schemanix combines clean custom kernel abstractions with focused, zero-bloat open-source building blocks:
@@ -81,9 +111,11 @@ Schemanix combines clean custom kernel abstractions with focused, zero-bloat ope
 ## 📚 Documentation & Guidelines
 
 * **[MANUAL-AID.md](MANUAL-AID.md)**: **AI Dungeon User Manual & Getting Started Guide** — Browser web shell (`Alt+Ctrl+\``), Windows `snx` CLI, `/local` host mounts, WebDAV + WinFsp + `rclone` drive mounting, `$PATH` scripts, and `~/settings` environment persistence.
+* **[MANUAL-MEDIAWIKI.md](MANUAL-MEDIAWIKI.md)**: **Wikipedia, Wikidata & MediaWiki User Manual** — Zero-auth browser terminal (`schemanix-mediawiki.user.js`) & `snx --site` CLI, lazy section piping, Wikidata JSON-tree queries, WebDAV drive mounting (`W:`), `User:` sandboxes, and safe editing.
 * **[GOLDEN_RULES.md](GOLDEN_RULES.md)**: **Mandatory Developer Tenets** — 7 golden rules guaranteeing cross-platform portability, zero kernel domain leakage, universal runtime compatibility, and safety guardrails.
 * **[ARCHITECTURE.md](ARCHITECTURE.md)**: Monorepo topology, 4-layer architecture, swappable `ShellParser` IR, VFS syscall contract, and `@schemanix/driver-aid` design.
 * **[PLANNING.md](PLANNING.md)**: Session-by-session implementation roadmap, `aid-getopt` POSIX mode prerequisite, and verification checkpoints.
+* **[docs/PLAN-MEDIAWIKI.md](docs/PLAN-MEDIAWIKI.md)**: Multi-platform decoupling & universal MediaWiki + Wikibase driver architecture and milestone checklist.
 
 ---
 
