@@ -10680,7 +10680,10 @@ WARNING: This link could potentially be dangerous`)) {
             return null;
           }
         } catch (err) {
-          if (err instanceof VFSError && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+          if (err instanceof VFSError && err.code === "ENOENT") {
+            continue;
+          }
+          if (err instanceof VFSError && err.code === "ENOTDIR") {
             return null;
           }
           throw err;
@@ -29970,7 +29973,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
             return resolvedOrigin;
           }
           const parent = dirname(curPath);
-          if (!parent || parent === curPath || splitPath(parent).length < 3) {
+          if (!parent || parent === curPath || splitPath(parent).length < 2) {
             break;
           }
           curPath = parent;

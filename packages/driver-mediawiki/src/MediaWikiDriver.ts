@@ -30,8 +30,10 @@ import type {
   MediaWikiRevisionRecord,
   MediaWikiSearchHit,
   MediaWikiSiteInfo,
-  MediaWikiUserContrib
+  MediaWikiUserContrib,
+  NormalizedWikibaseEntity
 } from "./types.js";
+import { extractWikibaseIdFromUrl, normalizeWikibaseId } from "./wikibase.js";
 import { parseRedirectFromWikitext, synthesizeLeadSummary } from "./wikitext.js";
 
 const textEncoder = new TextEncoder();
@@ -115,6 +117,7 @@ export class MediaWikiDriver implements SchemanixDriver {
     "/categories": "Category hierarchy browser (subcategories & pages)",
     "/namespaces": "Non-main namespaces (Talk, Template, Help, User, ...)",
     "/search": "Recent changes, full-text query, prefix, and by-id lookup",
+    "/wikidata": "Structured Wikibase / Wikidata entity JSON trees (Q-IDs)",
     "/home/<user> (~)": "Public contributor profile, userpage, subpages & contributions"
   };
 
@@ -152,6 +155,9 @@ export class MediaWikiDriver implements SchemanixDriver {
   private readonly visitedSearchQueries = new Set<string>();
   private readonly visitedPrefixes = new Set<string>();
   private readonly visitedUsers = new Set<string>();
+  private readonly wikibaseEntityCache = new Map<string, TimedEntry<NormalizedWikibaseEntity | null>>();
+  private readonly visitedWikidataEntities = new Map<string, NormalizedWikibaseEntity>();
+  private seenWikibaseItem = false;
   private recentChangesCache?: TimedEntry<MediaWikiRecentChange[]>;
   private randomCache?: TimedEntry<MediaWikiRandomPageEntry[]>;
 
@@ -217,11 +223,21 @@ export class MediaWikiDriver implements SchemanixDriver {
       this.sectionCache.clear();
       this.htmlCache.clear();
       this.revisionListCache.clear();
+      this.wikibaseEntityCache.clear();
       this.randomCache = undefined;
       return;
     }
     if (segs[0] === "site") {
       this.client.invalidateSiteInfo();
+      return;
+    }
+    if (segs[0] === "wikidata") {
+      if (segs.length === 1) {
+        this.wikibaseEntityCache.clear();
+      } else {
+        const qid = normalizeWikibaseId(segs[1]);
+        if (qid) this.wikibaseEntityCache.delete(qid);
+      }
       return;
     }
     if (segs[0] === "pages") {
@@ -238,6 +254,11 @@ export class MediaWikiDriver implements SchemanixDriver {
   private invalidatePageTitle(rawTitle: string): void {
     const keys = new Set([rawTitle, rawTitle.replace(/_/g, " ")]);
     for (const k of keys) {
+      const cachedQid = this.pageSummaryCache.get(k)?.value.wikibaseItem;
+      if (cachedQid) {
+        const normQid = normalizeWikibaseId(cachedQid);
+        if (normQid) this.wikibaseEntityCache.delete(normQid);
+      }
       this.pageSummaryCache.delete(k);
       this.redirectCache.delete(k);
       this.latestRevisionCache.delete(k);
@@ -474,6 +495,94 @@ export class MediaWikiDriver implements SchemanixDriver {
     bucket.set(summary.title, summary);
   }
 
+  private touchVisitedWikidataEntity(entity: NormalizedWikibaseEntity): void {
+    const key = entity.id;
+    if (this.visitedWikidataEntities.has(key)) {
+      this.visitedWikidataEntities.delete(key);
+    }
+    this.visitedWikidataEntities.set(key, entity);
+    while (this.visitedWikidataEntities.size > this.maxVisitedPages) {
+      const oldest = this.visitedWikidataEntities.keys().next().value;
+      if (oldest === undefined) break;
+      this.visitedWikidataEntities.delete(oldest);
+    }
+  }
+
+  private resolvePageWikibaseId(
+    summary: MediaWikiPageSummary,
+    siteInfo: MediaWikiSiteInfo
+  ): string | null {
+    if (summary.wikibaseItem) {
+      const norm = normalizeWikibaseId(summary.wikibaseItem);
+      if (norm) {
+        this.seenWikibaseItem = true;
+        return norm;
+      }
+    }
+    if (
+      siteInfo.dbname === "wikidatawiki" ||
+      (summary.contentmodel && summary.contentmodel.startsWith("wikibase-"))
+    ) {
+      const nsName = siteInfo.namespaces[summary.ns]?.name;
+      const bare = summary.ns === 0 ? summary.title : stripNsPrefix(summary.title, nsName);
+      const norm = normalizeWikibaseId(bare);
+      if (norm) {
+        this.seenWikibaseItem = true;
+        return norm;
+      }
+    }
+    return null;
+  }
+
+  private async isWikibaseEnabled(signal?: AbortSignal): Promise<boolean> {
+    if (this.client.wikibaseDisabled) return false;
+    if (
+      this.seenWikibaseItem ||
+      this.visitedWikidataEntities.size > 0 ||
+      this.client.hasKnownWikibaseSupportSync()
+    ) {
+      return true;
+    }
+    const siteInfo = await this.client.getSiteInfo(signal).catch(() => null);
+    if (!siteInfo) return false;
+    return Boolean(siteInfo.wikibaseRepoUrl) || siteInfo.dbname === "wikidatawiki";
+  }
+
+  private async getWikibaseEntityCached(
+    id: string,
+    siteInfo: MediaWikiSiteInfo,
+    signal?: AbortSignal
+  ): Promise<NormalizedWikibaseEntity | null> {
+    const normId = normalizeWikibaseId(id);
+    if (!normId) return null;
+    const hit = this.getCached(this.wikibaseEntityCache.get(normId));
+    if (hit !== undefined) return hit;
+
+    const entity = await this.client.getWikibaseEntity(normId, {
+      lang: siteInfo.lang || "en",
+      preferredSite: siteInfo.dbname || undefined,
+      signal
+    });
+    const timed = this.makeTimed(entity);
+    this.wikibaseEntityCache.set(normId, timed);
+    if (entity && entity.id !== normId) {
+      this.wikibaseEntityCache.set(entity.id, timed);
+    }
+    return entity;
+  }
+
+  private resolveTitleStringToVfsPath(fullTitle: string, siteInfo: MediaWikiSiteInfo): string {
+    const colonIdx = fullTitle.indexOf(":");
+    if (colonIdx > 0) {
+      const prefix = fullTitle.slice(0, colonIdx).trim();
+      const nsId = siteInfo.namespaceByName[prefix.toLowerCase()];
+      if (typeof nsId === "number" && nsId > 0) {
+        return this.formatPageVfsPath(nsId, fullTitle, siteInfo);
+      }
+    }
+    return this.formatPageVfsPath(0, fullTitle, siteInfo);
+  }
+
   private async resolveRedirectVfsTarget(
     title: string,
     signal?: AbortSignal
@@ -513,7 +622,10 @@ export class MediaWikiDriver implements SchemanixDriver {
     return vfsTarget;
   }
 
-  private buildPageNodeMetadata(summary: MediaWikiPageSummary): Record<string, string | number | boolean | string[] | undefined> {
+  private buildPageNodeMetadata(
+    summary: MediaWikiPageSummary,
+    wikibaseId?: string | null
+  ): Record<string, string | number | boolean | string[] | undefined> {
     const flags: string[] = [];
     if (summary.redirect) flags.push("redir");
     for (const p of summary.protection) {
@@ -521,11 +633,13 @@ export class MediaWikiDriver implements SchemanixDriver {
         flags.push(p.level === "autoconfirmed" ? "semi" : p.level);
       }
     }
+    const qid = wikibaseId ?? (summary.wikibaseItem ? normalizeWikibaseId(summary.wikibaseItem) ?? summary.wikibaseItem : undefined);
     return {
       pageid: summary.pageid,
       ns: summary.ns,
       lastrevid: summary.lastrevid,
-      qid: summary.wikibaseItem,
+      qid,
+      originPath: qid ? `/wikidata/${qid}` : undefined,
       flags: flags.length > 0 ? flags : undefined,
       categories: summary.categories.length > 0 ? summary.categories : undefined
     };
@@ -589,7 +703,8 @@ export class MediaWikiDriver implements SchemanixDriver {
     const mtime = parseDate(summary.touched);
     const entityId = summary.pageid ? String(summary.pageid) : undefined;
     const owner = summary.lastrevUser;
-    const nodeMeta = this.buildPageNodeMetadata(summary);
+    const wikibaseId = this.resolvePageWikibaseId(summary, siteInfo);
+    const nodeMeta = this.buildPageNodeMetadata(summary, wikibaseId);
     const bareTitle = summary.ns === 0 ? summary.title : stripNsPrefix(summary.title, siteInfo.namespaces[summary.ns]?.name);
     const companionVfsTarget =
       summary.ns % 2 === 1
@@ -610,7 +725,7 @@ export class MediaWikiDriver implements SchemanixDriver {
         pagelanguage: summary.pagelanguage ?? null,
         fullurl: summary.fullurl ?? null,
         description: summary.description ?? null,
-        wikibaseItem: summary.wikibaseItem ?? null,
+        wikibaseItem: wikibaseId ?? null,
         categories: summary.categories,
         protection: summary.protection,
         extract: summary.extract ?? null
@@ -658,6 +773,16 @@ export class MediaWikiDriver implements SchemanixDriver {
           entityId
         }
       ];
+      if (wikibaseId && !this.client.wikibaseDisabled) {
+        entries.push({
+          name: "wikidata",
+          type: "file",
+          size: 0,
+          mtime,
+          modeTag: "j:ro",
+          entityId: wikibaseId
+        });
+      }
 
       return {
         kind: "dir",
@@ -753,6 +878,33 @@ export class MediaWikiDriver implements SchemanixDriver {
         modeTag: "l:lnk",
         owner,
         entityId
+      };
+    }
+
+    if (attr === "wikidata") {
+      if (!wikibaseId || this.client.wikibaseDisabled) {
+        throw VFSError.enoent(fullPath);
+      }
+      const entity = await this.getWikibaseEntityCached(wikibaseId, siteInfo, signal);
+      if (!entity) {
+        throw VFSError.enoent(fullPath);
+      }
+      this.touchVisitedWikidataEntity(entity);
+      if (attrSegments.length > 1) {
+        throw VFSError.enotdir(fullPath);
+      }
+      return {
+        kind: "file",
+        content: toJsonText(entity),
+        mtime: parseDate(entity.modified ?? summary.touched),
+        modeTag: "j:ro",
+        owner,
+        entityId: entity.id,
+        metadata: {
+          qid: entity.id,
+          label: entity.label ?? undefined,
+          description: entity.description ?? undefined
+        }
       };
     }
 
@@ -893,18 +1045,22 @@ export class MediaWikiDriver implements SchemanixDriver {
     const segments = splitPath(norm);
 
     if (segments.length === 0) {
+      const entries: VFSDirEntry[] = [
+        { name: "categories", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
+        { name: "home", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
+        { name: "namespaces", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
+        { name: "pages", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
+        { name: "search", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
+        { name: "site", type: "file", size: 0, mtime: new Date(0), modeTag: "j:ro" }
+      ];
+      if (await this.isWikibaseEnabled(signal)) {
+        entries.push({ name: "wikidata", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" });
+      }
       return {
         kind: "dir",
         mtime: new Date(0),
         modeTag: "d:dir",
-        entries: [
-          { name: "categories", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
-          { name: "home", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
-          { name: "namespaces", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
-          { name: "pages", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
-          { name: "search", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
-          { name: "site", type: "file", size: 0, mtime: new Date(0), modeTag: "j:ro" }
-        ]
+        entries
       };
     }
 
@@ -1405,6 +1561,79 @@ export class MediaWikiDriver implements SchemanixDriver {
       throw VFSError.enoent(norm);
     }
 
+    if (segments[0] === "wikidata") {
+      if (this.client.wikibaseDisabled) {
+        throw VFSError.enoent(norm);
+      }
+      if (segments.length === 1) {
+        return {
+          kind: "dir",
+          mtime: new Date(0),
+          modeTag: "d:dir",
+          unbounded: true,
+          entries: Array.from(this.visitedWikidataEntities.values()).map((ent) => ({
+            name: ent.id,
+            type: "file" as const,
+            size: 0,
+            mtime: parseDate(ent.modified),
+            modeTag: "j:ro",
+            entityId: ent.id,
+            metadata: {
+              qid: ent.id,
+              label: ent.label ?? undefined,
+              description: ent.description ?? undefined
+            }
+          }))
+        };
+      }
+
+      const qid = normalizeWikibaseId(segments[1]);
+      if (!qid) throw VFSError.enoent(norm);
+      const siteInfo = await this.client.getSiteInfo(signal);
+      const entity = await this.getWikibaseEntityCached(qid, siteInfo, signal);
+      if (!entity) throw VFSError.enoent(norm);
+
+      this.seenWikibaseItem = true;
+      this.touchVisitedWikidataEntity(entity);
+
+      if (entity.id !== qid) {
+        const target = `/wikidata/${entity.id}`;
+        if (segments.length === 2 && !followFinalSymlink) {
+          return {
+            kind: "symlink",
+            target,
+            mtime: parseDate(entity.modified),
+            modeTag: "l:lnk",
+            entityId: entity.id
+          };
+        }
+        const rest = segments.slice(2);
+        return this.resolveNode(
+          rest.length > 0 ? joinPath(target, ...rest) : target,
+          followFinalSymlink,
+          signal,
+          depth + 1
+        );
+      }
+
+      if (segments.length > 2) {
+        throw VFSError.enotdir(norm);
+      }
+
+      return {
+        kind: "file",
+        content: toJsonText(entity),
+        mtime: parseDate(entity.modified),
+        modeTag: "j:ro",
+        entityId: entity.id,
+        metadata: {
+          qid: entity.id,
+          label: entity.label ?? undefined,
+          description: entity.description ?? undefined
+        }
+      };
+    }
+
     if (segments[0] === "home") {
       if (segments.length === 1) {
         return {
@@ -1574,6 +1803,26 @@ export class MediaWikiDriver implements SchemanixDriver {
       const page = await this.getPageSummaryById(Number(clean), signal);
       if (page.missing) return null;
       return this.formatPageVfsPath(page.ns, page.title, siteInfo);
+    }
+
+    const qidFromRef =
+      normalizeWikibaseId(clean) ?? (/^https?:\/\//i.test(clean) ? extractWikibaseIdFromUrl(clean) : null);
+    if (qidFromRef && !this.client.wikibaseDisabled) {
+      const entity = await this.getWikibaseEntityCached(qidFromRef, siteInfo, signal);
+      if (!entity) return null;
+      this.seenWikibaseItem = true;
+      this.touchVisitedWikidataEntity(entity);
+
+      const siteKey = siteInfo.dbname || undefined;
+      const sitelink = siteKey && siteKey !== "wikidatawiki" ? entity.sitelinks[siteKey] : undefined;
+      if (sitelink?.title) {
+        const summary = await this.getPageSummary(sitelink.title, signal);
+        if (!summary.missing) {
+          return this.formatPageVfsPath(summary.ns, summary.title, siteInfo);
+        }
+        return this.resolveTitleStringToVfsPath(sitelink.title, siteInfo);
+      }
+      return `/wikidata/${entity.id}`;
     }
 
     if (/^https?:\/\//i.test(clean)) {

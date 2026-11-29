@@ -160,3 +160,54 @@ export interface MediaWikiUserContrib {
   size?: number;
 }
 
+export interface NormalizedWikibaseSitelink {
+  site: string;
+  title: string;
+  badges?: string[];
+  url?: string;
+}
+
+export interface NormalizedWikibaseQualifier {
+  property: string;
+  label?: string;
+  datatype?: string;
+  snaktype: "value" | "somevalue" | "novalue";
+  value: unknown;
+  entityId?: string;
+  language?: string;
+  unit?: string;
+  rawTime?: string;
+  precision?: number;
+}
+
+export interface NormalizedWikibaseStatement {
+  property: string;
+  label?: string;
+  datatype?: string;
+  rank: "preferred" | "normal" | "deprecated";
+  snaktype: "value" | "somevalue" | "novalue";
+  value: unknown;
+  entityId?: string;
+  language?: string;
+  unit?: string;
+  rawTime?: string;
+  precision?: number;
+  qualifiers?: Record<string, NormalizedWikibaseQualifier[]>;
+}
+
+export interface NormalizedWikibaseEntity {
+  id: string;
+  redirectFrom?: string;
+  type: string;
+  modified?: string;
+  label: string | null;
+  description: string | null;
+  aliases: string[];
+  labels: Record<string, string>;
+  descriptions: Record<string, string>;
+  claims: Record<string, NormalizedWikibaseStatement[]>;
+  propertyIds: Record<string, string>;
+  sitelinks: Record<string, NormalizedWikibaseSitelink>;
+}
+
+

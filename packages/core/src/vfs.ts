@@ -461,7 +461,10 @@ export class SchemanixVFS implements SchemanixFileSystem {
           return null;
         }
       } catch (err) {
-        if (err instanceof VFSError && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+        if (err instanceof VFSError && err.code === "ENOENT") {
+          continue;
+        }
+        if (err instanceof VFSError && err.code === "ENOTDIR") {
           return null;
         }
         throw err;

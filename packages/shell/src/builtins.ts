@@ -3197,7 +3197,7 @@ async function executeCopyCommand(
           return resolvedOrigin;
         }
         const parent = dirname(curPath);
-        if (!parent || parent === curPath || splitPath(parent).length < 3) {
+        if (!parent || parent === curPath || splitPath(parent).length < 2) {
           break;
         }
         curPath = parent;

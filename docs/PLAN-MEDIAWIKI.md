@@ -243,7 +243,7 @@ Just as `AidDriver` hard-blocks accidental `publishScenario`, `MediaWikiDriver` 
 ### Phase 2: Wikibase / Wikidata JSON-Tree & Shell Ergonomics
 *Goal: Turn every Wikipedia article into a structured JSON knowledge graph node and tune `ls` / `man` ergonomics.*
 
-- [ ] **Milestone 2.1: Linked `wikidata` Node & `/wikidata/<QID>` Scope**
+- [x] **Milestone 2.1: Linked `wikidata` Node & `/wikidata/<QID>` Scope**
   - When `pageprops.wikibase_item` is present (or when connected directly to `www.wikidata.org`), expose `/pages/<Title>/wikidata` (`j:ro`) and `/wikidata/<QID>` (`j:ro`).
   - Normalize Wikibase entity JSON for clean interactive traversal (`id`, `label`, `description`, `aliases`, `claims` keyed by human-readable property or P-ID, `sitelinks`) so `json`, `cat -y`, and `cd /pages/Alan\ Turing/wikidata/claims` work seamlessly.
   - Wire `originof '/pages/Alan Turing'` ➔ `/wikidata/Q7251` and `pathof Q7251` ➔ `/pages/Alan Turing` (via current wiki's `dbname` sitelink).

@@ -921,3 +921,359 @@ describe("@schemanix/driver-mediawiki (Milestone 1.1)", () => {
     expect((await session.execute("json -r '.[0].title' contributions")).stdout.trim()).toBe("Alan Turing");
   });
 });
+
+describe("@schemanix/driver-mediawiki (Milestone 2.1 — Wikibase / Wikidata)", () => {
+  it("exposes /pages/<Title>/wikidata, /wikidata/<QID>, JSON-tree traversal, and originof/pathof resolvers", async () => {
+    const wbCalls: string[] = [];
+
+    const entitiesDb: Record<string, Record<string, unknown>> = {
+      Q7251: {
+        id: "Q7251",
+        type: "item",
+        modified: "2026-11-25T12:00:00Z",
+        labels: {
+          en: { language: "en", value: "Alan Turing" },
+          fr: { language: "fr", value: "Alan Turing" }
+        },
+        descriptions: {
+          en: { language: "en", value: "English mathematician and computer scientist" }
+        },
+        aliases: {
+          en: [{ language: "en", value: "Alan Mathison Turing" }]
+        },
+        claims: {
+          P31: [
+            {
+              id: "Q7251$1",
+              type: "statement",
+              rank: "normal",
+              mainsnak: {
+                snaktype: "value",
+                property: "P31",
+                datatype: "wikibase-item",
+                datavalue: {
+                  type: "wikibase-entityid",
+                  value: { "entity-type": "item", "numeric-id": 5, id: "Q5" }
+                }
+              }
+            }
+          ],
+          P569: [
+            {
+              id: "Q7251$2",
+              type: "statement",
+              rank: "preferred",
+              mainsnak: {
+                snaktype: "value",
+                property: "P569",
+                datatype: "time",
+                datavalue: {
+                  type: "time",
+                  value: { time: "+1912-06-23T00:00:00Z", precision: 11 }
+                }
+              }
+            }
+          ]
+        },
+        sitelinks: {
+          enwiki: { site: "enwiki", title: "Alan Turing" },
+          frwiki: { site: "frwiki", title: "Alan Turing" }
+        }
+      },
+      Q23899: {
+        id: "Q23899",
+        type: "item",
+        modified: "2026-11-20T00:00:00Z",
+        labels: { en: { language: "en", value: "OS/2" } },
+        descriptions: { en: { language: "en", value: "Operating system by IBM and Microsoft" } },
+        claims: {
+          P31: [
+            {
+              id: "Q23899$1",
+              type: "statement",
+              rank: "normal",
+              mainsnak: {
+                snaktype: "value",
+                property: "P31",
+                datatype: "wikibase-item",
+                datavalue: {
+                  type: "wikibase-entityid",
+                  value: { "entity-type": "item", "numeric-id": 9135, id: "Q9135" }
+                }
+              }
+            }
+          ]
+        },
+        sitelinks: { enwiki: { site: "enwiki", title: "OS/2" } }
+      },
+      Q42: {
+        id: "Q42",
+        type: "item",
+        modified: "2026-11-10T00:00:00Z",
+        labels: { en: { language: "en", value: "Douglas Adams" } },
+        descriptions: { en: { language: "en", value: "English author and humorist" } },
+        claims: {},
+        sitelinks: {}
+      },
+      Q7251000: {
+        id: "Q7251",
+        redirects: { from: "Q7251000", to: "Q7251" },
+        type: "item",
+        modified: "2026-11-25T12:00:00Z",
+        labels: { en: { language: "en", value: "Alan Turing" } },
+        descriptions: {
+          en: { language: "en", value: "English mathematician and computer scientist" }
+        },
+        claims: {},
+        sitelinks: { enwiki: { site: "enwiki", title: "Alan Turing" } }
+      }
+    };
+
+    const labelDb: Record<string, string> = {
+      P31: "instance of",
+      P569: "date of birth",
+      Q5: "human",
+      Q9135: "operating system"
+    };
+
+    const client = new MediaWikiClient({
+      site: "wikipedia",
+      disableRateLimiting: true,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        const action = u.searchParams.get("action");
+        const meta = u.searchParams.get("meta");
+
+        if (u.hostname === "www.wikidata.org" && action === "wbgetentities") {
+          const ids = (u.searchParams.get("ids") ?? "").split("|").filter(Boolean);
+          const props = u.searchParams.get("props") ?? "";
+          wbCalls.push(`${props}:${ids.join(",")}`);
+          const entities: Record<string, unknown> = {};
+          for (const id of ids) {
+            if (props === "labels") {
+              entities[id] = labelDb[id]
+                ? { id, labels: { en: { language: "en", value: labelDb[id] } } }
+                : { id, missing: "" };
+            } else {
+              entities[id] = entitiesDb[id] ?? { id, missing: "" };
+            }
+          }
+          return new Response(JSON.stringify({ entities, success: 1 }), { status: 200 });
+        }
+
+        if (meta === "siteinfo") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                general: {
+                  sitename: "Wikipedia",
+                  dbname: "enwiki",
+                  lang: "en",
+                  articlepath: "/wiki/$1"
+                },
+                namespaces: {
+                  "0": { id: 0, name: "", content: true, subpages: false },
+                  "1": { id: 1, name: "Talk", canonical: "Talk", content: false, subpages: true },
+                  "14": { id: 14, name: "Category", canonical: "Category", content: false, subpages: false }
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (action === "query" && u.searchParams.has("titles")) {
+          const title = u.searchParams.get("titles")!;
+          if (title === "Alan Turing") {
+            return new Response(
+              JSON.stringify({
+                query: {
+                  pages: [
+                    {
+                      pageid: 1208,
+                      ns: 0,
+                      title: "Alan Turing",
+                      extract: "English mathematician.",
+                      pageprops: { wikibase_item: "Q7251" }
+                    }
+                  ]
+                }
+              }),
+              { status: 200 }
+            );
+          }
+          if (title === "OS/2") {
+            return new Response(
+              JSON.stringify({
+                query: {
+                  pages: [
+                    {
+                      pageid: 302,
+                      ns: 0,
+                      title: "OS/2",
+                      extract: "Operating system.",
+                      pageprops: { wikibase_item: "Q23899" }
+                    }
+                  ]
+                }
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({ query: { pages: [{ ns: 0, title, missing: true }] } }),
+            { status: 200 }
+          );
+        }
+
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+
+    const driver = new MediaWikiDriver({ client });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+    const session = new ShellSession({ vfs, color: false });
+
+    // 1. Root lists wikidata/ for Wikimedia sites; shallow ls on page does NOT call wbgetentities
+    expect((await session.execute("ls -1 /")).stdout).toContain("wikidata");
+    const pageLs = await session.execute('ls -1 "/pages/Alan Turing"');
+    expect(pageLs.stdout).toContain("wikidata");
+    expect(wbCalls).toHaveLength(0);
+
+    // 2. Reading /pages/Alan Turing/wikidata fetches entity + single batched label enrichment
+    expect((await session.execute('json -r .label "/pages/Alan Turing/wikidata"')).stdout.trim()).toBe(
+      "Alan Turing"
+    );
+    expect(wbCalls).toHaveLength(2);
+    expect((await session.execute('cat -y "/pages/Alan Turing/wikidata"')).stdout).toContain(
+      "label: Alan Turing"
+    );
+    // Cached on repeat read
+    expect(wbCalls).toHaveLength(2);
+
+    // 3. JSON-tree traversal under claims/ (including literal-slash title /pages/OS/2/wikidata/claims/...)
+    const cdClaims = await session.execute('cd "/pages/Alan Turing/wikidata/claims"');
+    expect(cdClaims.exitCode).toBe(0);
+    const claimsList = (await session.execute("ls -1")).stdout;
+    expect(claimsList).toContain("instance_of");
+    expect(claimsList).toContain("date_of_birth");
+    expect((await session.execute("cat date_of_birth/0/value")).stdout.trim()).toBe("1912-06-23");
+    expect((await session.execute("cat instance_of/0/value")).stdout.trim()).toBe("human");
+    expect((await session.execute("cat instance_of/0/entityId")).stdout.trim()).toBe("Q5");
+    await session.execute("cd /");
+
+    expect(
+      (await session.execute("cat /pages/OS/2/wikidata/claims/instance_of/0/value")).stdout.trim()
+    ).toBe("operating system");
+
+    // 4. Direct /wikidata scope, E2BIG, visited listing, redirect symlink, and ENOENT
+    await expect(vfs.readFile("/wikidata")).rejects.toMatchObject({ code: "E2BIG" });
+    expect((await session.execute("json -r .description /wikidata/Q7251")).stdout.trim()).toBe(
+      "English mathematician and computer scientist"
+    );
+    expect((await session.execute("idof /wikidata/Q7251")).stdout.trim()).toBe("Q7251");
+    expect((await session.execute("ls -1 /wikidata")).stdout).toContain("Q7251");
+    expect(await vfs.readlink("/wikidata/Q7251000")).toBe("/wikidata/Q7251");
+    expect((await session.execute("cat /wikidata/Q7251000/label")).stdout.trim()).toBe("Alan Turing");
+    await expect(vfs.stat("/wikidata/Q999999")).rejects.toMatchObject({ code: "ENOENT" });
+
+    // 5. originof & pathof QID / Wikidata URL resolvers
+    expect((await session.execute('originof "/pages/Alan Turing"')).stdout.trim()).toBe(
+      "/wikidata/Q7251"
+    );
+    expect((await session.execute('originof "/pages/Alan Turing/summary"')).stdout.trim()).toBe(
+      "/wikidata/Q7251"
+    );
+    expect((await session.execute("pathof Q7251")).stdout.trim()).toBe("/pages/Alan Turing");
+    expect((await session.execute("pathof q7251")).stdout.trim()).toBe("/pages/Alan Turing");
+    expect((await session.execute("pathof Q42")).stdout.trim()).toBe("/wikidata/Q42");
+    expect(
+      (await session.execute("pathof https://www.wikidata.org/entity/Q7251")).stdout.trim()
+    ).toBe("/pages/Alan Turing");
+  });
+
+  it("supports direct wikidata.org mode and browser cross-origin origin=* for Wikidata lookups", async () => {
+    const requestedUrls: string[] = [];
+
+    const wbClient = new MediaWikiClient({
+      site: "wikidata",
+      isBrowser: true,
+      authenticated: true,
+      browserOrigin: "https://en.wikipedia.org",
+      disableRateLimiting: true,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        const u = new URL(url);
+        if (u.searchParams.get("meta") === "siteinfo") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                general: {
+                  sitename: "Wikidata",
+                  dbname: "wikidatawiki",
+                  lang: "en",
+                  articlepath: "/wiki/$1"
+                },
+                namespaces: {
+                  "0": { id: 0, name: "", content: true, subpages: false }
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.searchParams.get("titles") === "Q7251") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                pages: [
+                  {
+                    pageid: 8000,
+                    ns: 0,
+                    title: "Q7251",
+                    contentmodel: "wikibase-item"
+                  }
+                ]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.searchParams.get("action") === "wbgetentities") {
+          return new Response(
+            JSON.stringify({
+              entities: {
+                Q7251: {
+                  id: "Q7251",
+                  type: "item",
+                  labels: { en: { language: "en", value: "Alan Turing" } },
+                  descriptions: { en: { language: "en", value: "British mathematician" } },
+                  claims: {},
+                  sitelinks: { enwiki: { site: "enwiki", title: "Alan Turing" } }
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+
+    const driver = new MediaWikiDriver({ client: wbClient });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    const entries = await vfs.readdir("/pages/Q7251");
+    expect(entries.some((e) => e.name === "wikidata")).toBe(true);
+    const raw = await vfs.readFile("/pages/Q7251/wikidata", "utf-8");
+    expect(JSON.parse(String(raw))).toMatchObject({
+      id: "Q7251",
+      label: "Alan Turing",
+      description: "British mathematician"
+    });
+    expect(requestedUrls.every((u) => u.includes("origin=*"))).toBe(true);
+  });
+});

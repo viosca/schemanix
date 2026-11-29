@@ -21,8 +21,15 @@ import type {
   MediaWikiSearchHit,
   MediaWikiSectionInfo,
   MediaWikiSiteInfo,
-  MediaWikiUserContrib
+  MediaWikiUserContrib,
+  NormalizedWikibaseEntity
 } from "./types.js";
+import {
+  collectReferencedWikibaseIds,
+  normalizeWikibaseEntity,
+  normalizeWikibaseId,
+  type RawWikibaseEntity
+} from "./wikibase.js";
 
 export const SCHEMANIX_MW_USER_AGENT =
   "Schemanix/0.7.0 (https://github.com/viosca/schemanix; schemanix-cli)";
@@ -45,6 +52,7 @@ export class MediaWikiApiError extends Error {
 export interface MediaWikiClientOptions {
   site?: string;
   endpoint?: string;
+  wikibaseEndpoint?: string | false;
   transport?: HttpTransport;
   fetchImpl?: typeof fetch;
   userAgent?: string;
@@ -183,7 +191,9 @@ export class MediaWikiClient {
   private readonly browserOrigin?: string;
   private readonly authenticated: boolean;
   private readonly corsOriginMode: "auto" | "anonymous" | "omit";
+  private readonly wikibaseEndpointOpt?: string | false;
   private readonly limiter: TokenBucketLimiter | null;
+  private readonly entityLabelCache = new Map<string, string>();
 
   private resolvedEndpoint: string | null;
   private siteInfoCache: MediaWikiSiteInfo | null = null;
@@ -203,6 +213,7 @@ export class MediaWikiClient {
         : undefined);
     this.authenticated = Boolean(options.authenticated);
     this.corsOriginMode = options.corsOriginMode ?? "auto";
+    this.wikibaseEndpointOpt = options.wikibaseEndpoint;
 
     this.transport =
       options.transport ??
@@ -239,7 +250,7 @@ export class MediaWikiClient {
   private shouldSendAnonymousOrigin(endpointUrl: string): boolean {
     if (this.corsOriginMode === "anonymous") return true;
     if (this.corsOriginMode === "omit") return false;
-    if (!this.isBrowser || this.authenticated) return false;
+    if (!this.isBrowser) return false;
     if (!this.browserOrigin || this.browserOrigin === "null") return true;
     try {
       return new URL(endpointUrl).origin !== this.browserOrigin;
@@ -325,6 +336,14 @@ export class MediaWikiClient {
     reqOptions: { method?: "GET" | "POST"; signal?: AbortSignal } = {}
   ): Promise<T> {
     const endpoint = await this.resolveEndpoint(reqOptions.signal);
+    return this.requestAtEndpoint<T>(endpoint, params, reqOptions);
+  }
+
+  async requestAtEndpoint<T = Record<string, unknown>>(
+    endpoint: string,
+    params: Record<string, string | number | boolean | undefined>,
+    reqOptions: { method?: "GET" | "POST"; signal?: AbortSignal } = {}
+  ): Promise<T> {
     const method = reqOptions.method ?? "GET";
 
     let res: Response;
@@ -1061,5 +1080,146 @@ export class MediaWikiClient {
         ns: p.ns ?? (options.namespace ?? 0),
         title: p.title!
       }));
+  }
+
+  get wikibaseDisabled(): boolean {
+    return this.wikibaseEndpointOpt === false;
+  }
+
+  hasKnownWikibaseSupportSync(): boolean {
+    if (this.wikibaseDisabled) return false;
+    if (typeof this.wikibaseEndpointOpt === "string" && this.wikibaseEndpointOpt.trim()) {
+      return true;
+    }
+    if (this.siteInfoCache?.wikibaseRepoUrl || this.siteInfoCache?.dbname === "wikidatawiki") {
+      return true;
+    }
+    if (this.resolvedEndpoint) {
+      try {
+        const host = new URL(this.resolvedEndpoint).hostname;
+        if (
+          /(^|\.)((wikipedia|wiktionary|wikisource|wikibooks|wikiversity|wikiquote|wikivoyage|wikinews|wikidata|wikimedia|mediawiki)\.org)$/i.test(
+            host
+          )
+        ) {
+          return true;
+        }
+      } catch {
+        // ignore invalid URL
+      }
+    }
+    return false;
+  }
+
+  async resolveWikibaseEndpoint(signal?: AbortSignal): Promise<string | null> {
+    if (this.wikibaseDisabled) return null;
+    if (typeof this.wikibaseEndpointOpt === "string" && this.wikibaseEndpointOpt.trim()) {
+      return this.wikibaseEndpointOpt.trim();
+    }
+
+    const siteInfo = await this.getSiteInfo(signal);
+    const primaryEndpoint = await this.resolveEndpoint(signal);
+    if (siteInfo.dbname === "wikidatawiki") {
+      return primaryEndpoint;
+    }
+    try {
+      const host = new URL(primaryEndpoint).hostname;
+      if (/(^|\.)wikidata\.org$/i.test(host)) {
+        return primaryEndpoint;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+
+    if (siteInfo.wikibaseRepoUrl) {
+      const repo = siteInfo.wikibaseRepoUrl.trim().replace(/\/+$/, "");
+      if (repo.endsWith("api.php")) return repo;
+      if (repo) return `${repo}/w/api.php`;
+    }
+
+    return "https://www.wikidata.org/w/api.php";
+  }
+
+  async getWikibaseEntity(
+    id: string,
+    options: { lang?: string; preferredSite?: string; signal?: AbortSignal } = {}
+  ): Promise<NormalizedWikibaseEntity | null> {
+    const normId = normalizeWikibaseId(id);
+    if (!normId) return null;
+
+    const wbEndpoint = await this.resolveWikibaseEndpoint(options.signal);
+    if (!wbEndpoint) return null;
+
+    const siteInfo = this.siteInfoCache ?? (await this.getSiteInfo(options.signal).catch(() => null));
+    const lang = options.lang ?? siteInfo?.lang ?? "en";
+    const preferredSite = options.preferredSite ?? (siteInfo?.dbname || undefined);
+
+    const raw = await this.requestAtEndpoint<{
+      entities?: Record<string, RawWikibaseEntity>;
+    }>(
+      wbEndpoint,
+      {
+        action: "wbgetentities",
+        ids: normId,
+        props: "info|sitelinks|aliases|labels|descriptions|claims"
+      },
+      { signal: options.signal }
+    );
+
+    const rawEntity = raw.entities?.[normId] ?? Object.values(raw.entities ?? {})[0];
+    if (!rawEntity || (rawEntity.missing !== undefined && rawEntity.missing !== false)) {
+      return null;
+    }
+
+    const referencedIds = collectReferencedWikibaseIds(rawEntity, MAX_MEDIAWIKI_BATCH_SIZE);
+    const missingLabelIds = referencedIds.filter((refId) => !this.entityLabelCache.has(refId));
+    if (missingLabelIds.length > 0) {
+      const languages = lang === "en" ? "en" : `${lang}|en`;
+      try {
+        const labelResp = await this.requestAtEndpoint<{
+          entities?: Record<string, RawWikibaseEntity>;
+        }>(
+          wbEndpoint,
+          {
+            action: "wbgetentities",
+            ids: missingLabelIds.join("|"),
+            props: "labels",
+            languages
+          },
+          { signal: options.signal }
+        );
+        for (const reqId of missingLabelIds) {
+          const ent = labelResp.entities?.[reqId];
+          const val =
+            ent?.labels?.[lang]?.value ??
+            ent?.labels?.en?.value ??
+            Object.values(ent?.labels ?? {})[0]?.value ??
+            "";
+          this.entityLabelCache.set(reqId, val);
+        }
+      } catch {
+        // Non-fatal: entity still normalizes with raw P/Q IDs if label enrichment fails
+      }
+    }
+
+    const labelMap = new Map<string, string>();
+    for (const refId of referencedIds) {
+      const cached = this.entityLabelCache.get(refId);
+      if (cached) labelMap.set(refId, cached);
+    }
+    if (rawEntity.id) {
+      const selfLabel =
+        rawEntity.labels?.[lang]?.value ??
+        rawEntity.labels?.en?.value ??
+        Object.values(rawEntity.labels ?? {})[0]?.value;
+      if (selfLabel) labelMap.set(rawEntity.id.toUpperCase(), selfLabel);
+    }
+
+    return normalizeWikibaseEntity(rawEntity, {
+      requestedId: normId,
+      lang,
+      preferredSite,
+      labels: labelMap
+    });
   }
 }
