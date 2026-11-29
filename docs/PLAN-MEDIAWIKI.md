@@ -247,7 +247,7 @@ Just as `AidDriver` hard-blocks accidental `publishScenario`, `MediaWikiDriver` 
   - When `pageprops.wikibase_item` is present (or when connected directly to `www.wikidata.org`), expose `/pages/<Title>/wikidata` (`j:ro`) and `/wikidata/<QID>` (`j:ro`).
   - Normalize Wikibase entity JSON for clean interactive traversal (`id`, `label`, `description`, `aliases`, `claims` keyed by human-readable property or P-ID, `sitelinks`) so `json`, `cat -y`, and `cd /pages/Alan\ Turing/wikidata/claims` work seamlessly.
   - Wire `originof '/pages/Alan Turing'` ➔ `/wikidata/Q7251` and `pathof Q7251` ➔ `/pages/Alan Turing` (via current wiki's `dbname` sitelink).
-- [ ] **Milestone 2.2: MediaWiki `statColumns` & `man mediawiki`**
+- [x] **Milestone 2.2: MediaWiki `statColumns` & `man mediawiki`**
   - Register MediaWiki stat columns (`rev`/`revisions`, `watchers`, `ns`, `qid`/`wikidata`, `flags` showing `redir`, `semi`, `sysop`) for `ls -v`, `ls -O`, `ls -s`, and `ls -w`.
   - Add `/bin` / `man mediawiki` built-in reference page with idiomatic examples.
   - **Verification:** Unit tests + live read-only CLI smoke test against `en.wikipedia.org` and a third-party MediaWiki wiki (e.g., `en.uesp.net`).

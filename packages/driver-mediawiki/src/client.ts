@@ -107,6 +107,7 @@ interface RawBatchPagesResponse {
       length?: number;
       touched?: string;
       lastrevid?: number;
+      watchers?: number;
       contentmodel?: string;
       pagelanguage?: string;
       fullurl?: string;
@@ -441,7 +442,7 @@ export class MediaWikiClient {
         action: "query",
         [key]: chunk.join("|"),
         prop: propList,
-        inprop: "protection|url",
+        inprop: "protection|url|watchers",
         rvprop: "ids|timestamp|user",
         cllimit: "max",
         redirects: options.followRedirects ? 1 : undefined
@@ -489,6 +490,7 @@ export class MediaWikiClient {
           length: p.length,
           touched: p.touched,
           lastrevid: p.lastrevid,
+          watchers: typeof p.watchers === "number" ? p.watchers : undefined,
           contentmodel: p.contentmodel,
           pagelanguage: p.pagelanguage,
           fullurl: p.fullurl,

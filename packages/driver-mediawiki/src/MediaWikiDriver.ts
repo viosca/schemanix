@@ -5,7 +5,10 @@ import {
   normalizePath,
   splitPath,
   type DriverCapabilities,
+  type DriverFlagBadgeSpec,
   type DriverHomeResolution,
+  type DriverManualTopicSpec,
+  type DriverStatColumnSpec,
   type SchemanixDriver,
   type VFSDirEntry,
   type VFSEncoding,
@@ -120,6 +123,58 @@ export class MediaWikiDriver implements SchemanixDriver {
     "/wikidata": "Structured Wikibase / Wikidata entity JSON trees (Q-IDs)",
     "/home/<user> (~)": "Public contributor profile, userpage, subpages & contributions"
   };
+  readonly statColumns: ReadonlyArray<DriverStatColumnSpec> = [
+    { key: "rev", aliases: ["revisions", "revid", "lastrevid"], header: "REV", align: "right", defaultSortDesc: true },
+    { key: "watchers", aliases: ["watch"], header: "WATCH", align: "right", unit: "", defaultSortDesc: true },
+    { key: "ns", aliases: ["namespace"], header: "NS", align: "right", defaultSortDesc: false },
+    { key: "qid", aliases: ["wikidata"], header: "QID", align: "left", defaultSortDesc: false },
+    { key: "words", aliases: ["wordcount"], header: "WORDS", align: "right", unit: "", defaultSortDesc: true }
+  ];
+  readonly flagBadges: ReadonlyArray<DriverFlagBadgeSpec> = [
+    { metadataKey: "isRedirect", badge: "redir", aliases: ["redir", "redirect"] },
+    { metadataKey: "semiProtected", badge: "semi", aliases: ["semi", "autoconfirmed"] },
+    { metadataKey: "extendedProtected", badge: "ext", aliases: ["ext", "extendedconfirmed"] },
+    { metadataKey: "sysopProtected", badge: "sysop", aliases: ["sysop", "fullprotected"] }
+  ];
+  readonly manualTopics: ReadonlyArray<DriverManualTopicSpec> = (() => {
+    const baseTopic: Omit<DriverManualTopicSpec, "name"> = {
+      summary: "Universal MediaWiki Action API & Wikibase/Wikidata Schema Driver",
+      synopsis: [
+        "cat '/pages/<Title>/summary'",
+        "ls -lH -O rev,watchers,qid,flags /pages",
+        "ls -1N '/pages/<Title>/sections'",
+        "cd /wikidata/<QID>/claims"
+      ],
+      options: [
+        { flags: "rev, revisions", description: "Latest revision ID (sort/filter via -O rev, -s rev)" },
+        { flags: "watchers", description: "Number of watchers on the page (when reported by wiki)" },
+        { flags: "ns", description: "MediaWiki namespace ID (0=main, 1=Talk, 14=Category, ...)" },
+        { flags: "qid, wikidata", description: "Linked Wikibase/Wikidata item ID (e.g. Q7251)" },
+        { flags: "words", description: "Word count on /search/query results" },
+        { flags: "redir, semi, ext, sysop", description: "Flag badges for redirects and edit-protection levels" }
+      ],
+      notes: [
+        "/pages is an unbounded mainspace directory: stat/cd/cat resolve any valid title lazily on demand, while ls /pages shows active, random/, and recently visited pages.",
+        "MediaWiki #REDIRECT pages project as native POSIX symlinks; titles containing slashes (such as TCP/IP or OS/2) work both as /pages/TCP/IP and /pages/TCP∕IP.",
+        "Page sections under sections/ are fetched lazily per section to avoid downloading large reference lists, and /pages/<Title>/wikidata exposes normalized Wikibase JSON trees.",
+        "Use `originof` on any page to get its /wikidata/<QID> path, `pathof <QID|pageid|url>` to jump to a page, and `cd -o` to inspect the latest editor's /home/<user> space."
+      ],
+      examples: [
+        "cat '/pages/Alan Turing/summary'",
+        "ls -1N '/pages/Alan Turing/sections'",
+        "ls -lH -O rev,watchers,qid,flags /pages",
+        "ls -1N -w semi -s watchers /pages",
+        "json -r '.claims.date_of_birth[0].value' '/pages/Alan Turing/wikidata'",
+        "cd $(originof '/pages/Alan Turing')/claims",
+        "pathof Q7251",
+        "cd -o '/pages/Alan Turing'"
+      ]
+    };
+    return [
+      { name: "mediawiki", ...baseTopic },
+      { name: "wikipedia", ...baseTopic }
+    ];
+  })();
 
   readonly client: MediaWikiClient;
   private activePage?: string;
@@ -626,22 +681,31 @@ export class MediaWikiDriver implements SchemanixDriver {
     summary: MediaWikiPageSummary,
     wikibaseId?: string | null
   ): Record<string, string | number | boolean | string[] | undefined> {
-    const flags: string[] = [];
-    if (summary.redirect) flags.push("redir");
+    let semiProtected = false;
+    let extendedProtected = false;
+    let sysopProtected = false;
+    const extraFlags: string[] = [];
     for (const p of summary.protection) {
       if (p.type === "edit" && p.level) {
-        flags.push(p.level === "autoconfirmed" ? "semi" : p.level);
+        if (p.level === "autoconfirmed") semiProtected = true;
+        else if (p.level === "extendedconfirmed") extendedProtected = true;
+        else if (p.level === "sysop") sysopProtected = true;
+        else extraFlags.push(p.level);
       }
     }
     const qid = wikibaseId ?? (summary.wikibaseItem ? normalizeWikibaseId(summary.wikibaseItem) ?? summary.wikibaseItem : undefined);
     return {
-      pageid: summary.pageid,
       ns: summary.ns,
-      lastrevid: summary.lastrevid,
+      rev: summary.lastrevid,
+      watchers: summary.watchers,
       qid,
       originPath: qid ? `/wikidata/${qid}` : undefined,
-      flags: flags.length > 0 ? flags : undefined,
-      categories: summary.categories.length > 0 ? summary.categories : undefined
+      isRedirect: summary.redirect ? true : undefined,
+      semiProtected: semiProtected || undefined,
+      extendedProtected: extendedProtected || undefined,
+      sysopProtected: sysopProtected || undefined,
+      flags: extraFlags.length > 0 ? extraFlags : undefined,
+      tags: summary.categories.length > 0 ? summary.categories : undefined
     };
   }
 
@@ -685,8 +749,10 @@ export class MediaWikiDriver implements SchemanixDriver {
           target: targetVfs,
           mtime: parseDate(summary.touched),
           modeTag: "l:lnk",
+          owner: summary.lastrevUser,
           entityId: summary.pageid ? String(summary.pageid) : undefined,
-          metadata: { isRedirect: true }
+          metric: summary.length !== undefined ? { value: summary.length, unit: "B" } : undefined,
+          metadata: this.buildPageNodeMetadata(summary)
         };
       }
       const nextFull = attrSegments.length > 0 ? joinPath(targetVfs, ...attrSegments) : targetVfs;
@@ -792,6 +858,7 @@ export class MediaWikiDriver implements SchemanixDriver {
         modeTag: "j:ro",
         owner,
         entityId,
+        metric: summary.length !== undefined ? { value: summary.length, unit: "B" } : undefined,
         metadata: nodeMeta
       };
     }
@@ -1117,6 +1184,7 @@ export class MediaWikiDriver implements SchemanixDriver {
             modeTag: "j:ro",
             owner: page.lastrevUser,
             entityId: page.pageid ? String(page.pageid) : undefined,
+            metric: page.length !== undefined ? { value: page.length, unit: "B" } : undefined,
             metadata: this.buildPageNodeMetadata(page)
           });
         }
@@ -1379,6 +1447,7 @@ export class MediaWikiDriver implements SchemanixDriver {
               modeTag: "j:ro",
               owner: p.lastrevUser,
               entityId: p.pageid ? String(p.pageid) : undefined,
+              metric: p.length !== undefined ? { value: p.length, unit: "B" } : undefined,
               metadata: this.buildPageNodeMetadata(p)
             }))
           : [];
@@ -1441,7 +1510,8 @@ export class MediaWikiDriver implements SchemanixDriver {
             mtime: parseDate(rc.timestamp),
             modeTag: "l:lnk",
             owner: rc.user,
-            entityId: String(rc.pageid)
+            entityId: String(rc.pageid),
+            metadata: { ns: rc.ns, rev: rc.revid }
           });
         }
         if (segments.length === 2) {
@@ -1496,7 +1566,12 @@ export class MediaWikiDriver implements SchemanixDriver {
           mtime: parseDate(h.timestamp),
           modeTag: "l:lnk",
           entityId: h.pageid ? String(h.pageid) : undefined,
-          metadata: h.snippet ? { snippet: h.snippet, wordcount: h.wordcount } : undefined
+          metric: h.size !== undefined ? { value: h.size, unit: "B" } : undefined,
+          metadata: {
+            ns: h.ns,
+            ...(h.wordcount !== undefined ? { words: h.wordcount } : {}),
+            ...(h.snippet ? { snippet: h.snippet } : {})
+          }
         }));
         if (segments.length === 3) {
           return { kind: "dir", mtime: new Date(0), modeTag: "d:dir", unbounded: true, entries: syms };

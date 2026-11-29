@@ -1277,3 +1277,216 @@ describe("@schemanix/driver-mediawiki (Milestone 2.1 — Wikibase / Wikidata)", 
     expect(requestedUrls.every((u) => u.includes("origin=*"))).toBe(true);
   });
 });
+
+describe("@schemanix/driver-mediawiki (Milestone 2.2 — statColumns, flagBadges & man mediawiki)", () => {
+  it("supports ls -lH -O, ls -v, ls -s, ls -w filtering, and man mediawiki / wikipedia", async () => {
+    const pagesDb: Record<
+      string,
+      {
+        pageid: number;
+        ns: number;
+        title: string;
+        redirect?: boolean;
+        redirectTo?: string;
+        length: number;
+        touched: string;
+        lastrevid: number;
+        watchers?: number;
+        wikibaseItem?: string;
+        categories: string[];
+        protection: Array<{ type: string; level: string }>;
+        lastrevUser: string;
+      }
+    > = {
+      "Alan Turing": {
+        pageid: 1208,
+        ns: 0,
+        title: "Alan Turing",
+        length: 120_000,
+        touched: "2026-11-20T10:00:00Z",
+        lastrevid: 1258491022,
+        watchers: 2450,
+        wikibaseItem: "Q7251",
+        categories: ["Cryptographers", "British mathematicians"],
+        protection: [{ type: "edit", level: "autoconfirmed" }],
+        lastrevUser: "HistoryEditor"
+      },
+      Earth: {
+        pageid: 9228,
+        ns: 0,
+        title: "Earth",
+        length: 250_000,
+        touched: "2026-11-22T12:00:00Z",
+        lastrevid: 1259000001,
+        watchers: 5800,
+        wikibaseItem: "Q2",
+        categories: ["Planets"],
+        protection: [{ type: "edit", level: "sysop" }],
+        lastrevUser: "PlanetEditor"
+      },
+      AI: {
+        pageid: 99,
+        ns: 0,
+        title: "AI",
+        redirect: true,
+        redirectTo: "Artificial intelligence",
+        length: 36,
+        touched: "2026-10-01T00:00:00Z",
+        lastrevid: 500,
+        watchers: 120,
+        categories: [],
+        protection: [],
+        lastrevUser: "RedirectBot"
+      },
+      "Artificial intelligence": {
+        pageid: 100,
+        ns: 0,
+        title: "Artificial intelligence",
+        length: 80_000,
+        touched: "2026-11-15T00:00:00Z",
+        lastrevid: 600,
+        watchers: 950,
+        wikibaseItem: "Q11660",
+        categories: ["Cybernetics"],
+        protection: [],
+        lastrevUser: "AIEditor"
+      }
+    };
+
+    const client = new MediaWikiClient({
+      site: "wikipedia",
+      disableRateLimiting: true,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        const action = u.searchParams.get("action");
+        const meta = u.searchParams.get("meta");
+        if (meta === "siteinfo") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                general: { sitename: "Wikipedia", dbname: "enwiki", lang: "en", articlepath: "/wiki/$1" },
+                namespaces: {
+                  "0": { id: 0, name: "", content: true, subpages: false },
+                  "1": { id: 1, name: "Talk", canonical: "Talk", content: false, subpages: true },
+                  "14": { id: 14, name: "Category", canonical: "Category", content: false, subpages: false }
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.searchParams.get("list") === "random") {
+          return new Response(
+            JSON.stringify({ query: { random: [{ id: 1208, ns: 0, title: "Alan Turing" }] } }),
+            { status: 200 }
+          );
+        }
+        if (action === "query" && u.searchParams.has("titles")) {
+          const title = u.searchParams.get("titles")!;
+          const rec = pagesDb[title];
+          if (!rec) {
+            return new Response(
+              JSON.stringify({ query: { pages: [{ ns: 0, title, missing: true }] } }),
+              { status: 200 }
+            );
+          }
+          if (u.searchParams.get("redirects") === "1" && rec.redirect && rec.redirectTo) {
+            const targetRec = pagesDb[rec.redirectTo];
+            return new Response(
+              JSON.stringify({
+                query: {
+                  redirects: [{ from: title, to: rec.redirectTo }],
+                  pages: [targetRec]
+                }
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              query: {
+                pages: [
+                  {
+                    pageid: rec.pageid,
+                    ns: rec.ns,
+                    title: rec.title,
+                    redirect: rec.redirect,
+                    length: rec.length,
+                    touched: rec.touched,
+                    lastrevid: rec.lastrevid,
+                    watchers: rec.watchers,
+                    pageprops: rec.wikibaseItem ? { wikibase_item: rec.wikibaseItem } : undefined,
+                    categories: rec.categories.map((c) => ({ ns: 14, title: `Category:${c}` })),
+                    protection: rec.protection,
+                    revisions: [{ revid: rec.lastrevid, user: rec.lastrevUser }]
+                  }
+                ]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+
+    const driver = new MediaWikiDriver({ client });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+    const session = new ShellSession({ vfs, color: false });
+
+    // Visit pages so /pages listing contains them
+    await vfs.stat("/pages/Alan Turing");
+    await vfs.stat("/pages/Earth");
+    await vfs.stat("/pages/Artificial intelligence");
+
+    // 1. ls -lH -O rev,watchers,ns,qid,flags /pages
+    const lsCols = await session.execute("ls -lH -O rev,watchers,ns,qid,flags /pages");
+    expect(lsCols.exitCode).toBe(0);
+    expect(lsCols.stdout).toContain("1258491022");
+    expect(lsCols.stdout).toContain("2.5K");
+    expect(lsCols.stdout).toContain("Q7251");
+    expect(lsCols.stdout).toContain("semi");
+    expect(lsCols.stdout).toContain("sysop");
+
+    // 2. ls -v auto-discovers driver columns + header without duplicate raw columns
+    const lsVerbose = await session.execute("ls -v /pages");
+    expect(lsVerbose.exitCode).toBe(0);
+    expect(lsVerbose.stdout).toContain("REV");
+    expect(lsVerbose.stdout).toContain("WATCH");
+    expect(lsVerbose.stdout).toContain("NS");
+    expect(lsVerbose.stdout).toContain("QID");
+    expect(lsVerbose.stdout).toContain("FLAGS");
+    expect(lsVerbose.stdout).toContain("TAGS");
+
+    // 3. ls -s watchers & +watchers
+    const sortDesc = await session.execute("ls -1N -s watchers -w 'watchers>=1' /pages");
+    expect(sortDesc.stdout).toBe("Earth\nAlan Turing\nArtificial intelligence\n");
+    const sortAsc = await session.execute("ls -1N -s +watchers -w 'watchers>=1' /pages");
+    expect(sortAsc.stdout).toBe("Artificial intelligence\nAlan Turing\nEarth\n");
+
+    // 4. ls -w flag & metric filters, plus redirect symlink flags
+    expect((await session.execute("ls -1N -w semi /pages")).stdout.trim()).toBe("Alan Turing");
+    expect((await session.execute("ls -1N -w sysop /pages")).stdout.trim()).toBe("Earth");
+    expect((await session.execute("ls -1N -w 'watchers>=1k' /pages")).stdout).toBe(
+      "Alan Turing\nEarth\n"
+    );
+    const aiCols = await session.execute("ls -ld -O rev,flags /pages/AI");
+    expect(aiCols.stdout).toContain("redir");
+    expect(aiCols.stdout).toContain("500");
+
+    // 5. man mediawiki, man -j mediawiki, and man wikipedia
+    const manText = await session.execute("man mediawiki");
+    expect(manText.exitCode).toBe(0);
+    expect(manText.stdout).toContain("mediawiki - Universal MediaWiki Action API");
+    expect(manText.stdout).toContain("ls -lH -O rev,watchers,qid,flags /pages");
+
+    const manJson = await session.execute("man -j mediawiki");
+    expect(manJson.exitCode).toBe(0);
+    expect(JSON.parse(manJson.stdout)).toMatchObject({ name: "mediawiki" });
+
+    const manAlias = await session.execute("man wikipedia");
+    expect(manAlias.exitCode).toBe(0);
+    expect(manAlias.stdout).toContain("wikipedia - Universal MediaWiki Action API");
+  });
+});

@@ -38,6 +38,7 @@ export interface MediaWikiPageSummary {
   length?: number;
   touched?: string;
   lastrevid?: number;
+  watchers?: number;
   contentmodel?: string;
   pagelanguage?: string;
   fullurl?: string;
