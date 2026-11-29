@@ -18,6 +18,7 @@
   "dependencies": {
     "@schemanix/core": "*",
     "@schemanix/driver-aid": "*",
+    "@schemanix/driver-mediawiki": "*",
     "@schemanix/shell": "*",
     "aid-connector": "*"
   },

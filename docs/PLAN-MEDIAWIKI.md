@@ -257,7 +257,7 @@ Just as `AidDriver` hard-blocks accidental `publishScenario`, `MediaWikiDriver` 
 ### Phase 3: CLI Integration & Desktop Drive Mount (`snx serve` / `snx mount`)
 *Goal: Mount Wikipedia or any MediaWiki site as a fast local OS drive.*
 
-- [ ] **Milestone 3.1: CLI Flags, Profiles & WebDAV Projection Tuning**
+- [x] **Milestone 3.1: CLI Flags, Profiles & WebDAV Projection Tuning**
   - Wire `snx --site <preset|url>` / `snx mount W: --site wikipedia` (and `--page <Title>` to bind `/pages/active`) in `@schemanix/cli`.
   - Verify `metadata.extension` projection (`source.wiki`, `summary.md`, `01 Early life.wiki`, `wikidata.json`) in `SchemanixWebDavServer` so Explorer, VS Code, and CLI tools see clean file extensions without polluting shell names.
   - **Verification:** Ephemeral random-port (`port: 0`, never touching `8765`) WebDAV integration tests + live smoke test inspecting `PROPFIND` / `GET` on `/pages/Alan Turing/`.

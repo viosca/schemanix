@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { SchemanixVFS, type GraphQLTransport } from "@schemanix/core";
 import { AidDriver } from "@schemanix/driver-aid";
+import { MediaWikiDriver } from "@schemanix/driver-mediawiki";
 import { ShellSession } from "@schemanix/shell";
 import {
   CLI_VERSION,
@@ -14,6 +15,7 @@ import {
   createDefaultProgressReporter,
   normalizeMountTarget,
   registerCliDriver,
+  resolveCliDriver,
   runCli,
   unregisterCliDriver,
   type SpawnedMountProcess
@@ -387,5 +389,49 @@ describe("@schemanix/cli", () => {
     } finally {
       unregisterCliDriver("testwiki");
     }
+  });
+
+  it("resolves built-in mediawiki driver via --site / --driver mw / --page and documents flags in --help", async () => {
+    const wp = resolveCliDriver({ site: "wikipedia", page: "Alan_Turing", env: {} });
+    expect(wp.registration.id).toBe("mediawiki");
+    expect(wp.driver).toBeInstanceOf(MediaWikiDriver);
+    expect((wp.driver as MediaWikiDriver).getActivePage()).toBe("Alan Turing");
+
+    const frWp = resolveCliDriver({ site: "fr.wikipedia", env: {} });
+    expect(frWp.registration.id).toBe("mediawiki");
+
+    const uesp = resolveCliDriver({ site: "uesp", env: {} });
+    expect(uesp.registration.id).toBe("mediawiki");
+
+    const customUrl = resolveCliDriver({ site: "https://coppermind.net", env: {} });
+    expect(customUrl.registration.id).toBe("mediawiki");
+
+    const byAlias = resolveCliDriver({ driver: "mw", env: {} });
+    expect(byAlias.registration.id).toBe("mediawiki");
+
+    const fallbackAid = resolveCliDriver({ env: {} });
+    expect(fallbackAid.registration.id).toBe("aid");
+
+    const mainHelp = await runCli(["--help"], {
+      writeOut: () => undefined,
+      writeErr: () => undefined
+    });
+    expect(mainHelp.exitCode).toBe(0);
+    expect(mainHelp.stdout).toContain("--site <preset|url>");
+    expect(mainHelp.stdout).toContain("--page <title>");
+
+    const serveHelp = await runCli(["serve", "--help"], {
+      writeOut: () => undefined,
+      writeErr: () => undefined
+    });
+    expect(serveHelp.exitCode).toBe(0);
+    expect(serveHelp.stdout).toContain("--page <title>");
+
+    const mountHelp = await runCli(["mount", "--help"], {
+      writeOut: () => undefined,
+      writeErr: () => undefined
+    });
+    expect(mountHelp.exitCode).toBe(0);
+    expect(mountHelp.stdout).toContain("--page <title>");
   });
 });

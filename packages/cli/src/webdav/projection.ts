@@ -100,6 +100,7 @@ export function inferContentType(osName: string, isCollection: boolean, stat?: V
     return "application/javascript; charset=utf-8";
   }
   if (lower.endsWith(".yaml") || lower.endsWith(".yml")) return "application/yaml; charset=utf-8";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html; charset=utf-8";
   if (lower.endsWith(".md")) return "text/markdown; charset=utf-8";
   if (lower.endsWith(".txt") || lower.endsWith(".log") || stat?.modeTag?.startsWith("f:")) {
     return "text/plain; charset=utf-8";
@@ -145,7 +146,7 @@ function isExpandableRecord(
 function entryToStat(entry: VFSDirEntry): VFSStat {
   return {
     type: entry.type,
-    size: entry.size ?? 0,
+    size: entry.size ?? -1,
     mtime: entry.mtime ?? new Date(0),
     modeTag: entry.modeTag,
     owner: entry.owner,
@@ -218,7 +219,7 @@ export async function listProjectedDirectory(
       entry.type === "symlink" ||
       (entry.type === "file" &&
         isJsonModeTag(entry.modeTag) &&
-        (entry.size === undefined || entry.size === 0));
+        (entry.size === undefined || entry.size <= 0));
 
     if (needsStat) {
       try {
@@ -502,6 +503,49 @@ export async function resolveOsPath(
         }
         continue;
       }
+    } else if (opts.osExtensions) {
+      const dotIdx = decoded.lastIndexOf(".");
+      if (dotIdx > 0) {
+        const strippedName = decoded.slice(0, dotIdx);
+        const strippedCandidate = joinPath(curVfsPath, strippedName);
+        let strippedStat: VFSStat | null = null;
+        try {
+          strippedStat = await vfs.stat(strippedCandidate, signal);
+        } catch (err) {
+          if (
+            !(
+              err instanceof VFSError &&
+              (err.code === "ENOENT" || err.code === "ENOTDIR")
+            )
+          ) {
+            throw err;
+          }
+        }
+        if (strippedStat) {
+          const projected = projectNode(
+            strippedName,
+            strippedCandidate,
+            curVfsPath,
+            strippedStat,
+            viaFieldsView,
+            insideJsonDoc,
+            opts
+          );
+          if (projected.osName === seg) {
+            curVfsPath = projected.vfsPath;
+            curStat = projected.stat;
+            curIsCollection = projected.isCollection;
+            curSyntheticExt = projected.syntheticExt;
+            if (projected.stat.type === "file" && projected.isCollection) {
+              insideJsonDoc = true;
+            }
+            if (isJsonModeTag(projected.stat.modeTag)) {
+              hasJsonCollectionAncestor = true;
+            }
+            continue;
+          }
+        }
+      }
     }
 
     if (isLast) {
@@ -532,6 +576,10 @@ export async function resolveOsPath(
       candidateVfsPath: joinPath(curVfsPath, decoded),
       parentViaFieldsView: viaFieldsView || insideJsonDoc
     };
+  }
+
+  if (!curIsCollection && curStat.size < 0) {
+    curStat = await vfs.stat(curVfsPath, signal);
   }
 
   return {

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { SchemanixDriver } from "@schemanix/core";
 import { AidDriver } from "@schemanix/driver-aid";
+import { MediaWikiDriver, resolveSiteEndpointCandidates } from "@schemanix/driver-mediawiki";
 import { createAidClient, loadCliEnv } from "./auth.js";
 
 export interface CliDriverFactoryContext {
@@ -11,6 +12,8 @@ export interface CliDriverFactoryContext {
   endpoint?: string;
   token?: string;
   activeAdventureShortId?: string;
+  /** Active page/title binding for drivers that support it (e.g. `/pages/active`). */
+  page?: string;
   env: NodeJS.ProcessEnv;
 }
 
@@ -30,6 +33,7 @@ export interface ResolveCliDriverOptions {
   endpoint?: string;
   token?: string;
   activeAdventureShortId?: string;
+  page?: string;
   env?: NodeJS.ProcessEnv;
   configPath?: string;
 }
@@ -158,6 +162,7 @@ export function resolveCliDriver(options: ResolveCliDriverOptions = {}): {
     token: options.token || undefined,
     activeAdventureShortId:
       options.activeAdventureShortId || env.AID_DEFAULT_ADVENTURE_ID || undefined,
+    page: options.page?.trim() || env.SNX_PAGE?.trim() || undefined,
     env
   });
 
@@ -181,4 +186,29 @@ registerCliDriver({
       activeAdventureShortId: ctx.activeAdventureShortId
     });
   }
+});
+
+const AID_SITE_RE = /^(aid|aidungeon|ai-dungeon)$/i;
+
+// Built-in universal MediaWiki / Wikipedia (+ Wikidata) driver registration
+registerCliDriver({
+  id: "mediawiki",
+  aliases: ["mw", "wiki"],
+  description: "Universal MediaWiki Action API driver (Wikipedia, Wiktionary, Wikidata, UESP, any api.php wiki)",
+  matchesSite: (site) => {
+    const raw = site.trim();
+    if (!raw || AID_SITE_RE.test(raw) || /aidungeon\.com/i.test(raw)) return false;
+    try {
+      resolveSiteEndpointCandidates(raw);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  createDriver: (ctx) =>
+    new MediaWikiDriver({
+      site: ctx.site,
+      endpoint: ctx.endpoint,
+      activePage: ctx.page
+    })
 });

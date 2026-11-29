@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SchemanixVFS, VFSError, type GraphQLTransport } from "@schemanix/core";
 import { AidDriver, parseStoryCardJson } from "@schemanix/driver-aid";
+import { MediaWikiClient, MediaWikiDriver } from "@schemanix/driver-mediawiki";
 import {
   NodeLocalFsDriver,
   SchemanixWebDavServer,
@@ -919,5 +920,225 @@ describe("@schemanix/cli WebDAV server", () => {
     const fieldGet = await fetch(`${url}/items/Quantum/summary`);
     expect(fieldGet.status).toBe(200);
     expect(await fieldGet.text()).toBe("Physics");
+  });
+
+  it("projects MediaWiki pages, sections (.wiki), html (.html), wikidata (.json), and /pages/active over WebDAV", async () => {
+    const client = new MediaWikiClient({
+      site: "wikipedia",
+      disableRateLimiting: true,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        const action = u.searchParams.get("action");
+        const meta = u.searchParams.get("meta");
+        const prop = u.searchParams.get("prop");
+
+        if (u.hostname === "www.wikidata.org" && action === "wbgetentities") {
+          const props = u.searchParams.get("props") ?? "";
+          if (props === "labels") {
+            return new Response(
+              JSON.stringify({
+                entities: {
+                  P31: { id: "P31", labels: { en: { language: "en", value: "instance of" } } },
+                  Q5: { id: "Q5", labels: { en: { language: "en", value: "human" } } }
+                }
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              entities: {
+                Q7251: {
+                  id: "Q7251",
+                  type: "item",
+                  modified: "2026-11-25T12:00:00Z",
+                  labels: { en: { language: "en", value: "Alan Turing" } },
+                  descriptions: { en: { language: "en", value: "English mathematician" } },
+                  claims: {
+                    P31: [
+                      {
+                        id: "Q7251$1",
+                        type: "statement",
+                        rank: "normal",
+                        mainsnak: {
+                          snaktype: "value",
+                          property: "P31",
+                          datatype: "wikibase-item",
+                          datavalue: { type: "wikibase-entityid", value: { id: "Q5" } }
+                        }
+                      }
+                    ]
+                  },
+                  sitelinks: { enwiki: { site: "enwiki", title: "Alan Turing" } }
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (meta === "siteinfo") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                general: { sitename: "Wikipedia", dbname: "enwiki", lang: "en", articlepath: "/wiki/$1" },
+                namespaces: {
+                  "0": { id: 0, name: "", content: true, subpages: false },
+                  "1": { id: 1, name: "Talk", canonical: "Talk", content: false, subpages: true },
+                  "14": { id: 14, name: "Category", canonical: "Category", content: false, subpages: false }
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (action === "query" && u.searchParams.get("titles") === "Alan Turing") {
+          if (prop === "revisions") {
+            return new Response(
+              JSON.stringify({
+                query: {
+                  pages: [
+                    {
+                      pageid: 1208,
+                      ns: 0,
+                      title: "Alan Turing",
+                      revisions: [
+                        {
+                          revid: 1258491022,
+                          timestamp: "2026-11-20T10:00:00Z",
+                          content: "'''Alan Turing''' was a pioneer.\n== Early life and education ==\nBorn in Maida Vale."
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              query: {
+                pages: [
+                  {
+                    pageid: 1208,
+                    ns: 0,
+                    title: "Alan Turing",
+                    length: 1200,
+                    touched: "2026-11-20T10:00:00Z",
+                    lastrevid: 1258491022,
+                    extract: "Alan Turing was an English mathematician.",
+                    pageprops: { wikibase_item: "Q7251" },
+                    categories: [{ ns: 14, title: "Category:Cryptographers" }]
+                  }
+                ]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (action === "parse") {
+          if (prop === "wikitext") {
+            const sec = Number(u.searchParams.get("section"));
+            const wt =
+              sec === 0
+                ? "'''Alan Turing''' was a pioneer."
+                : "== Early life and education ==\nBorn in Maida Vale.";
+            return new Response(JSON.stringify({ parse: { wikitext: wt } }), { status: 200 });
+          }
+          if (prop === "text") {
+            return new Response(
+              JSON.stringify({ parse: { text: "<p><b>Alan Turing</b> was a pioneer.</p>" } }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              parse: {
+                pageid: 1208,
+                title: "Alan Turing",
+                sections: [
+                  {
+                    index: "1",
+                    line: "Early life and education",
+                    anchor: "Early_life_and_education",
+                    number: "1",
+                    level: "2"
+                  }
+                ],
+                links: [{ ns: 0, title: "Bletchley Park", exists: true }],
+                templates: []
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", new MediaWikiDriver({ client, activePage: "Alan Turing" }));
+    const srv = createWebDavServer({ vfs, port: 0 });
+    serversToClose.push(srv);
+    const { url } = await srv.start();
+
+    // 1. Cold autofs GET /wikidata/Q7251.json before visiting Q7251
+    const coldWd = await fetch(`${url}/wikidata/Q7251.json`);
+    expect(coldWd.status).toBe(200);
+    expect(coldWd.headers.get("content-type")).toContain("application/json");
+    expect(await coldWd.json()).toMatchObject({ id: "Q7251", label: "Alan Turing" });
+
+    // 2. /pages/active/ symlink dereferences to /pages/Alan Turing/
+    const activeProp = await fetch(`${url}/pages/active/`, {
+      method: "PROPFIND",
+      headers: { Depth: "1" }
+    });
+    expect(activeProp.status).toBe(207);
+    const activeXml = await activeProp.text();
+    expect(activeXml).toContain("summary.md");
+    expect(activeXml).toContain("source.wiki");
+    expect(activeXml).toContain("html.html");
+    expect(activeXml).toContain("wikidata.json");
+    expect(activeXml).toContain("sections/");
+
+    // 3. GET summary.md, source.wiki, html.html, HEAD html.html
+    const sumGet = await fetch(`${url}/pages/Alan%20Turing/summary.md`);
+    expect(sumGet.status).toBe(200);
+    expect(sumGet.headers.get("content-type")).toContain("text/markdown");
+    expect((await sumGet.text()).trim()).toBe("Alan Turing was an English mathematician.");
+
+    const srcGet = await fetch(`${url}/pages/Alan%20Turing/source.wiki`);
+    expect(srcGet.status).toBe(200);
+    expect(await srcGet.text()).toContain("'''Alan Turing''' was a pioneer.");
+
+    const htmlHead = await fetch(`${url}/pages/Alan%20Turing/html.html`, { method: "HEAD" });
+    expect(htmlHead.status).toBe(200);
+    expect(htmlHead.headers.get("content-type")).toContain("text/html");
+    expect(Number(htmlHead.headers.get("content-length"))).toBeGreaterThan(10);
+
+    const htmlGet = await fetch(`${url}/pages/Alan%20Turing/html.html`);
+    expect(htmlGet.status).toBe(200);
+    expect((await htmlGet.text()).trim()).toBe("<p><b>Alan Turing</b> was a pioneer.</p>");
+
+    // 4. PROPFIND sections/ does not emit 0-byte contentlength for deferred sections, and GET reads full wikitext
+    const secProp = await fetch(`${url}/pages/Alan%20Turing/sections/`, {
+      method: "PROPFIND",
+      headers: { Depth: "1" }
+    });
+    expect(secProp.status).toBe(207);
+    const secXml = await secProp.text();
+    expect(secXml).toContain("00%20Lead.wiki");
+    expect(secXml).toContain("01%20Early%20life%20and%20education.wiki");
+    expect(secXml).not.toContain("<D:getcontentlength>0</D:getcontentlength>");
+
+    const secGet = await fetch(
+      `${url}/pages/Alan%20Turing/sections/01%20Early%20life%20and%20education.wiki`
+    );
+    expect(secGet.status).toBe(200);
+    expect((await secGet.text()).trim()).toBe("== Early life and education ==\nBorn in Maida Vale.");
   });
 });

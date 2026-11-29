@@ -175,7 +175,7 @@ function renderPropertyValue(item: PropfindResourceItem, localName: string): str
     case "getetag":
       return `<D:getetag>${escapeXml(item.etag)}</D:getetag>`;
     case "getcontentlength":
-      return item.isCollection
+      return item.isCollection || item.size < 0
         ? null
         : `<D:getcontentlength>${Math.max(0, Math.floor(item.size))}</D:getcontentlength>`;
     case "getcontenttype":

@@ -44,6 +44,7 @@ export interface CreateCliSessionOptions {
   token?: string;
   endpoint?: string;
   activeAdventureShortId?: string;
+  page?: string;
   localDir?: string;
   mountLocal?: boolean;
   color?: boolean;
@@ -127,7 +128,8 @@ export function createCliSession(options: CreateCliSessionOptions = {}): ShellSe
           site: options.site,
           endpoint: options.endpoint,
           token: options.token,
-          activeAdventureShortId: options.activeAdventureShortId
+          activeAdventureShortId: options.activeAdventureShortId,
+          page: options.page
         }).driver;
 
   const vfs = new SchemanixVFS();
@@ -167,6 +169,7 @@ function getHelpText(): string {
     "      --driver <id>       Select schema driver (default: aid or SNX_DRIVER)",
     "      --site <preset|url> Target site preset or URL (e.g. wikipedia, aid)",
     "  -a, --adventure <id>    Override active adventure shortId (aid driver)",
+    "      --page <title>      Bind /pages/active to a wiki page (mediawiki driver)",
     "  -l, --local <dir>       Mount host directory at /local (default: cwd)",
     "      --no-local          Disable /local host directory mount",
     "      --endpoint <url>    Custom API/GraphQL endpoint",
@@ -193,6 +196,7 @@ function getServeHelpText(): string {
     "      --driver <id>       Select schema driver (default: aid or SNX_DRIVER)",
     "      --site <preset|url> Target site preset or URL",
     "  -a, --adventure <id>    Override active adventure shortId (aid driver)",
+    "      --page <title>      Bind /pages/active to a wiki page (mediawiki driver)",
     "  -l, --local <dir>       Mount host directory at /local (default: cwd)",
     "      --no-local          Disable /local host directory mount",
     "      --endpoint <url>    Custom API/GraphQL endpoint",
@@ -219,6 +223,7 @@ function getMountHelpText(): string {
     "      --driver <id>       Select schema driver (default: aid or SNX_DRIVER)",
     "      --site <preset|url> Target site preset or URL",
     "  -a, --adventure <id>    Override active adventure shortId (aid driver)",
+    "      --page <title>      Bind /pages/active to a wiki page (mediawiki driver)",
     "  -l, --local <dir>       Mount host directory at /local (default: cwd)",
     "      --no-local          Disable /local host directory mount",
     "      --endpoint <url>    Custom API/GraphQL endpoint",
@@ -252,6 +257,7 @@ const VALUE_TAKING_FLAGS = new Set([
   "--site",
   "-a",
   "--adventure",
+  "--page",
   "-l",
   "--local",
   "--endpoint",
@@ -331,6 +337,7 @@ function parseWebDavSubcommandFlags(argv: string[], extraSpec: Record<string, un
     "driver=s": "",
     "site=s": "",
     "adventure|a=s": "",
+    "page=s": "",
     "local|l=s": "",
     "no-local": false,
     "endpoint=s": "",
@@ -433,6 +440,7 @@ async function initSubcommandSession(
       token: (parsed.flags.token as string) || undefined,
       endpoint: (parsed.flags.endpoint as string) || undefined,
       activeAdventureShortId: (parsed.flags.adventure as string) || undefined,
+      page: (parsed.flags.page as string) || undefined,
       localDir: (parsed.flags.local as string) || undefined,
       mountLocal: !parsed.flags["no-local"],
       color: false
@@ -610,6 +618,7 @@ export async function runCli(
     "driver=s": "",
     "site=s": "",
     "adventure|a=s": "",
+    "page=s": "",
     "local|l=s": "",
     "no-local": false,
     "endpoint=s": "",
@@ -649,6 +658,7 @@ export async function runCli(
         token: (parsed.flags.token as string) || undefined,
         endpoint: (parsed.flags.endpoint as string) || undefined,
         activeAdventureShortId: (parsed.flags.adventure as string) || undefined,
+        page: (parsed.flags.page as string) || undefined,
         localDir: (parsed.flags.local as string) || undefined,
         mountLocal: !parsed.flags["no-local"],
         color: useColor

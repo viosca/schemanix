@@ -796,12 +796,14 @@ export class MediaWikiDriver implements SchemanixDriver {
         protection: summary.protection,
         extract: summary.extract ?? null
       });
+      const cachedRev = this.getCached(this.latestRevisionCache.get(summary.title));
+      const cachedHtml = this.getCached(this.htmlCache.get(summary.title));
       const entries: VFSDirEntry[] = [
         { name: "title", type: "file", size: byteLength(ensureTrailingNewline(summary.title)), mtime, modeTag: "f:ro", entityId },
         {
           name: "summary",
           type: "file",
-          size: summary.extract !== undefined ? byteLength(ensureTrailingNewline(summary.extract)) : 0,
+          size: summary.extract !== undefined ? byteLength(ensureTrailingNewline(summary.extract)) : undefined,
           mtime,
           modeTag: "f:ro",
           entityId,
@@ -810,16 +812,17 @@ export class MediaWikiDriver implements SchemanixDriver {
         {
           name: "source",
           type: "file",
-          size: summary.length ?? 0,
+          size: cachedRev ? byteLength(ensureTrailingNewline(cachedRev.content)) : undefined,
           mtime,
           modeTag: "f:ro",
           entityId,
+          metric: summary.length !== undefined ? { value: summary.length, unit: "B" } : undefined,
           metadata: { extension: ".wiki" }
         },
         {
           name: "html",
           type: "file",
-          size: 0,
+          size: cachedHtml !== undefined ? byteLength(ensureTrailingNewline(cachedHtml)) : undefined,
           mtime,
           modeTag: "f:ro",
           entityId,
@@ -1025,14 +1028,17 @@ export class MediaWikiDriver implements SchemanixDriver {
             }))
           ),
           entityId,
-          entries: mapped.map((m) => ({
-            name: m.fileName,
-            type: "file" as const,
-            size: 0,
-            mtime,
-            modeTag: "f:ro",
-            metadata: { extension: ".wiki", sectionIndex: m.sectionIndex }
-          }))
+          entries: mapped.map((m) => {
+            const cachedSec = this.getCached(this.sectionCache.get(`${summary.title}\0${m.sectionIndex}`));
+            return {
+              name: m.fileName,
+              type: "file" as const,
+              size: cachedSec !== undefined ? byteLength(ensureTrailingNewline(cachedSec)) : undefined,
+              mtime,
+              modeTag: "f:ro",
+              metadata: { extension: ".wiki", sectionIndex: m.sectionIndex }
+            };
+          })
         };
       }
       if (attrSegments.length === 2) {
@@ -1063,11 +1069,12 @@ export class MediaWikiDriver implements SchemanixDriver {
           entries: revs.map((r) => ({
             name: String(r.revid),
             type: "file" as const,
-            size: r.size ?? 0,
+            size: undefined,
             mtime: parseDate(r.timestamp),
             modeTag: "f:ro",
             owner: r.user,
             entityId: String(r.revid),
+            metric: r.size !== undefined ? { value: r.size, unit: "B" } : undefined,
             metadata: { extension: ".wiki", comment: r.comment }
           }))
         };
@@ -1335,7 +1342,15 @@ export class MediaWikiDriver implements SchemanixDriver {
           jsonContent: catJson,
           entries: [
             { name: "pages", type: "directory", size: 0, mtime, modeTag: "d:dir" },
-            { name: "source", type: "file", size: summary.length ?? 0, mtime, modeTag: "f:ro", metadata: { extension: ".wiki" } },
+            {
+              name: "source",
+              type: "file",
+              size: undefined,
+              mtime,
+              modeTag: "f:ro",
+              metric: summary.length !== undefined ? { value: summary.length, unit: "B" } : undefined,
+              metadata: { extension: ".wiki" }
+            },
             { name: "subcategories", type: "directory", size: 0, mtime, modeTag: "d:dir" }
           ]
         };
@@ -1761,9 +1776,9 @@ export class MediaWikiDriver implements SchemanixDriver {
           entries: [
             { name: "contributions", type: "file", size: 0, mtime, modeTag: "j:ro", owner: canonicalUser },
             { name: "profile", type: "file", size: byteLength(profileJson), mtime, modeTag: "j:ro", owner: canonicalUser },
-            { name: "source", type: "file", size: 0, mtime, modeTag: "f:ro", owner: canonicalUser, metadata: { extension: ".wiki" } },
+            { name: "source", type: "file", size: undefined, mtime, modeTag: "f:ro", owner: canonicalUser, metadata: { extension: ".wiki" } },
             { name: "subpages", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: canonicalUser },
-            { name: "talk", type: "file", size: 0, mtime, modeTag: "f:ro", owner: canonicalUser, metadata: { extension: ".wiki" } }
+            { name: "talk", type: "file", size: undefined, mtime, modeTag: "f:ro", owner: canonicalUser, metadata: { extension: ".wiki" } }
           ]
         };
       }
