@@ -1,0 +1,21 @@
+{
+  "name": "@schemanix/driver-mediawiki",
+  "version": "0.6.1",
+  "description": "Universal MediaWiki / Wikipedia + Wikibase schema driver for Schemanix",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@schemanix/core": "*"
+  },
+  "scripts": {
+    "build": "tsup"
+  },
+  "license": "MIT"
+}

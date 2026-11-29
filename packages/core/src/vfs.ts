@@ -821,6 +821,14 @@ export class SchemanixVFS implements SchemanixFileSystem {
           const leafMount = this.matchMount(norm);
           return { virtualPath: norm, mount: leafMount ?? mount };
         }
+        if (
+          !isLast &&
+          err instanceof VFSError &&
+          err.code === "ENOENT" &&
+          this.matchMount(norm)?.driver === mount.driver
+        ) {
+          continue;
+        }
         if (isLast && allowMissingLeaf && err instanceof VFSError && err.code === "ENOENT") {
           return { virtualPath: current, mount };
         }
@@ -1193,7 +1201,7 @@ export class SchemanixVFS implements SchemanixFileSystem {
 
   async resolveEntity(id: string, signal?: AbortSignal): Promise<string | null> {
     const cleanId = id.trim();
-    if (!cleanId || cleanId.includes("/")) return null;
+    if (!cleanId || (cleanId.includes("/") && !/^https?:\/\//i.test(cleanId))) return null;
     for (const m of this.mounts) {
       if (typeof m.driver.resolveEntity !== "function") continue;
       const res = await this.runMutation(

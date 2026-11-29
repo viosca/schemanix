@@ -1,0 +1,1710 @@
+import {
+  VFSError,
+  dirname,
+  joinPath,
+  normalizePath,
+  splitPath,
+  type DriverCapabilities,
+  type DriverHomeResolution,
+  type SchemanixDriver,
+  type VFSDirEntry,
+  type VFSEncoding,
+  type VFSStat
+} from "@schemanix/core";
+import { MediaWikiClient, type MediaWikiClientOptions } from "./client.js";
+import {
+  buildSectionEntryMap,
+  decodeTitleSegment,
+  encodeTitleSegment,
+  splitPageAndAttrSegments
+} from "./slug.js";
+import type {
+  MediaWikiCategoryMember,
+  MediaWikiNamespaceInfo,
+  MediaWikiPageStructure,
+  MediaWikiPageSummary,
+  MediaWikiPublicUser,
+  MediaWikiRandomPageEntry,
+  MediaWikiRecentChange,
+  MediaWikiRevisionMeta,
+  MediaWikiRevisionRecord,
+  MediaWikiSearchHit,
+  MediaWikiSiteInfo,
+  MediaWikiUserContrib
+} from "./types.js";
+import { parseRedirectFromWikitext, synthesizeLeadSummary } from "./wikitext.js";
+
+const textEncoder = new TextEncoder();
+
+function byteLength(text: string): number {
+  return textEncoder.encode(text).byteLength;
+}
+
+function parseDate(iso?: string): Date {
+  if (!iso) return new Date(0);
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? new Date(0) : d;
+}
+
+function toJsonText(value: unknown): string {
+  return JSON.stringify(value, null, 2) + "\n";
+}
+
+function ensureTrailingNewline(text: string): string {
+  if (!text) return "";
+  return text.endsWith("\n") ? text : `${text}\n`;
+}
+
+function stripNsPrefix(fullTitle: string, nsName?: string): string {
+  if (nsName) {
+    const pfx = `${nsName}:`;
+    if (fullTitle.startsWith(pfx)) return fullTitle.slice(pfx.length);
+    if (fullTitle.toLowerCase().startsWith(pfx.toLowerCase())) {
+      return fullTitle.slice(pfx.length);
+    }
+  }
+  const colonIdx = fullTitle.indexOf(":");
+  return colonIdx > 0 ? fullTitle.slice(colonIdx + 1) : fullTitle;
+}
+
+export interface MediaWikiDriverOptions extends MediaWikiClientOptions {
+  client?: MediaWikiClient;
+  activePage?: string;
+  getActivePage?: () => string | null | undefined;
+  cacheTtlMs?: number;
+  maxVisitedPages?: number;
+  randomSampleSize?: number;
+  now?: () => number;
+}
+
+interface TimedEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+type NodeDisplayProps = Pick<VFSStat, "modeTag" | "owner" | "metric" | "metadata">;
+
+type VirtualNode =
+  | ({
+      kind: "dir";
+      entries: VFSDirEntry[];
+      jsonContent?: string;
+      unbounded?: boolean;
+      mtime?: Date;
+      entityId?: string;
+    } & NodeDisplayProps)
+  | ({ kind: "file"; content: string; mtime?: Date; entityId?: string } & NodeDisplayProps)
+  | ({ kind: "symlink"; target: string; mtime?: Date; entityId?: string } & NodeDisplayProps);
+
+/**
+ * Universal MediaWiki Action API Schema Driver for Schemanix.
+ */
+export class MediaWikiDriver implements SchemanixDriver {
+  readonly id = "mediawiki";
+  readonly name = "MediaWiki Action API Driver";
+  readonly capabilities: DriverCapabilities = {
+    readOnly: true,
+    supportsRename: false,
+    supportsSymlinks: false,
+    supportsMkdir: false,
+    maxRequestsPerSecond: 10
+  };
+  readonly scopeDescriptions: Readonly<Record<string, string>> = {
+    "/site": "Wiki siteinfo metadata (sitename, lang, namespaces)",
+    "/pages": "Mainspace articles, sections, revisions, and redirects",
+    "/categories": "Category hierarchy browser (subcategories & pages)",
+    "/namespaces": "Non-main namespaces (Talk, Template, Help, User, ...)",
+    "/search": "Recent changes, full-text query, prefix, and by-id lookup",
+    "/home/<user> (~)": "Public contributor profile, userpage, subpages & contributions"
+  };
+
+  readonly client: MediaWikiClient;
+  private activePage?: string;
+  private readonly getActivePageFn?: () => string | null | undefined;
+  private readonly cacheTtlMs: number;
+  private readonly maxVisitedPages: number;
+  private readonly randomSampleSize: number;
+  private readonly now: () => number;
+
+  private readonly pageSummaryCache = new Map<string, TimedEntry<MediaWikiPageSummary>>();
+  private readonly pageByIdCache = new Map<number, TimedEntry<MediaWikiPageSummary>>();
+  private readonly redirectCache = new Map<string, TimedEntry<string>>();
+  private readonly latestRevisionCache = new Map<string, TimedEntry<MediaWikiRevisionRecord | null>>();
+  private readonly structureCache = new Map<string, TimedEntry<MediaWikiPageStructure>>();
+  private readonly sectionCache = new Map<string, TimedEntry<string>>();
+  private readonly htmlCache = new Map<string, TimedEntry<string>>();
+  private readonly revisionListCache = new Map<string, TimedEntry<MediaWikiRevisionMeta[]>>();
+  private readonly revisionByIdCache = new Map<number, MediaWikiRevisionRecord>();
+  private readonly categoryMembersCache = new Map<string, TimedEntry<MediaWikiCategoryMember[]>>();
+  private readonly searchQueryCache = new Map<string, TimedEntry<MediaWikiSearchHit[]>>();
+  private readonly prefixQueryCache = new Map<string, TimedEntry<MediaWikiSearchHit[]>>();
+  private readonly userProfileCache = new Map<
+    string,
+    TimedEntry<{ user: MediaWikiPublicUser; contribs: MediaWikiUserContrib[] }>
+  >();
+  private readonly userSubpagesCache = new Map<
+    string,
+    TimedEntry<Array<{ pageid: number; ns: number; title: string }>>
+  >();
+  private readonly visitedPages = new Map<string, MediaWikiPageSummary>();
+  private readonly visitedCategories = new Set<string>();
+  private readonly visitedNamespacePages = new Map<number, Map<string, MediaWikiPageSummary>>();
+  private readonly visitedSearchQueries = new Set<string>();
+  private readonly visitedPrefixes = new Set<string>();
+  private readonly visitedUsers = new Set<string>();
+  private recentChangesCache?: TimedEntry<MediaWikiRecentChange[]>;
+  private randomCache?: TimedEntry<MediaWikiRandomPageEntry[]>;
+
+  constructor(options: MediaWikiDriverOptions = {}) {
+    this.client = options.client ?? new MediaWikiClient(options);
+    this.activePage = options.activePage;
+    this.getActivePageFn = options.getActivePage;
+    this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? 60_000);
+    this.maxVisitedPages = Math.max(10, options.maxVisitedPages ?? 100);
+    this.randomSampleSize = Math.max(1, Math.min(50, options.randomSampleSize ?? 10));
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  setActivePage(page: string | undefined): void {
+    this.activePage = page;
+  }
+
+  getActivePage(): string | undefined {
+    const raw = this.getActivePageFn?.() || this.activePage;
+    const trimmed = raw?.trim();
+    return trimmed ? trimmed.replace(/_/g, " ") : undefined;
+  }
+
+  async resolveHomeDirectory(): Promise<DriverHomeResolution | null> {
+    return null;
+  }
+
+  private getCached<T>(entry: TimedEntry<T> | undefined): T | undefined {
+    if (!entry) return undefined;
+    if (this.now() >= entry.expiresAt) return undefined;
+    return entry.value;
+  }
+
+  private makeTimed<T>(value: T): TimedEntry<T> {
+    return {
+      value,
+      expiresAt: this.now() + this.cacheTtlMs
+    };
+  }
+
+  private touchVisitedPage(summary: MediaWikiPageSummary): void {
+    if (summary.missing || summary.redirect || summary.ns !== 0) return;
+    const key = summary.title;
+    if (this.visitedPages.has(key)) {
+      this.visitedPages.delete(key);
+    }
+    this.visitedPages.set(key, summary);
+    while (this.visitedPages.size > this.maxVisitedPages) {
+      const oldest = this.visitedPages.keys().next().value;
+      if (oldest === undefined) break;
+      this.visitedPages.delete(oldest);
+    }
+  }
+
+  invalidatePath(path: string): void {
+    const norm = normalizePath(path);
+    const segs = splitPath(norm);
+    if (segs.length === 0) {
+      this.pageSummaryCache.clear();
+      this.redirectCache.clear();
+      this.latestRevisionCache.clear();
+      this.structureCache.clear();
+      this.sectionCache.clear();
+      this.htmlCache.clear();
+      this.revisionListCache.clear();
+      this.randomCache = undefined;
+      return;
+    }
+    if (segs[0] === "site") {
+      this.client.invalidateSiteInfo();
+      return;
+    }
+    if (segs[0] === "pages") {
+      if (segs.length === 1 || segs[1] === "random") {
+        this.randomCache = undefined;
+      }
+      if (segs.length >= 2 && segs[1] !== "random" && segs[1] !== "active") {
+        const { rawTitle } = splitPageAndAttrSegments(segs.slice(1));
+        this.invalidatePageTitle(rawTitle);
+      }
+    }
+  }
+
+  private invalidatePageTitle(rawTitle: string): void {
+    const keys = new Set([rawTitle, rawTitle.replace(/_/g, " ")]);
+    for (const k of keys) {
+      this.pageSummaryCache.delete(k);
+      this.redirectCache.delete(k);
+      this.latestRevisionCache.delete(k);
+      this.structureCache.delete(k);
+      this.revisionListCache.delete(k);
+      for (const secKey of this.sectionCache.keys()) {
+        if (secKey.startsWith(`${k}\0`)) {
+          this.sectionCache.delete(secKey);
+        }
+      }
+      this.htmlCache.delete(k);
+    }
+  }
+
+  private async getPageSummary(rawTitle: string, signal?: AbortSignal): Promise<MediaWikiPageSummary> {
+    const cacheKey = rawTitle.replace(/_/g, " ");
+    const hit = this.getCached(this.pageSummaryCache.get(cacheKey));
+    if (hit) return hit;
+
+    const batch = await this.client.getPagesByTitle([rawTitle], {
+      followRedirects: false,
+      includeExtracts: true,
+      signal
+    });
+    const page = batch.pages[0];
+    if (!page) {
+      return {
+        ns: 0,
+        title: rawTitle,
+        missing: true,
+        redirect: false,
+        categories: [],
+        protection: []
+      };
+    }
+
+    const timed = this.makeTimed(page);
+    this.pageSummaryCache.set(cacheKey, timed);
+    if (page.title && page.title !== cacheKey) {
+      this.pageSummaryCache.set(page.title, timed);
+    }
+    return page;
+  }
+
+  private async getLatestRevisionCached(
+    title: string,
+    signal?: AbortSignal
+  ): Promise<MediaWikiRevisionRecord | null> {
+    const hit = this.getCached(this.latestRevisionCache.get(title));
+    if (hit !== undefined) return hit;
+    const rev = await this.client.getLatestRevision(title, signal);
+    this.latestRevisionCache.set(title, this.makeTimed(rev));
+    return rev;
+  }
+
+  private async getStructureCached(
+    title: string,
+    signal?: AbortSignal
+  ): Promise<MediaWikiPageStructure> {
+    const hit = this.getCached(this.structureCache.get(title));
+    if (hit) return hit;
+    const structure = await this.client.getPageStructure(title, signal);
+    this.structureCache.set(title, this.makeTimed(structure));
+    return structure;
+  }
+
+  private async getSectionWikitextCached(
+    title: string,
+    sectionIndex: number,
+    signal?: AbortSignal
+  ): Promise<string> {
+    const key = `${title}\0${sectionIndex}`;
+    const hit = this.getCached(this.sectionCache.get(key));
+    if (hit !== undefined) return hit;
+    const wt = await this.client.getSectionWikitext(title, sectionIndex, signal);
+    this.sectionCache.set(key, this.makeTimed(wt));
+    return wt;
+  }
+
+  private async getHtmlCached(title: string, signal?: AbortSignal): Promise<string> {
+    const hit = this.getCached(this.htmlCache.get(title));
+    if (hit !== undefined) return hit;
+    const html = await this.client.getPageHtml(title, signal);
+    this.htmlCache.set(title, this.makeTimed(html));
+    return html;
+  }
+
+  private async getRevisionListCached(
+    title: string,
+    signal?: AbortSignal
+  ): Promise<MediaWikiRevisionMeta[]> {
+    const hit = this.getCached(this.revisionListCache.get(title));
+    if (hit) return hit;
+    const revs = await this.client.getPageRevisions(title, { signal });
+    this.revisionListCache.set(title, this.makeTimed(revs));
+    return revs;
+  }
+
+  private async getRevisionByIdCached(
+    revid: number,
+    signal?: AbortSignal
+  ): Promise<MediaWikiRevisionRecord | null> {
+    const hit = this.revisionByIdCache.get(revid);
+    if (hit) return hit;
+    const rev = await this.client.getRevisionById(revid, signal);
+    if (rev) {
+      this.revisionByIdCache.set(revid, rev);
+    }
+    return rev;
+  }
+
+  private async getRandomPagesCached(signal?: AbortSignal): Promise<MediaWikiRandomPageEntry[]> {
+    const hit = this.getCached(this.randomCache);
+    if (hit) return hit;
+    const entries = await this.client.getRandomPages(this.randomSampleSize, signal);
+    this.randomCache = this.makeTimed(entries);
+    return entries;
+  }
+
+  private formatPageVfsPath(ns: number, fullTitle: string, siteInfo: MediaWikiSiteInfo): string {
+    if (ns === 0) {
+      return `/pages/${encodeTitleSegment(fullTitle)}`;
+    }
+    if (ns === 14) {
+      const catNs = siteInfo.namespaces[14]?.name || "Category";
+      return `/categories/${encodeTitleSegment(stripNsPrefix(fullTitle, catNs))}`;
+    }
+    const nsName = siteInfo.namespaces[ns]?.name || `NS${ns}`;
+    const bare = stripNsPrefix(fullTitle, nsName);
+    return `/namespaces/${encodeTitleSegment(nsName)}/${encodeTitleSegment(bare)}`;
+  }
+
+  private async getPageSummaryById(
+    pageId: number,
+    signal?: AbortSignal
+  ): Promise<MediaWikiPageSummary> {
+    const hit = this.getCached(this.pageByIdCache.get(pageId));
+    if (hit) return hit;
+
+    const batch = await this.client.getPagesById([pageId], {
+      followRedirects: false,
+      includeExtracts: true,
+      signal
+    });
+    const page = batch.pages[0];
+    if (!page || page.missing) {
+      return {
+        ns: 0,
+        title: String(pageId),
+        missing: true,
+        redirect: false,
+        categories: [],
+        protection: []
+      };
+    }
+    const timed = this.makeTimed(page);
+    this.pageByIdCache.set(pageId, timed);
+    this.pageSummaryCache.set(page.title, timed);
+    return page;
+  }
+
+  private async getCategoryMembersCached(
+    catName: string,
+    signal?: AbortSignal
+  ): Promise<MediaWikiCategoryMember[]> {
+    const key = catName.replace(/_/g, " ");
+    const hit = this.getCached(this.categoryMembersCache.get(key));
+    if (hit) return hit;
+    const members = await this.client.getCategoryMembers(key, { signal });
+    this.categoryMembersCache.set(key, this.makeTimed(members));
+    return members;
+  }
+
+  private async getUserProfileCached(
+    username: string,
+    signal?: AbortSignal
+  ): Promise<{ user: MediaWikiPublicUser; contribs: MediaWikiUserContrib[] }> {
+    const key = username.replace(/_/g, " ");
+    const hit = this.getCached(this.userProfileCache.get(key));
+    if (hit) return hit;
+    const res = await this.client.getUserProfileAndContribs(key, { signal });
+    const timed = this.makeTimed(res);
+    this.userProfileCache.set(key, timed);
+    if (res.user.name && res.user.name !== key) {
+      this.userProfileCache.set(res.user.name, timed);
+    }
+    return res;
+  }
+
+  private async getUserSubpagesCached(
+    username: string,
+    signal?: AbortSignal
+  ): Promise<Array<{ pageid: number; ns: number; title: string }>> {
+    const hit = this.getCached(this.userSubpagesCache.get(username));
+    if (hit) return hit;
+    const list = await this.client.getAllPages({
+      namespace: 2,
+      prefix: `${username}/`,
+      signal
+    });
+    this.userSubpagesCache.set(username, this.makeTimed(list));
+    return list;
+  }
+
+  private resolveNamespaceBySegment(
+    seg: string,
+    siteInfo: MediaWikiSiteInfo
+  ): MediaWikiNamespaceInfo | null {
+    const decoded = decodeTitleSegment(seg).replace(/_/g, " ");
+    const lower = decoded.toLowerCase();
+    const idByName = siteInfo.namespaceByName[lower];
+    if (typeof idByName === "number" && idByName > 0 && siteInfo.namespaces[idByName]) {
+      return siteInfo.namespaces[idByName];
+    }
+    for (const ns of Object.values(siteInfo.namespaces)) {
+      if (ns.id <= 0) continue;
+      if (
+        ns.name.toLowerCase() === lower ||
+        (ns.canonical && ns.canonical.toLowerCase() === lower)
+      ) {
+        return ns;
+      }
+    }
+    return null;
+  }
+
+  private touchVisitedNamespacePage(nsId: number, summary: MediaWikiPageSummary): void {
+    if (summary.missing || summary.redirect) return;
+    let bucket = this.visitedNamespacePages.get(nsId);
+    if (!bucket) {
+      bucket = new Map<string, MediaWikiPageSummary>();
+      this.visitedNamespacePages.set(nsId, bucket);
+    }
+    bucket.set(summary.title, summary);
+  }
+
+  private async resolveRedirectVfsTarget(
+    title: string,
+    signal?: AbortSignal
+  ): Promise<string | null> {
+    const hit = this.getCached(this.redirectCache.get(title));
+    if (hit) return hit;
+
+    const resolved = await this.client.resolveRedirectTarget(title, signal);
+    let targetTitle = resolved?.targetTitle;
+    let targetNs = resolved?.targetNs ?? 0;
+
+    if (!targetTitle || targetTitle === title) {
+      const rev = await this.getLatestRevisionCached(title, signal);
+      const parsedTarget = rev ? parseRedirectFromWikitext(rev.content) : null;
+      if (parsedTarget) {
+        targetTitle = parsedTarget;
+        targetNs = 0;
+      }
+    }
+
+    if (!targetTitle) return null;
+
+    let vfsTarget: string;
+    if (targetNs === 0) {
+      vfsTarget = `/pages/${encodeTitleSegment(targetTitle)}`;
+    } else if (targetNs === 14) {
+      vfsTarget = `/categories/${encodeTitleSegment(targetTitle.replace(/^Category:/i, ""))}`;
+    } else {
+      const siteInfo = await this.client.getSiteInfo(signal);
+      const nsName = siteInfo.namespaces[targetNs]?.name || `NS${targetNs}`;
+      const prefix = `${nsName}:`;
+      const bare = targetTitle.startsWith(prefix) ? targetTitle.slice(prefix.length) : targetTitle;
+      vfsTarget = `/namespaces/${encodeTitleSegment(nsName)}/${encodeTitleSegment(bare)}`;
+    }
+
+    this.redirectCache.set(title, this.makeTimed(vfsTarget));
+    return vfsTarget;
+  }
+
+  private buildPageNodeMetadata(summary: MediaWikiPageSummary): Record<string, string | number | boolean | string[] | undefined> {
+    const flags: string[] = [];
+    if (summary.redirect) flags.push("redir");
+    for (const p of summary.protection) {
+      if (p.type === "edit" && p.level) {
+        flags.push(p.level === "autoconfirmed" ? "semi" : p.level);
+      }
+    }
+    return {
+      pageid: summary.pageid,
+      ns: summary.ns,
+      lastrevid: summary.lastrevid,
+      qid: summary.wikibaseItem,
+      flags: flags.length > 0 ? flags : undefined,
+      categories: summary.categories.length > 0 ? summary.categories : undefined
+    };
+  }
+
+  private async resolvePageSummaryText(
+    summary: MediaWikiPageSummary,
+    signal?: AbortSignal
+  ): Promise<string> {
+    if (summary.extract !== undefined) {
+      return ensureTrailingNewline(summary.extract);
+    }
+    const rev = await this.getLatestRevisionCached(summary.title, signal);
+    if (!rev) return "";
+    return synthesizeLeadSummary(rev.content);
+  }
+
+  private async resolvePageNode(
+    rawTitle: string,
+    attrSegments: string[],
+    fullPath: string,
+    followFinalSymlink: boolean,
+    signal?: AbortSignal,
+    depth = 0
+  ): Promise<VirtualNode> {
+    if (depth > 8) {
+      throw VFSError.eloop(fullPath);
+    }
+
+    const summary = await this.getPageSummary(rawTitle, signal);
+    if (summary.missing) {
+      throw VFSError.enoent(fullPath);
+    }
+
+    if (summary.redirect) {
+      const targetVfs = await this.resolveRedirectVfsTarget(summary.title, signal);
+      if (!targetVfs) {
+        throw VFSError.enoent(fullPath);
+      }
+      if (attrSegments.length === 0 && !followFinalSymlink) {
+        return {
+          kind: "symlink",
+          target: targetVfs,
+          mtime: parseDate(summary.touched),
+          modeTag: "l:lnk",
+          entityId: summary.pageid ? String(summary.pageid) : undefined,
+          metadata: { isRedirect: true }
+        };
+      }
+      const nextFull = attrSegments.length > 0 ? joinPath(targetVfs, ...attrSegments) : targetVfs;
+      return this.resolveNode(nextFull, followFinalSymlink, signal, depth + 1);
+    }
+
+    if (summary.ns === 0) {
+      this.touchVisitedPage(summary);
+    } else if (summary.ns > 0) {
+      this.touchVisitedNamespacePage(summary.ns, summary);
+    }
+
+    const siteInfo = await this.client.getSiteInfo(signal);
+    const mtime = parseDate(summary.touched);
+    const entityId = summary.pageid ? String(summary.pageid) : undefined;
+    const owner = summary.lastrevUser;
+    const nodeMeta = this.buildPageNodeMetadata(summary);
+    const bareTitle = summary.ns === 0 ? summary.title : stripNsPrefix(summary.title, siteInfo.namespaces[summary.ns]?.name);
+    const companionVfsTarget =
+      summary.ns % 2 === 1
+        ? summary.ns === 1
+          ? `/pages/${encodeTitleSegment(bareTitle)}`
+          : `/namespaces/${encodeTitleSegment(siteInfo.namespaces[summary.ns - 1]?.name || `NS${summary.ns - 1}`)}/${encodeTitleSegment(bareTitle)}`
+        : `/namespaces/${encodeTitleSegment(siteInfo.namespaces[summary.ns + 1]?.name || "Talk")}/${encodeTitleSegment(bareTitle)}`;
+
+    if (attrSegments.length === 0) {
+      const pageJson = toJsonText({
+        pageid: summary.pageid ?? null,
+        ns: summary.ns,
+        title: summary.title,
+        lastrevid: summary.lastrevid ?? null,
+        touched: summary.touched ?? null,
+        length: summary.length ?? null,
+        contentmodel: summary.contentmodel ?? null,
+        pagelanguage: summary.pagelanguage ?? null,
+        fullurl: summary.fullurl ?? null,
+        description: summary.description ?? null,
+        wikibaseItem: summary.wikibaseItem ?? null,
+        categories: summary.categories,
+        protection: summary.protection,
+        extract: summary.extract ?? null
+      });
+      const entries: VFSDirEntry[] = [
+        { name: "title", type: "file", size: byteLength(ensureTrailingNewline(summary.title)), mtime, modeTag: "f:ro", entityId },
+        {
+          name: "summary",
+          type: "file",
+          size: summary.extract !== undefined ? byteLength(ensureTrailingNewline(summary.extract)) : 0,
+          mtime,
+          modeTag: "f:ro",
+          entityId,
+          metadata: { extension: ".md" }
+        },
+        {
+          name: "source",
+          type: "file",
+          size: summary.length ?? 0,
+          mtime,
+          modeTag: "f:ro",
+          entityId,
+          metadata: { extension: ".wiki" }
+        },
+        {
+          name: "html",
+          type: "file",
+          size: 0,
+          mtime,
+          modeTag: "f:ro",
+          entityId,
+          metadata: { extension: ".html" }
+        },
+        { name: "sections", type: "directory", size: 0, mtime, modeTag: "j:ro", entityId },
+        { name: "categories", type: "directory", size: 0, mtime, modeTag: "d:dir", entityId },
+        { name: "links", type: "file", size: 0, mtime, modeTag: "j:ro", entityId },
+        { name: "templates", type: "file", size: 0, mtime, modeTag: "j:ro", entityId },
+        { name: "revisions", type: "directory", size: 0, mtime, modeTag: "j:ro", entityId },
+        {
+          name: "talk",
+          type: "symlink",
+          target: companionVfsTarget,
+          mtime,
+          modeTag: "l:lnk",
+          entityId
+        }
+      ];
+
+      return {
+        kind: "dir",
+        entries,
+        jsonContent: pageJson,
+        mtime,
+        modeTag: "j:ro",
+        owner,
+        entityId,
+        metadata: nodeMeta
+      };
+    }
+
+    const attr = attrSegments[0];
+
+    if (attr === "title" && attrSegments.length === 1) {
+      return {
+        kind: "file",
+        content: ensureTrailingNewline(summary.title),
+        mtime,
+        modeTag: "f:ro",
+        owner,
+        entityId
+      };
+    }
+
+    if (attr === "summary" && attrSegments.length === 1) {
+      const text = await this.resolvePageSummaryText(summary, signal);
+      return {
+        kind: "file",
+        content: text,
+        mtime,
+        modeTag: "f:ro",
+        owner,
+        entityId,
+        metadata: { extension: ".md" }
+      };
+    }
+
+    if (attr === "source" && attrSegments.length === 1) {
+      const rev = await this.getLatestRevisionCached(summary.title, signal);
+      if (!rev) throw VFSError.enoent(fullPath);
+      return {
+        kind: "file",
+        content: ensureTrailingNewline(rev.content),
+        mtime: parseDate(rev.timestamp ?? summary.touched),
+        modeTag: "f:ro",
+        owner: rev.user,
+        entityId,
+        metadata: { extension: ".wiki", revid: rev.revid }
+      };
+    }
+
+    if (attr === "html" && attrSegments.length === 1) {
+      const html = await this.getHtmlCached(summary.title, signal);
+      return {
+        kind: "file",
+        content: ensureTrailingNewline(html),
+        mtime,
+        modeTag: "f:ro",
+        entityId,
+        metadata: { extension: ".html" }
+      };
+    }
+
+    if (attr === "links" && attrSegments.length === 1) {
+      const structure = await this.getStructureCached(summary.title, signal);
+      return {
+        kind: "file",
+        content: toJsonText(structure.links),
+        mtime,
+        modeTag: "j:ro",
+        entityId
+      };
+    }
+
+    if (attr === "templates" && attrSegments.length === 1) {
+      const structure = await this.getStructureCached(summary.title, signal);
+      return {
+        kind: "file",
+        content: toJsonText(structure.templates),
+        mtime,
+        modeTag: "j:ro",
+        entityId
+      };
+    }
+
+    if (attr === "talk" && attrSegments.length === 1) {
+      return {
+        kind: "symlink",
+        target: companionVfsTarget,
+        mtime,
+        modeTag: "l:lnk",
+        owner,
+        entityId
+      };
+    }
+
+    if (attr === "categories") {
+      if (attrSegments.length === 1) {
+        return {
+          kind: "dir",
+          mtime,
+          modeTag: "d:dir",
+          entityId,
+          entries: summary.categories.map((cat) => ({
+            name: encodeTitleSegment(cat),
+            type: "symlink" as const,
+            target: `/categories/${encodeTitleSegment(cat)}`,
+            mtime,
+            modeTag: "l:lnk"
+          }))
+        };
+      }
+      if (attrSegments.length === 2) {
+        const match = summary.categories.find(
+          (c) => encodeTitleSegment(c) === attrSegments[1] || c === attrSegments[1]
+        );
+        if (!match) throw VFSError.enoent(fullPath);
+        return {
+          kind: "symlink",
+          target: `/categories/${encodeTitleSegment(match)}`,
+          mtime,
+          modeTag: "l:lnk"
+        };
+      }
+      throw VFSError.enoent(fullPath);
+    }
+
+    if (attr === "sections") {
+      const structure = await this.getStructureCached(summary.title, signal);
+      const mapped = buildSectionEntryMap(structure.sections);
+      if (attrSegments.length === 1) {
+        return {
+          kind: "dir",
+          mtime,
+          modeTag: "j:ro",
+          jsonContent: toJsonText(
+            mapped.map((m) => ({
+              index: m.sectionIndex,
+              fileName: m.fileName,
+              title: m.title,
+              level: m.level,
+              number: m.number,
+              anchor: m.anchor
+            }))
+          ),
+          entityId,
+          entries: mapped.map((m) => ({
+            name: m.fileName,
+            type: "file" as const,
+            size: 0,
+            mtime,
+            modeTag: "f:ro",
+            metadata: { extension: ".wiki", sectionIndex: m.sectionIndex }
+          }))
+        };
+      }
+      if (attrSegments.length === 2) {
+        const secEntry = mapped.find((m) => m.fileName === attrSegments[1]);
+        if (!secEntry) throw VFSError.enoent(fullPath);
+        const wt = await this.getSectionWikitextCached(summary.title, secEntry.sectionIndex, signal);
+        return {
+          kind: "file",
+          content: ensureTrailingNewline(wt),
+          mtime,
+          modeTag: "f:ro",
+          entityId,
+          metadata: { extension: ".wiki", sectionIndex: secEntry.sectionIndex }
+        };
+      }
+      throw VFSError.enoent(fullPath);
+    }
+
+    if (attr === "revisions") {
+      const revs = await this.getRevisionListCached(summary.title, signal);
+      if (attrSegments.length === 1) {
+        return {
+          kind: "dir",
+          mtime,
+          modeTag: "j:ro",
+          jsonContent: toJsonText(revs),
+          entityId,
+          entries: revs.map((r) => ({
+            name: String(r.revid),
+            type: "file" as const,
+            size: r.size ?? 0,
+            mtime: parseDate(r.timestamp),
+            modeTag: "f:ro",
+            owner: r.user,
+            entityId: String(r.revid),
+            metadata: { extension: ".wiki", comment: r.comment }
+          }))
+        };
+      }
+      if (attrSegments.length === 2) {
+        const revId = Number(attrSegments[1]);
+        if (!Number.isInteger(revId) || revId <= 0) {
+          throw VFSError.enoent(fullPath);
+        }
+        const rev = await this.getRevisionByIdCached(revId, signal);
+        if (!rev) throw VFSError.enoent(fullPath);
+        return {
+          kind: "file",
+          content: ensureTrailingNewline(rev.content),
+          mtime: parseDate(rev.timestamp),
+          modeTag: "f:ro",
+          owner: rev.user,
+          entityId: String(rev.revid),
+          metadata: { extension: ".wiki", comment: rev.comment }
+        };
+      }
+      throw VFSError.enoent(fullPath);
+    }
+
+    throw VFSError.enoent(fullPath);
+  }
+
+  private async resolveNode(
+    rawPath: string,
+    followFinalSymlink: boolean,
+    signal?: AbortSignal,
+    depth = 0
+  ): Promise<VirtualNode> {
+    if (signal?.aborted) {
+      throw VFSError.eintr(rawPath, "EINTR: operation aborted");
+    }
+    if (depth > 8) {
+      throw VFSError.eloop(rawPath);
+    }
+
+    const norm = normalizePath(rawPath);
+    const segments = splitPath(norm);
+
+    if (segments.length === 0) {
+      return {
+        kind: "dir",
+        mtime: new Date(0),
+        modeTag: "d:dir",
+        entries: [
+          { name: "categories", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
+          { name: "home", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
+          { name: "namespaces", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
+          { name: "pages", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
+          { name: "search", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
+          { name: "site", type: "file", size: 0, mtime: new Date(0), modeTag: "j:ro" }
+        ]
+      };
+    }
+
+    if (segments[0] === "site") {
+      if (segments.length > 1) throw VFSError.enotdir(norm);
+      const info = await this.client.getSiteInfo(signal);
+      const siteJson = toJsonText({
+        sitename: info.sitename,
+        dbname: info.dbname,
+        lang: info.lang,
+        base: info.base,
+        mainpage: info.mainpage,
+        generator: info.generator,
+        scriptpath: info.scriptpath,
+        articlepath: info.articlepath,
+        case: info.case,
+        wikibaseRepoUrl: info.wikibaseRepoUrl ?? null,
+        namespaces: info.namespaces
+      });
+      return {
+        kind: "file",
+        content: siteJson,
+        mtime: new Date(0),
+        modeTag: "j:ro"
+      };
+    }
+
+    if (segments[0] === "pages") {
+      if (segments.length === 1) {
+        const entries: VFSDirEntry[] = [];
+        const active = this.getActivePage();
+        if (active) {
+          entries.push({
+            name: "active",
+            type: "symlink",
+            target: `/pages/${encodeTitleSegment(active)}`,
+            mtime: new Date(0),
+            modeTag: "l:lnk"
+          });
+        }
+        entries.push({
+          name: "random",
+          type: "directory",
+          size: 0,
+          mtime: new Date(0),
+          modeTag: "d:dir"
+        });
+        for (const page of this.visitedPages.values()) {
+          entries.push({
+            name: encodeTitleSegment(page.title),
+            type: "directory",
+            size: page.length ?? 0,
+            mtime: parseDate(page.touched),
+            modeTag: "j:ro",
+            owner: page.lastrevUser,
+            entityId: page.pageid ? String(page.pageid) : undefined,
+            metadata: this.buildPageNodeMetadata(page)
+          });
+        }
+        return {
+          kind: "dir",
+          mtime: new Date(0),
+          modeTag: "d:dir",
+          unbounded: true,
+          entries
+        };
+      }
+
+      if (segments[1] === "active") {
+        const active = this.getActivePage();
+        if (!active) throw VFSError.enoent(norm);
+        const target = `/pages/${encodeTitleSegment(active)}`;
+        if (segments.length === 2 && !followFinalSymlink) {
+          return {
+            kind: "symlink",
+            target,
+            mtime: new Date(0),
+            modeTag: "l:lnk"
+          };
+        }
+        const rest = segments.slice(2);
+        return this.resolveNode(
+          rest.length > 0 ? joinPath(target, ...rest) : target,
+          followFinalSymlink,
+          signal,
+          depth + 1
+        );
+      }
+
+      if (segments[1] === "random") {
+        const randomList = await this.getRandomPagesCached(signal);
+        if (segments.length === 2) {
+          return {
+            kind: "dir",
+            mtime: new Date(0),
+            modeTag: "d:dir",
+            unbounded: true,
+            entries: randomList.map((r) => ({
+              name: encodeTitleSegment(r.title),
+              type: "symlink" as const,
+              target: `/pages/${encodeTitleSegment(r.title)}`,
+              mtime: new Date(0),
+              modeTag: "l:lnk",
+              entityId: String(r.id)
+            }))
+          };
+        }
+        const match = randomList.find(
+          (r) => encodeTitleSegment(r.title) === segments[2] || r.title === segments[2]
+        );
+        if (!match) throw VFSError.enoent(norm);
+        const target = `/pages/${encodeTitleSegment(match.title)}`;
+        if (segments.length === 3 && !followFinalSymlink) {
+          return {
+            kind: "symlink",
+            target,
+            mtime: new Date(0),
+            modeTag: "l:lnk",
+            entityId: String(match.id)
+          };
+        }
+        const rest = segments.slice(3);
+        return this.resolveNode(
+          rest.length > 0 ? joinPath(target, ...rest) : target,
+          followFinalSymlink,
+          signal,
+          depth + 1
+        );
+      }
+
+      const { rawTitle, attrSegments } = splitPageAndAttrSegments(segments.slice(1));
+      const resolved = await this.resolvePageNode(
+        rawTitle,
+        attrSegments,
+        norm,
+        followFinalSymlink,
+        signal,
+        depth
+      );
+      if (resolved.kind === "symlink" && followFinalSymlink) {
+        const targetAbs = resolved.target.startsWith("/")
+          ? normalizePath(resolved.target)
+          : joinPath(dirname(norm), resolved.target);
+        return this.resolveNode(targetAbs, true, signal, depth + 1);
+      }
+      return resolved;
+    }
+
+    if (segments[0] === "categories") {
+      if (segments.length === 1) {
+        return {
+          kind: "dir",
+          mtime: new Date(0),
+          modeTag: "d:dir",
+          unbounded: true,
+          entries: Array.from(this.visitedCategories)
+            .sort((a, b) => a.localeCompare(b))
+            .map((cat) => ({
+              name: encodeTitleSegment(cat),
+              type: "directory" as const,
+              size: 0,
+              mtime: new Date(0),
+              modeTag: "j:ro"
+            }))
+        };
+      }
+
+      const siteInfo = await this.client.getSiteInfo(signal);
+      const catNs = siteInfo.namespaces[14]?.name || "Category";
+      const rawCatName = decodeTitleSegment(segments[1]);
+      const fullCatTitle = `${catNs}:${rawCatName}`;
+
+      const [summary, members] = await Promise.all([
+        this.getPageSummary(fullCatTitle, signal),
+        this.getCategoryMembersCached(rawCatName, signal)
+      ]);
+      if (summary.missing && members.length === 0) {
+        throw VFSError.enoent(norm);
+      }
+
+      const canonicalCatName = summary.missing
+        ? rawCatName
+        : stripNsPrefix(summary.title, catNs);
+      this.visitedCategories.add(canonicalCatName);
+
+      const mtime = parseDate(summary.touched);
+      const entityId = summary.pageid ? String(summary.pageid) : undefined;
+      const subcats = members.filter((m) => m.type === "subcat");
+      const memberPages = members.filter((m) => m.type !== "subcat");
+
+      if (segments.length === 2) {
+        const catJson = toJsonText({
+          name: canonicalCatName,
+          pageid: summary.pageid ?? null,
+          subcategories: subcats.map((s) => stripNsPrefix(s.title, catNs)),
+          pages: memberPages.map((p) => p.title)
+        });
+        return {
+          kind: "dir",
+          mtime,
+          modeTag: "j:ro",
+          owner: summary.lastrevUser,
+          entityId,
+          jsonContent: catJson,
+          entries: [
+            { name: "pages", type: "directory", size: 0, mtime, modeTag: "d:dir" },
+            { name: "source", type: "file", size: summary.length ?? 0, mtime, modeTag: "f:ro", metadata: { extension: ".wiki" } },
+            { name: "subcategories", type: "directory", size: 0, mtime, modeTag: "d:dir" }
+          ]
+        };
+      }
+
+      const sub = segments[2];
+      if (sub === "source" && segments.length === 3) {
+        if (summary.missing) {
+          return { kind: "file", content: "", mtime, modeTag: "f:ro", metadata: { extension: ".wiki" } };
+        }
+        const rev = await this.getLatestRevisionCached(fullCatTitle, signal);
+        return {
+          kind: "file",
+          content: ensureTrailingNewline(rev?.content ?? ""),
+          mtime: parseDate(rev?.timestamp ?? summary.touched),
+          modeTag: "f:ro",
+          owner: rev?.user ?? summary.lastrevUser,
+          entityId,
+          metadata: { extension: ".wiki" }
+        };
+      }
+
+      if (sub === "subcategories") {
+        const syms = subcats.map((s) => {
+          const bare = stripNsPrefix(s.title, catNs);
+          return {
+            name: encodeTitleSegment(bare),
+            type: "symlink" as const,
+            target: `/categories/${encodeTitleSegment(bare)}`,
+            mtime: parseDate(s.timestamp),
+            modeTag: "l:lnk",
+            entityId: String(s.pageid)
+          };
+        });
+        if (segments.length === 3) {
+          return { kind: "dir", mtime, modeTag: "d:dir", unbounded: true, entries: syms };
+        }
+        const match = syms.find((e) => e.name === segments[3]);
+        if (!match) throw VFSError.enoent(norm);
+        if (segments.length === 4 && !followFinalSymlink) {
+          return { kind: "symlink", target: match.target, mtime: match.mtime, modeTag: "l:lnk", entityId: match.entityId };
+        }
+        const rest = segments.slice(4);
+        return this.resolveNode(
+          rest.length > 0 ? joinPath(match.target, ...rest) : match.target,
+          followFinalSymlink,
+          signal,
+          depth + 1
+        );
+      }
+
+      if (sub === "pages") {
+        const syms = memberPages.map((m) => ({
+          name: encodeTitleSegment(m.title),
+          type: "symlink" as const,
+          target: this.formatPageVfsPath(m.ns, m.title, siteInfo),
+          mtime: parseDate(m.timestamp),
+          modeTag: "l:lnk",
+          entityId: String(m.pageid)
+        }));
+        if (segments.length === 3) {
+          return { kind: "dir", mtime, modeTag: "d:dir", unbounded: true, entries: syms };
+        }
+        const match = syms.find((e) => e.name === segments[3]);
+        if (!match) throw VFSError.enoent(norm);
+        if (segments.length === 4 && !followFinalSymlink) {
+          return { kind: "symlink", target: match.target, mtime: match.mtime, modeTag: "l:lnk", entityId: match.entityId };
+        }
+        const rest = segments.slice(4);
+        return this.resolveNode(
+          rest.length > 0 ? joinPath(match.target, ...rest) : match.target,
+          followFinalSymlink,
+          signal,
+          depth + 1
+        );
+      }
+
+      throw VFSError.enoent(norm);
+    }
+
+    if (segments[0] === "namespaces") {
+      const siteInfo = await this.client.getSiteInfo(signal);
+      if (segments.length === 1) {
+        const entries = Object.values(siteInfo.namespaces)
+          .filter((ns) => ns.id > 0 && ns.id !== 14 && ns.name)
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((ns) => ({
+            name: encodeTitleSegment(ns.name),
+            type: "directory" as const,
+            size: 0,
+            mtime: new Date(0),
+            modeTag: "d:dir",
+            metadata: { ns: ns.id }
+          }));
+        return { kind: "dir", mtime: new Date(0), modeTag: "d:dir", unbounded: true, entries };
+      }
+
+      const nsInfo = this.resolveNamespaceBySegment(segments[1], siteInfo);
+      if (!nsInfo) throw VFSError.enoent(norm);
+
+      if (segments.length === 2) {
+        const visited = this.visitedNamespacePages.get(nsInfo.id);
+        const entries: VFSDirEntry[] = visited
+          ? Array.from(visited.values()).map((p) => ({
+              name: encodeTitleSegment(stripNsPrefix(p.title, nsInfo.name)),
+              type: "directory" as const,
+              size: p.length ?? 0,
+              mtime: parseDate(p.touched),
+              modeTag: "j:ro",
+              owner: p.lastrevUser,
+              entityId: p.pageid ? String(p.pageid) : undefined,
+              metadata: this.buildPageNodeMetadata(p)
+            }))
+          : [];
+        return { kind: "dir", mtime: new Date(0), modeTag: "d:dir", unbounded: true, entries };
+      }
+
+      const { rawTitle, attrSegments } = splitPageAndAttrSegments(segments.slice(2));
+      const fullTitle = `${nsInfo.name}:${rawTitle}`;
+      const resolved = await this.resolvePageNode(
+        fullTitle,
+        attrSegments,
+        norm,
+        followFinalSymlink,
+        signal,
+        depth
+      );
+      if (resolved.kind === "symlink" && followFinalSymlink) {
+        const targetAbs = resolved.target.startsWith("/")
+          ? normalizePath(resolved.target)
+          : joinPath(dirname(norm), resolved.target);
+        return this.resolveNode(targetAbs, true, signal, depth + 1);
+      }
+      return resolved;
+    }
+
+    if (segments[0] === "search") {
+      if (segments.length === 1) {
+        return {
+          kind: "dir",
+          mtime: new Date(0),
+          modeTag: "d:dir",
+          unbounded: true,
+          entries: [
+            { name: "by-id", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
+            { name: "prefix", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
+            { name: "query", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
+            { name: "recent", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" }
+          ]
+        };
+      }
+
+      const siteInfo = await this.client.getSiteInfo(signal);
+      const lane = segments[1];
+
+      if (lane === "recent") {
+        let changes = this.getCached(this.recentChangesCache);
+        if (!changes) {
+          changes = await this.client.getRecentChanges({ signal });
+          this.recentChangesCache = this.makeTimed(changes);
+        }
+        const seen = new Set<string>();
+        const syms: VFSDirEntry[] = [];
+        for (const rc of changes) {
+          if (seen.has(rc.title)) continue;
+          seen.add(rc.title);
+          syms.push({
+            name: encodeTitleSegment(rc.title),
+            type: "symlink",
+            target: this.formatPageVfsPath(rc.ns, rc.title, siteInfo),
+            mtime: parseDate(rc.timestamp),
+            modeTag: "l:lnk",
+            owner: rc.user,
+            entityId: String(rc.pageid)
+          });
+        }
+        if (segments.length === 2) {
+          return { kind: "dir", mtime: new Date(0), modeTag: "d:dir", unbounded: true, entries: syms };
+        }
+        const match = syms.find((e) => e.name === segments[2]);
+        if (!match) throw VFSError.enoent(norm);
+        if (segments.length === 3 && !followFinalSymlink) {
+          return { kind: "symlink", target: match.target!, mtime: match.mtime, modeTag: "l:lnk", owner: match.owner, entityId: match.entityId };
+        }
+        const rest = segments.slice(3);
+        return this.resolveNode(
+          rest.length > 0 ? joinPath(match.target!, ...rest) : match.target!,
+          followFinalSymlink,
+          signal,
+          depth + 1
+        );
+      }
+
+      if (lane === "query" || lane === "prefix") {
+        const isPrefix = lane === "prefix";
+        const visitedSet = isPrefix ? this.visitedPrefixes : this.visitedSearchQueries;
+        if (segments.length === 2) {
+          return {
+            kind: "dir",
+            mtime: new Date(0),
+            modeTag: "d:dir",
+            unbounded: true,
+            entries: Array.from(visitedSet).map((q) => ({
+              name: encodeTitleSegment(q),
+              type: "directory" as const,
+              size: 0,
+              mtime: new Date(0),
+              modeTag: "d:dir"
+            }))
+          };
+        }
+        const qText = decodeTitleSegment(segments[2]);
+        visitedSet.add(qText);
+        const cacheMap = isPrefix ? this.prefixQueryCache : this.searchQueryCache;
+        let hits = this.getCached(cacheMap.get(qText));
+        if (!hits) {
+          hits = isPrefix
+            ? await this.client.prefixSearch(qText, { signal })
+            : await this.client.searchPages(qText, { signal });
+          cacheMap.set(qText, this.makeTimed(hits));
+        }
+        const syms = hits.map((h) => ({
+          name: encodeTitleSegment(h.title),
+          type: "symlink" as const,
+          target: this.formatPageVfsPath(h.ns, h.title, siteInfo),
+          mtime: parseDate(h.timestamp),
+          modeTag: "l:lnk",
+          entityId: h.pageid ? String(h.pageid) : undefined,
+          metadata: h.snippet ? { snippet: h.snippet, wordcount: h.wordcount } : undefined
+        }));
+        if (segments.length === 3) {
+          return { kind: "dir", mtime: new Date(0), modeTag: "d:dir", unbounded: true, entries: syms };
+        }
+        const match = syms.find((e) => e.name === segments[3]);
+        if (!match) throw VFSError.enoent(norm);
+        if (segments.length === 4 && !followFinalSymlink) {
+          return { kind: "symlink", target: match.target, mtime: match.mtime, modeTag: "l:lnk", entityId: match.entityId };
+        }
+        const rest = segments.slice(4);
+        return this.resolveNode(
+          rest.length > 0 ? joinPath(match.target, ...rest) : match.target,
+          followFinalSymlink,
+          signal,
+          depth + 1
+        );
+      }
+
+      if (lane === "by-id") {
+        if (segments.length === 2) {
+          return {
+            kind: "dir",
+            mtime: new Date(0),
+            modeTag: "d:dir",
+            unbounded: true,
+            entries: Array.from(this.pageByIdCache.entries()).map(([id, timed]) => ({
+              name: String(id),
+              type: "symlink" as const,
+              target: this.formatPageVfsPath(timed.value.ns, timed.value.title, siteInfo),
+              mtime: parseDate(timed.value.touched),
+              modeTag: "l:lnk",
+              entityId: String(id)
+            }))
+          };
+        }
+        const pageId = Number(segments[2]);
+        if (!Number.isInteger(pageId) || pageId <= 0) {
+          throw VFSError.enoent(norm);
+        }
+        const summary = await this.getPageSummaryById(pageId, signal);
+        if (summary.missing) throw VFSError.enoent(norm);
+        const target = this.formatPageVfsPath(summary.ns, summary.title, siteInfo);
+        if (segments.length === 3 && !followFinalSymlink) {
+          return {
+            kind: "symlink",
+            target,
+            mtime: parseDate(summary.touched),
+            modeTag: "l:lnk",
+            owner: summary.lastrevUser,
+            entityId: String(pageId)
+          };
+        }
+        const rest = segments.slice(3);
+        return this.resolveNode(
+          rest.length > 0 ? joinPath(target, ...rest) : target,
+          followFinalSymlink,
+          signal,
+          depth + 1
+        );
+      }
+
+      throw VFSError.enoent(norm);
+    }
+
+    if (segments[0] === "home") {
+      if (segments.length === 1) {
+        return {
+          kind: "dir",
+          mtime: new Date(0),
+          modeTag: "d:dir",
+          unbounded: true,
+          entries: Array.from(this.visitedUsers)
+            .sort((a, b) => a.localeCompare(b))
+            .map((u) => ({
+              name: encodeTitleSegment(u),
+              type: "directory" as const,
+              size: 0,
+              mtime: new Date(0),
+              modeTag: "j:ro",
+              owner: u
+            }))
+        };
+      }
+
+      const siteInfo = await this.client.getSiteInfo(signal);
+      const userNsName = siteInfo.namespaces[2]?.name || "User";
+      const userTalkNsName = siteInfo.namespaces[3]?.name || "User talk";
+      const rawUser = decodeTitleSegment(segments[1]).replace(/_/g, " ");
+      const { user, contribs } = await this.getUserProfileCached(rawUser, signal);
+      if (user.missing && contribs.length === 0) {
+        throw VFSError.enoent(norm);
+      }
+
+      const canonicalUser = user.name || rawUser;
+      this.visitedUsers.add(canonicalUser);
+      const mtime = parseDate(user.registration);
+      const entityId = user.userid ? String(user.userid) : canonicalUser;
+      const profileJson = toJsonText({
+        userid: user.userid ?? null,
+        name: canonicalUser,
+        editcount: user.editcount ?? 0,
+        registration: user.registration ?? null,
+        groups: user.groups
+      });
+
+      if (segments.length === 2) {
+        return {
+          kind: "dir",
+          mtime,
+          modeTag: "j:ro",
+          owner: canonicalUser,
+          entityId,
+          jsonContent: profileJson,
+          entries: [
+            { name: "contributions", type: "file", size: 0, mtime, modeTag: "j:ro", owner: canonicalUser },
+            { name: "profile", type: "file", size: byteLength(profileJson), mtime, modeTag: "j:ro", owner: canonicalUser },
+            { name: "source", type: "file", size: 0, mtime, modeTag: "f:ro", owner: canonicalUser, metadata: { extension: ".wiki" } },
+            { name: "subpages", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: canonicalUser },
+            { name: "talk", type: "file", size: 0, mtime, modeTag: "f:ro", owner: canonicalUser, metadata: { extension: ".wiki" } }
+          ]
+        };
+      }
+
+      const area = segments[2];
+      if (area === "profile" && segments.length === 3) {
+        return { kind: "file", content: profileJson, mtime, modeTag: "j:ro", owner: canonicalUser, entityId };
+      }
+      if (area === "contributions" && segments.length === 3) {
+        return {
+          kind: "file",
+          content: toJsonText(contribs),
+          mtime,
+          modeTag: "j:ro",
+          owner: canonicalUser,
+          entityId
+        };
+      }
+      if ((area === "source" || area === "talk") && segments.length === 3) {
+        const targetTitle =
+          area === "source" ? `${userNsName}:${canonicalUser}` : `${userTalkNsName}:${canonicalUser}`;
+        const rev = await this.getLatestRevisionCached(targetTitle, signal);
+        return {
+          kind: "file",
+          content: ensureTrailingNewline(rev?.content ?? ""),
+          mtime: parseDate(rev?.timestamp ?? user.registration),
+          modeTag: "f:ro",
+          owner: canonicalUser,
+          entityId,
+          metadata: { extension: ".wiki" }
+        };
+      }
+      if (area === "subpages") {
+        const pages = await this.getUserSubpagesCached(canonicalUser, signal);
+        const prefix = `${userNsName}:${canonicalUser}/`;
+        const syms = pages.map((p) => {
+          const subName = p.title.startsWith(prefix)
+            ? p.title.slice(prefix.length)
+            : stripNsPrefix(p.title, userNsName);
+          const bareUserTitle = stripNsPrefix(p.title, userNsName);
+          return {
+            name: encodeTitleSegment(subName),
+            type: "symlink" as const,
+            target: `/namespaces/${encodeTitleSegment(userNsName)}/${encodeTitleSegment(bareUserTitle)}`,
+            mtime,
+            modeTag: "l:lnk",
+            owner: canonicalUser,
+            entityId: String(p.pageid)
+          };
+        });
+        if (segments.length === 3) {
+          return { kind: "dir", mtime, modeTag: "d:dir", owner: canonicalUser, unbounded: true, entries: syms };
+        }
+        const match = syms.find((e) => e.name === segments[3]);
+        if (!match) throw VFSError.enoent(norm);
+        if (segments.length === 4 && !followFinalSymlink) {
+          return { kind: "symlink", target: match.target, mtime, modeTag: "l:lnk", owner: canonicalUser, entityId: match.entityId };
+        }
+        const rest = segments.slice(4);
+        return this.resolveNode(
+          rest.length > 0 ? joinPath(match.target, ...rest) : match.target,
+          followFinalSymlink,
+          signal,
+          depth + 1
+        );
+      }
+
+      throw VFSError.enoent(norm);
+    }
+
+    throw VFSError.enoent(norm);
+  }
+
+  async completePath(
+    dirPath: string,
+    prefix: string,
+    signal?: AbortSignal
+  ): Promise<string[] | null> {
+    const cleanPrefix = decodeTitleSegment(prefix).trim();
+    if (!cleanPrefix) return null;
+    const norm = normalizePath(dirPath);
+
+    if (norm === "/pages") {
+      const hits = await this.client.prefixSearch(cleanPrefix, {
+        limit: 20,
+        namespace: 0,
+        signal
+      });
+      return hits.map((h) => `${encodeTitleSegment(h.title)}/`);
+    }
+
+    if (norm === "/categories") {
+      const siteInfo = await this.client.getSiteInfo(signal);
+      const catNs = siteInfo.namespaces[14]?.name || "Category";
+      const hits = await this.client.prefixSearch(cleanPrefix, {
+        limit: 20,
+        namespace: 14,
+        signal
+      });
+      return hits.map((h) => `${encodeTitleSegment(stripNsPrefix(h.title, catNs))}/`);
+    }
+
+    return null;
+  }
+
+  async resolveEntity(ref: string, signal?: AbortSignal): Promise<string | null> {
+    const clean = ref.trim();
+    if (!clean) return null;
+    const siteInfo = await this.client.getSiteInfo(signal);
+
+    if (/^\d+$/.test(clean)) {
+      const page = await this.getPageSummaryById(Number(clean), signal);
+      if (page.missing) return null;
+      return this.formatPageVfsPath(page.ns, page.title, siteInfo);
+    }
+
+    if (/^https?:\/\//i.test(clean)) {
+      let rawTitle: string | undefined;
+      try {
+        const u = new URL(clean);
+        const titleParam = u.searchParams.get("title")?.trim();
+        if (titleParam) {
+          rawTitle = decodeURIComponent(titleParam).replace(/_/g, " ");
+        } else {
+          const artPrefix = siteInfo.articlepath.replace(/\$1.*$/, "") || "/wiki/";
+          if (u.pathname.startsWith(artPrefix)) {
+            rawTitle = decodeURIComponent(u.pathname.slice(artPrefix.length)).replace(/_/g, " ");
+          }
+        }
+      } catch {
+        return null;
+      }
+      if (!rawTitle) return null;
+      const summary = await this.getPageSummary(rawTitle, signal);
+      if (summary.missing) return null;
+      return this.formatPageVfsPath(summary.ns, summary.title, siteInfo);
+    }
+
+    return null;
+  }
+
+  private nodeToStat(node: VirtualNode): VFSStat {
+    const mtime = node.mtime ?? new Date(0);
+    const extra = {
+      modeTag: node.modeTag,
+      owner: node.owner,
+      metric: node.metric,
+      metadata: node.metadata
+    };
+    if (node.kind === "dir") {
+      return {
+        type: "directory",
+        size: node.jsonContent !== undefined ? byteLength(node.jsonContent) : 0,
+        mtime,
+        entityId: node.entityId,
+        ...extra
+      };
+    }
+    if (node.kind === "symlink") {
+      return {
+        type: "symlink",
+        size: byteLength(node.target),
+        mtime,
+        target: node.target,
+        entityId: node.entityId,
+        ...extra
+      };
+    }
+    return {
+      type: "file",
+      size: byteLength(node.content),
+      mtime,
+      entityId: node.entityId,
+      ...extra
+    };
+  }
+
+  async stat(path: string, signal?: AbortSignal): Promise<VFSStat> {
+    const node = await this.resolveNode(path, true, signal);
+    return this.nodeToStat(node);
+  }
+
+  async lstat(path: string, signal?: AbortSignal): Promise<VFSStat> {
+    const node = await this.resolveNode(path, false, signal);
+    return this.nodeToStat(node);
+  }
+
+  async readdir(path: string, signal?: AbortSignal): Promise<VFSDirEntry[]> {
+    const node = await this.resolveNode(path, true, signal);
+    if (node.kind !== "dir") {
+      throw VFSError.enotdir(path);
+    }
+    return node.entries;
+  }
+
+  async readFile(
+    path: string,
+    encoding: VFSEncoding = "utf-8",
+    signal?: AbortSignal
+  ): Promise<string | Uint8Array> {
+    const node = await this.resolveNode(path, true, signal);
+    if (node.kind === "dir") {
+      if (node.jsonContent !== undefined) {
+        return encoding === "binary" ? textEncoder.encode(node.jsonContent) : node.jsonContent;
+      }
+      if (node.unbounded) {
+        throw VFSError.e2big(path);
+      }
+      throw VFSError.eisdir(path);
+    }
+    if (node.kind !== "file") {
+      throw VFSError.enoent(path);
+    }
+    return encoding === "binary" ? textEncoder.encode(node.content) : node.content;
+  }
+
+  async readlink(linkPath: string, signal?: AbortSignal): Promise<string> {
+    const node = await this.resolveNode(linkPath, false, signal);
+    if (node.kind !== "symlink") {
+      throw VFSError.einval(linkPath, `EINVAL: not a symbolic link, '${linkPath}'`);
+    }
+    return node.target;
+  }
+
+  async writeFile(path: string): Promise<void> {
+    throw VFSError.erofs(path);
+  }
+
+  async rename(oldPath: string): Promise<void> {
+    throw VFSError.erofs(oldPath);
+  }
+
+  async unlink(path: string): Promise<void> {
+    throw VFSError.erofs(path);
+  }
+
+  async mkdir(path: string): Promise<void> {
+    throw VFSError.erofs(path);
+  }
+
+  async rmdir(path: string): Promise<void> {
+    throw VFSError.erofs(path);
+  }
+
+  async symlink(_target: string, linkPath: string): Promise<void> {
+    throw VFSError.erofs(linkPath);
+  }
+}

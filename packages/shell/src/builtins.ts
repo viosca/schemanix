@@ -1069,7 +1069,7 @@ async function resolveNodeOrEntity(
       err instanceof VFSError &&
       err.code === "ENOENT" &&
       rawArg &&
-      !rawArg.includes("/") &&
+      (!rawArg.includes("/") || /^https?:\/\//i.test(rawArg)) &&
       typeof ctx.session.vfs.resolveEntity === "function"
     ) {
       const entityPath = await ctx.session.vfs.resolveEntity(rawArg, ctx.signal);

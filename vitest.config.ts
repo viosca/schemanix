@@ -13,6 +13,10 @@ export default defineConfig({
         find: "@schemanix/driver-aid",
         replacement: path.join(rootDir, "packages/driver-aid/src/index.ts")
       },
+      {
+        find: "@schemanix/driver-mediawiki",
+        replacement: path.join(rootDir, "packages/driver-mediawiki/src/index.ts")
+      },
       { find: "@schemanix/cli", replacement: path.join(rootDir, "packages/cli/src/index.ts") },
       {
         find: "@schemanix/web/aid",

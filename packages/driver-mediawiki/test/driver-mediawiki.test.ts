@@ -1,0 +1,923 @@
+import { describe, expect, it } from "vitest";
+import { SchemanixVFS } from "@schemanix/core";
+import { ShellSession } from "@schemanix/shell";
+import {
+  MediaWikiApiError,
+  MediaWikiClient,
+  MediaWikiDriver,
+  SCHEMANIX_MW_API_USER_AGENT,
+  SCHEMANIX_MW_USER_AGENT,
+  resolveSiteEndpointCandidates
+} from "@schemanix/driver-mediawiki";
+
+describe("@schemanix/driver-mediawiki (Milestone 1.1)", () => {
+  it("resolves Wikimedia presets, language subdomains, direct api.php URLs, and probe candidates", () => {
+    expect(resolveSiteEndpointCandidates(undefined)).toEqual({
+      directEndpoint: "https://en.wikipedia.org/w/api.php"
+    });
+    expect(resolveSiteEndpointCandidates("fr.wikipedia")).toEqual({
+      directEndpoint: "https://fr.wikipedia.org/w/api.php"
+    });
+    expect(resolveSiteEndpointCandidates("ja.wikipedia")).toEqual({
+      directEndpoint: "https://ja.wikipedia.org/w/api.php"
+    });
+    expect(resolveSiteEndpointCandidates("wiktionary")).toEqual({
+      directEndpoint: "https://en.wiktionary.org/w/api.php"
+    });
+    expect(resolveSiteEndpointCandidates("wikidata")).toEqual({
+      directEndpoint: "https://www.wikidata.org/w/api.php"
+    });
+    expect(resolveSiteEndpointCandidates("commons")).toEqual({
+      directEndpoint: "https://commons.wikimedia.org/w/api.php"
+    });
+    expect(resolveSiteEndpointCandidates("uesp")).toEqual({
+      directEndpoint: "https://en.uesp.net/w/api.php"
+    });
+    expect(resolveSiteEndpointCandidates("https://wiki.example.org/api.php?foo=bar")).toEqual({
+      directEndpoint: "https://wiki.example.org/api.php"
+    });
+    expect(resolveSiteEndpointCandidates("coppermind.net")).toEqual({
+      probeCandidates: [
+        "https://coppermind.net/w/api.php",
+        "https://coppermind.net/api.php"
+      ]
+    });
+    expect(() => resolveSiteEndpointCandidates("not-a-preset")).toThrow(
+      /Unknown MediaWiki site preset/
+    );
+  });
+
+  it("auto-probes /w/api.php -> /api.php and piggybacks getSiteInfo() without duplicate requests", async () => {
+    const calls: string[] = [];
+    const client = new MediaWikiClient({
+      site: "coppermind.net",
+      disableRateLimiting: true,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.startsWith("https://coppermind.net/w/api.php")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        return new Response(
+          JSON.stringify({
+            query: {
+              general: {
+                sitename: "The Coppermind",
+                dbname: "coppermind",
+                lang: "en",
+                base: "https://coppermind.net/wiki/Coppermind:Welcome",
+                mainpage: "Coppermind:Welcome",
+                generator: "MediaWiki 1.42.1",
+                scriptpath: "",
+                articlepath: "/wiki/$1",
+                case: "first-letter"
+              },
+              namespaces: {
+                "0": { id: 0, name: "", case: "first-letter", subpages: false, content: true },
+                "14": { id: 14, name: "Category", canonical: "Category", subpages: false, content: false },
+                "3000": { id: 3000, name: "Lore", canonical: "Lore", subpages: true, content: true }
+              },
+              namespacealiases: [{ id: 14, alias: "Cat" }]
+            }
+          }),
+          { status: 200 }
+        );
+      }
+    });
+
+    const info = await client.getSiteInfo();
+    expect(client.endpoint).toBe("https://coppermind.net/api.php");
+    expect(calls).toHaveLength(2);
+    expect(info.sitename).toBe("The Coppermind");
+    expect(info.namespaces[3000]?.name).toBe("Lore");
+    expect(info.namespaceByName["cat"]).toBe(14);
+
+    // Cached siteinfo makes zero additional requests
+    const cached = await client.getSiteInfo();
+    expect(cached).toBe(info);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("sends Node User-Agent vs browser Api-User-Agent + CORS origin=*, surfaces API errors, and honors AbortSignal", async () => {
+    let nodeHeaders: Headers | null = null;
+    let nodeUrl = "";
+    const nodeClient = new MediaWikiClient({
+      site: "wikipedia",
+      isBrowser: false,
+      disableRateLimiting: true,
+      fetchImpl: async (input, init) => {
+        nodeUrl = String(input);
+        nodeHeaders = new Headers(init?.headers);
+        return new Response(
+          JSON.stringify({ error: { code: "maxlag", info: "Waiting for replica lag" } }),
+          { status: 200 }
+        );
+      }
+    });
+
+    await expect(nodeClient.request({ action: "query" })).rejects.toMatchObject({
+      name: "MediaWikiApiError",
+      code: "maxlag"
+    } satisfies Partial<MediaWikiApiError>);
+    expect(nodeHeaders!.get("user-agent")).toBe(SCHEMANIX_MW_USER_AGENT);
+    expect(nodeUrl).not.toContain("origin=");
+
+    let crossOriginUrl = "";
+    let crossOriginHeaders: Headers | null = null;
+    const browserCrossClient = new MediaWikiClient({
+      site: "wikidata",
+      isBrowser: true,
+      browserOrigin: "https://en.wikipedia.org",
+      disableRateLimiting: true,
+      fetchImpl: async (input, init) => {
+        crossOriginUrl = String(input);
+        crossOriginHeaders = new Headers(init?.headers);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+    });
+
+    await browserCrossClient.request({ action: "query" });
+    expect(crossOriginUrl).toContain("origin=*");
+    expect(crossOriginHeaders!.get("user-agent")).toBeNull();
+    expect(crossOriginHeaders!.get("api-user-agent")).toBe(SCHEMANIX_MW_API_USER_AGENT);
+
+    let sameOriginUrl = "";
+    const browserSameClient = new MediaWikiClient({
+      site: "wikipedia",
+      isBrowser: true,
+      browserOrigin: "https://en.wikipedia.org",
+      disableRateLimiting: true,
+      fetchImpl: async (input) => {
+        sameOriginUrl = String(input);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+    });
+    await browserSameClient.request({ action: "query" });
+    expect(sameOriginUrl).not.toContain("origin=");
+
+    const ac = new AbortController();
+    ac.abort();
+    await expect(nodeClient.request({ action: "query" }, { signal: ac.signal })).rejects.toMatchObject({
+      code: "ABORTED"
+    });
+  });
+
+  it("batches getPagesByTitle (50 per request) and getPagesById with clean metadata", async () => {
+    const titleBatches: string[] = [];
+    const client = new MediaWikiClient({
+      site: "wikipedia",
+      disableRateLimiting: true,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        const titlesParam = u.searchParams.get("titles");
+        const pageidsParam = u.searchParams.get("pageids");
+        if (titlesParam) {
+          const list = titlesParam.split("|");
+          titleBatches.push(String(list.length));
+          return new Response(
+            JSON.stringify({
+              query: {
+                normalized: [{ from: "Alan_Turing", to: "Alan Turing" }],
+                pages: list.map((t, idx) =>
+                  t === "MissingPage"
+                    ? { ns: 0, title: "MissingPage", missing: true }
+                    : {
+                        pageid: 1000 + idx,
+                        ns: 0,
+                        title: t === "Alan_Turing" ? "Alan Turing" : t,
+                        redirect: t === "AI",
+                        length: 54321,
+                        touched: "2026-11-01T12:00:00Z",
+                        lastrevid: 999000 + idx,
+                        extract: t === "Alan_Turing" ? "English mathematician." : undefined,
+                        description: "Computer scientist",
+                        pageprops: t === "Alan_Turing" ? { wikibase_item: "Q7251" } : undefined,
+                        categories: [{ ns: 14, title: "Category:Cryptographers" }],
+                        protection: [{ type: "edit", level: "autoconfirmed" }]
+                      }
+                )
+              }
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            query: {
+              pages: (pageidsParam ?? "").split("|").map((id) => ({
+                pageid: Number(id),
+                ns: 0,
+                title: `Page ${id}`,
+                lastrevid: 42
+              }))
+            }
+          }),
+          { status: 200 }
+        );
+      }
+    });
+
+    const titles = [
+      "Alan_Turing",
+      "AI",
+      "MissingPage",
+      ...Array.from({ length: 62 }, (_, i) => `Topic_${i + 1}`)
+    ];
+    const res = await client.getPagesByTitle(titles);
+    expect(titleBatches).toEqual(["50", "15"]);
+    expect(res.pages).toHaveLength(65);
+    expect(res.normalizedMap["Alan_Turing"]).toBe("Alan Turing");
+    expect(res.pages[0]).toMatchObject({
+      pageid: 1000,
+      title: "Alan Turing",
+      wikibaseItem: "Q7251",
+      extract: "English mathematician.",
+      categories: ["Cryptographers"],
+      protection: [{ type: "edit", level: "autoconfirmed" }]
+    });
+    expect(res.pages[1].redirect).toBe(true);
+    expect(res.pages[2].missing).toBe(true);
+
+    const byId = await client.getPagesById([1208]);
+    expect(byId.pages).toHaveLength(1);
+    expect(byId.pages[0]).toMatchObject({ pageid: 1208, title: "Page 1208" });
+
+    expect(await client.getPagesByTitle([])).toEqual({
+      pages: [],
+      normalizedMap: {},
+      redirectMap: {}
+    });
+  });
+
+  it("exposes /site, /pages, sections/, revisions/, #REDIRECT symlinks, slash titles, and TextExtracts fallback", async () => {
+    const apiLog: string[] = [];
+
+    const pagesDb: Record<
+      string,
+      {
+        pageid: number;
+        ns: number;
+        title: string;
+        redirect?: boolean;
+        redirectTo?: string;
+        length: number;
+        touched: string;
+        lastrevid: number;
+        extract?: string;
+        source: string;
+        html: string;
+        wikibaseItem?: string;
+        categories: string[];
+        sections: Array<{ index: number; line: string; anchor: string; number: string; level: number; wikitext: string }>;
+        links: Array<{ ns: number; title: string; exists: boolean }>;
+        templates: Array<{ ns: number; title: string; exists: boolean }>;
+        revisions: Array<{ revid: number; parentid: number; user: string; timestamp: string; size: number; comment: string; content: string }>;
+      }
+    > = {
+      "Alan Turing": {
+        pageid: 1208,
+        ns: 0,
+        title: "Alan Turing",
+        length: 1234,
+        touched: "2026-11-20T10:00:00Z",
+        lastrevid: 1258491022,
+        extract: "Alan Mathison Turing was an English mathematician and computer scientist.",
+        source: "'''Alan Turing''' was a pioneer.\n== Early life and education ==\nBorn in Maida Vale.\n== Cryptanalysis ==\nWorked at Bletchley Park.\n",
+        html: "<p><b>Alan Turing</b> was a pioneer.</p>",
+        wikibaseItem: "Q7251",
+        categories: ["British mathematicians", "Cryptographers"],
+        sections: [
+          {
+            index: 1,
+            line: "Early life and education",
+            anchor: "Early_life_and_education",
+            number: "1",
+            level: 2,
+            wikitext: "== Early life and education ==\nBorn in Maida Vale."
+          },
+          {
+            index: 2,
+            line: "Cryptanalysis",
+            anchor: "Cryptanalysis",
+            number: "2",
+            level: 2,
+            wikitext: "== Cryptanalysis ==\nWorked at Bletchley Park."
+          }
+        ],
+        links: [{ ns: 0, title: "Bletchley Park", exists: true }],
+        templates: [{ ns: 10, title: "Template:Infobox scientist", exists: true }],
+        revisions: [
+          {
+            revid: 1258491022,
+            parentid: 1258491000,
+            user: "HistoryEditor",
+            timestamp: "2026-11-20T10:00:00Z",
+            size: 1234,
+            comment: "Copyedit",
+            content: "'''Alan Turing''' was a pioneer.\n== Early life and education ==\nBorn in Maida Vale.\n"
+          }
+        ]
+      },
+      AI: {
+        pageid: 99,
+        ns: 0,
+        title: "AI",
+        redirect: true,
+        redirectTo: "Artificial intelligence",
+        length: 36,
+        touched: "2026-10-01T00:00:00Z",
+        lastrevid: 500,
+        source: "#REDIRECT [[Artificial intelligence]]",
+        html: "",
+        categories: [],
+        sections: [],
+        links: [],
+        templates: [],
+        revisions: []
+      },
+      "Artificial intelligence": {
+        pageid: 100,
+        ns: 0,
+        title: "Artificial intelligence",
+        length: 500,
+        touched: "2026-11-15T00:00:00Z",
+        lastrevid: 600,
+        extract: "Intelligence demonstrated by machines.",
+        source: "'''Artificial intelligence''' is machine intelligence.",
+        html: "<p>Artificial intelligence</p>",
+        categories: ["Cybernetics"],
+        sections: [],
+        links: [],
+        templates: [],
+        revisions: []
+      },
+      "TCP/IP": {
+        pageid: 301,
+        ns: 0,
+        title: "TCP/IP",
+        length: 400,
+        touched: "2026-11-10T00:00:00Z",
+        lastrevid: 701,
+        extract: "The Internet protocol suite.",
+        source: "'''TCP/IP''' is the Internet protocol suite.",
+        html: "<p>TCP/IP</p>",
+        categories: ["Internet protocols"],
+        sections: [],
+        links: [],
+        templates: [],
+        revisions: []
+      },
+      "OS/2": {
+        pageid: 302,
+        ns: 0,
+        title: "OS/2",
+        length: 350,
+        touched: "2026-11-11T00:00:00Z",
+        lastrevid: 702,
+        // Intentionally omit `extract` to exercise TextExtracts-absent Wikitext stripping fallback!
+        source:
+          "{{Infobox OS|name=OS/2}}\n<!-- lead comment -->'''OS/2''' is a [[computer operating system|operating system]] created by [[IBM]].<ref>IBM 1987</ref>\n[[Category:Operating systems]]\n== History ==\nReleased in 1987.\n",
+        html: "<p>OS/2</p>",
+        categories: ["Operating systems"],
+        sections: [],
+        links: [],
+        templates: [],
+        revisions: []
+      }
+    };
+
+    const client = new MediaWikiClient({
+      endpoint: "https://mock.wiki/w/api.php",
+      disableRateLimiting: true,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        const action = u.searchParams.get("action");
+        const meta = u.searchParams.get("meta");
+        const prop = u.searchParams.get("prop");
+        const list = u.searchParams.get("list");
+        apiLog.push(`${action}:${meta ?? prop ?? list ?? ""}`);
+
+        if (meta === "siteinfo") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                general: {
+                  sitename: "MockWiki",
+                  dbname: "mockwiki",
+                  lang: "en",
+                  base: "https://mock.wiki/wiki/Main_Page",
+                  mainpage: "Main Page",
+                  generator: "MediaWiki 1.43.0",
+                  scriptpath: "/w",
+                  articlepath: "/wiki/$1",
+                  case: "first-letter"
+                },
+                namespaces: {
+                  "0": { id: 0, name: "", content: true, subpages: false },
+                  "1": { id: 1, name: "Talk", canonical: "Talk", content: false, subpages: true },
+                  "14": { id: 14, name: "Category", canonical: "Category", content: false, subpages: false }
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (list === "random") {
+          return new Response(
+            JSON.stringify({
+              query: { random: [{ id: 1208, ns: 0, title: "Alan Turing" }] }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (action === "query" && u.searchParams.has("revids")) {
+          const revid = Number(u.searchParams.get("revids"));
+          for (const p of Object.values(pagesDb)) {
+            const rev = p.revisions.find((r) => r.revid === revid);
+            if (rev) {
+              return new Response(
+                JSON.stringify({
+                  query: {
+                    pages: [{ pageid: p.pageid, ns: p.ns, title: p.title, revisions: [rev] }]
+                  }
+                }),
+                { status: 200 }
+              );
+            }
+          }
+          return new Response(
+            JSON.stringify({ query: { badrevids: { [revid]: { revid } } } }),
+            { status: 200 }
+          );
+        }
+
+        if (action === "query" && u.searchParams.has("titles")) {
+          const title = u.searchParams.get("titles")!;
+          const redirects = u.searchParams.get("redirects") === "1";
+          let rec = pagesDb[title];
+          if (rec && redirects && rec.redirect && rec.redirectTo) {
+            const targetRec = pagesDb[rec.redirectTo];
+            return new Response(
+              JSON.stringify({
+                query: {
+                  redirects: [{ from: title, to: rec.redirectTo }],
+                  pages: [targetRec ?? { ns: 0, title: rec.redirectTo, missing: true }]
+                }
+              }),
+              { status: 200 }
+            );
+          }
+          if (!rec) {
+            return new Response(
+              JSON.stringify({ query: { pages: [{ ns: 0, title, missing: true }] } }),
+              { status: 200 }
+            );
+          }
+          if (prop === "revisions") {
+            const rvprop = u.searchParams.get("rvprop") ?? "";
+            const revs = rvprop.includes("content")
+              ? rec.revisions.length > 0
+                ? rec.revisions
+                : [{ revid: rec.lastrevid, content: rec.source, timestamp: rec.touched }]
+              : rec.revisions;
+            return new Response(
+              JSON.stringify({
+                query: {
+                  pages: [{ pageid: rec.pageid, ns: rec.ns, title: rec.title, revisions: revs }]
+                }
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              query: {
+                pages: [
+                  {
+                    pageid: rec.pageid,
+                    ns: rec.ns,
+                    title: rec.title,
+                    redirect: rec.redirect,
+                    length: rec.length,
+                    touched: rec.touched,
+                    lastrevid: rec.lastrevid,
+                    extract: rec.extract,
+                    pageprops: rec.wikibaseItem ? { wikibase_item: rec.wikibaseItem } : undefined,
+                    categories: rec.categories.map((c) => ({ ns: 14, title: `Category:${c}` }))
+                  }
+                ]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (action === "parse") {
+          const title = u.searchParams.get("page")!;
+          const rec = pagesDb[title];
+          if (!rec) {
+            return new Response(JSON.stringify({ error: { code: "missingtitle", info: "No page" } }), { status: 200 });
+          }
+          if (prop === "wikitext") {
+            const secIdx = Number(u.searchParams.get("section"));
+            const wt =
+              secIdx === 0
+                ? rec.source.split(/^==/m)[0]
+                : rec.sections.find((s) => s.index === secIdx)?.wikitext ?? "";
+            return new Response(JSON.stringify({ parse: { wikitext: wt } }), { status: 200 });
+          }
+          if (prop === "text") {
+            return new Response(JSON.stringify({ parse: { text: rec.html } }), { status: 200 });
+          }
+          return new Response(
+            JSON.stringify({
+              parse: {
+                pageid: rec.pageid,
+                title: rec.title,
+                revid: rec.lastrevid,
+                sections: rec.sections.map((s) => ({
+                  index: String(s.index),
+                  line: s.line,
+                  anchor: s.anchor,
+                  number: s.number,
+                  level: String(s.level)
+                })),
+                links: rec.links,
+                templates: rec.templates
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+
+    const driver = new MediaWikiDriver({ client, activePage: "Alan Turing" });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+    const session = new ShellSession({ vfs, color: false });
+
+    // 1. / and /site (traversable JSON)
+    const rootList = (await session.execute("ls -1 /")).stdout;
+    expect(rootList).toContain("pages");
+    expect(rootList).toContain("site");
+    expect((await session.execute("json -r .sitename /site")).stdout.trim()).toBe("MockWiki");
+    expect((await session.execute("cat /site/lang")).stdout.trim()).toBe("en");
+
+    // 2. /pages E2BIG on cat, active symlink, random/
+    await expect(vfs.readFile("/pages")).rejects.toMatchObject({ code: "E2BIG" });
+    expect(await vfs.readlink("/pages/active")).toBe("/pages/Alan Turing");
+    expect((await session.execute("ls -1N /pages/random")).stdout.trim()).toBe("Alan Turing");
+
+    // 3. /pages/Alan Turing container & shallow ls (does NOT fetch parse/revisions)
+    const callsBeforeLs = apiLog.length;
+    const pageLs = await session.execute('ls -1 "/pages/Alan Turing"');
+    expect(pageLs.exitCode).toBe(0);
+    expect(pageLs.stdout).toContain("summary");
+    expect(pageLs.stdout).toContain("sections");
+    expect(pageLs.stdout).toContain("revisions");
+    expect(pageLs.stdout).toContain("talk");
+    expect(apiLog.slice(callsBeforeLs).some((c) => c.startsWith("parse:"))).toBe(false);
+
+    expect((await session.execute('cat "/pages/Alan Turing/summary"')).stdout.trim()).toBe(
+      "Alan Mathison Turing was an English mathematician and computer scientist."
+    );
+    expect(await vfs.stat("/pages/Alan Turing/summary")).toMatchObject({
+      metadata: { extension: ".md" }
+    });
+    expect(await vfs.readlink("/pages/Alan Turing/talk")).toBe("/namespaces/Talk/Alan Turing");
+    expect((await session.execute('cat "/pages/Alan Turing/links/0/title"')).stdout.trim()).toBe(
+      "Bletchley Park"
+    );
+
+    // 4. sections/ lazy fetch
+    const secLs = await session.execute('ls -1N "/pages/Alan Turing/sections"');
+    expect(secLs.stdout).toBe("00 Lead\n01 Early life and education\n02 Cryptanalysis\n");
+    const sec2 = await session.execute('cat "/pages/Alan Turing/sections/02 Cryptanalysis"');
+    expect(sec2.stdout).toContain("Worked at Bletchley Park.");
+
+    // 5. revisions/ metadata & immutable snapshot cache
+    const revList = await session.execute('ls -1 "/pages/Alan Turing/revisions"');
+    expect(revList.stdout.trim()).toBe("1258491022");
+    const callsBeforeRev = apiLog.length;
+    const rev1 = await vfs.readFile("/pages/Alan Turing/revisions/1258491022");
+    expect(rev1).toContain("Born in Maida Vale.");
+    const rev2 = await vfs.readFile("/pages/Alan Turing/revisions/1258491022");
+    expect(rev2).toBe(rev1);
+    expect(apiLog.length).toBe(callsBeforeRev + 1);
+
+    // 6. #REDIRECT POSIX symlink
+    const aiLstat = await vfs.lstat("/pages/AI");
+    expect(aiLstat.type).toBe("symlink");
+    expect(await vfs.readlink("/pages/AI")).toBe("/pages/Artificial intelligence");
+    expect((await session.execute("cat /pages/AI/summary")).stdout.trim()).toBe(
+      "Intelligence demonstrated by machines."
+    );
+
+    // 7. Slash titles (TCP/IP and OS/2 where OS does not exist) + TextExtracts fallback
+    expect((await session.execute("cat /pages/TCP/IP/summary")).stdout.trim()).toBe(
+      "The Internet protocol suite."
+    );
+    expect((await session.execute("cat '/pages/TCP∕IP/summary'")).stdout.trim()).toBe(
+      "The Internet protocol suite."
+    );
+    const os2Summary = await session.execute("cat /pages/OS/2/summary");
+    expect(os2Summary.exitCode).toBe(0);
+    expect(os2Summary.stdout.trim()).toBe("OS/2 is a operating system created by IBM.");
+    expect(os2Summary.stdout).not.toContain("Infobox");
+    expect(os2Summary.stdout).not.toContain("History");
+
+    const pagesListing = await session.execute("ls -1 /pages");
+    expect(pagesListing.stdout).toContain("TCP∕IP");
+    expect(pagesListing.stdout).toContain("OS∕2");
+
+    // 8. POSIX error codes (ENOENT, EROFS)
+    await expect(vfs.stat("/pages/DoesNotExist")).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(vfs.stat("/pages/Alan Turing/sections/99 Nope")).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(vfs.writeFile("/pages/Alan Turing/source", "x")).rejects.toMatchObject({ code: "EROFS" });
+    await expect(vfs.unlink("/pages/Alan Turing/source")).rejects.toMatchObject({ code: "EROFS" });
+    await expect(vfs.mkdir("/pages/NewDir")).rejects.toMatchObject({ code: "EROFS" });
+  });
+
+  it("supports /categories, /namespaces, /search, completePath(), entity resolvers, and /home/<contributor>", async () => {
+    const client = new MediaWikiClient({
+      endpoint: "https://mock.wiki/w/api.php",
+      disableRateLimiting: true,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        const action = u.searchParams.get("action");
+        const meta = u.searchParams.get("meta");
+        const list = u.searchParams.get("list");
+        const prop = u.searchParams.get("prop");
+
+        if (meta === "siteinfo") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                general: {
+                  sitename: "MockWiki",
+                  dbname: "mockwiki",
+                  lang: "en",
+                  articlepath: "/wiki/$1"
+                },
+                namespaces: {
+                  "0": { id: 0, name: "", content: true, subpages: false },
+                  "1": { id: 1, name: "Talk", canonical: "Talk", content: false, subpages: true },
+                  "2": { id: 2, name: "User", canonical: "User", content: false, subpages: true },
+                  "3": { id: 3, name: "User talk", canonical: "User talk", content: false, subpages: true },
+                  "14": { id: 14, name: "Category", canonical: "Category", content: false, subpages: false },
+                  "3000": { id: 3000, name: "Lore", canonical: "Lore", content: true, subpages: true }
+                }
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (list === "categorymembers") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                categorymembers: [
+                  { pageid: 9001, ns: 14, title: "Category:Computer scientists", type: "subcat" },
+                  { pageid: 1208, ns: 0, title: "Alan Turing", type: "page" }
+                ]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (list === "search") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                search: [
+                  {
+                    pageid: 1208,
+                    ns: 0,
+                    title: "Alan Turing",
+                    wordcount: 5000,
+                    snippet: "<b>Alan</b> Turing was an English mathematician"
+                  }
+                ]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (list === "prefixsearch") {
+          const ns = Number(u.searchParams.get("psnamespace") ?? "0");
+          const pfx = u.searchParams.get("pssearch") ?? "";
+          if (ns === 14 && pfx.startsWith("Cryp")) {
+            return new Response(
+              JSON.stringify({ query: { prefixsearch: [{ pageid: 50, ns: 14, title: "Category:Cryptographers" }] } }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              query: {
+                prefixsearch: [
+                  { pageid: 1208, ns: 0, title: "Alan Turing" },
+                  { pageid: 1209, ns: 0, title: "Alan Kay" }
+                ]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (list === "recentchanges") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                recentchanges: [
+                  { pageid: 1208, revid: 1258491022, ns: 0, title: "Alan Turing", user: "HistoryEditor" }
+                ]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (list === "users|usercontribs") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                users: [
+                  {
+                    userid: 77,
+                    name: "HistoryEditor",
+                    editcount: 420,
+                    registration: "2020-01-01T00:00:00Z",
+                    groups: ["*", "user", "autoconfirmed"]
+                  }
+                ],
+                usercontribs: [
+                  { pageid: 1208, revid: 1258491022, ns: 0, title: "Alan Turing", comment: "Copyedit" }
+                ]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (list === "allpages") {
+          return new Response(
+            JSON.stringify({
+              query: {
+                allpages: [{ pageid: 8801, ns: 2, title: "User:HistoryEditor/sandbox" }]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (action === "query" && u.searchParams.has("pageids")) {
+          const id = Number(u.searchParams.get("pageids"));
+          if (id === 1208) {
+            return new Response(
+              JSON.stringify({
+                query: {
+                  pages: [
+                    {
+                      pageid: 1208,
+                      ns: 0,
+                      title: "Alan Turing",
+                      extract: "English mathematician.",
+                      revisions: [{ revid: 1258491022, user: "HistoryEditor" }]
+                    }
+                  ]
+                }
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(JSON.stringify({ query: { pages: [{ pageid: id, missing: true }] } }), { status: 200 });
+        }
+
+        if (action === "query" && u.searchParams.has("titles")) {
+          const title = u.searchParams.get("titles")!;
+          if (prop === "revisions") {
+            const contentMap: Record<string, string> = {
+              "Category:Cryptographers": "People who study cryptography.",
+              "Talk:Alan Turing": "== Bletchley Park ==\nVerified source.",
+              "User:HistoryEditor": "I edit computer science history.",
+              "User talk:HistoryEditor": "Welcome to MockWiki!",
+              "User:HistoryEditor/sandbox": "Draft notes."
+            };
+            const wt = contentMap[title];
+            if (wt === undefined) {
+              return new Response(JSON.stringify({ query: { pages: [{ title, missing: true }] } }), { status: 200 });
+            }
+            return new Response(
+              JSON.stringify({
+                query: { pages: [{ pageid: 500, title, revisions: [{ revid: 501, user: "HistoryEditor", content: wt }] }] }
+              }),
+              { status: 200 }
+            );
+          }
+          if (title === "Alan Turing") {
+            return new Response(
+              JSON.stringify({
+                query: {
+                  pages: [
+                    {
+                      pageid: 1208,
+                      ns: 0,
+                      title: "Alan Turing",
+                      extract: "English mathematician.",
+                      revisions: [{ revid: 1258491022, user: "HistoryEditor" }]
+                    }
+                  ]
+                }
+              }),
+              { status: 200 }
+            );
+          }
+          if (title === "Category:Cryptographers") {
+            return new Response(
+              JSON.stringify({
+                query: { pages: [{ pageid: 50, ns: 14, title: "Category:Cryptographers" }] }
+              }),
+              { status: 200 }
+            );
+          }
+          if (title === "Talk:Alan Turing") {
+            return new Response(
+              JSON.stringify({
+                query: { pages: [{ pageid: 1209, ns: 1, title: "Talk:Alan Turing" }] }
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(JSON.stringify({ query: { pages: [{ title, missing: true }] } }), { status: 200 });
+        }
+
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+
+    const driver = new MediaWikiDriver({ client });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+    const session = new ShellSession({ vfs, color: false });
+
+    // 1. Root & /categories traversal
+    const rootLs = await session.execute("ls -1 /");
+    expect(rootLs.stdout).toBe("bin\ncategories\netc\nhome\nnamespaces\npages\nsearch\nsite\n");
+
+    expect((await session.execute('cat "/categories/Cryptographers/pages/Alan Turing/summary"')).stdout.trim()).toBe(
+      "English mathematician."
+    );
+    expect(await vfs.readlink("/categories/Cryptographers/subcategories/Computer scientists")).toBe(
+      "/categories/Computer scientists"
+    );
+
+    // 2. /namespaces & /pages/<Title>/talk round-trip
+    const nsLs = await session.execute("ls -1N /namespaces");
+    expect(nsLs.stdout).toContain("Talk");
+    expect(nsLs.stdout).toContain("Lore");
+    expect((await session.execute('cat "/pages/Alan Turing/talk/source"')).stdout).toContain(
+      "Verified source."
+    );
+
+    // 3. /search/{recent,query,prefix,by-id}
+    expect((await session.execute("ls -1N /search/recent")).stdout.trim()).toBe("Alan Turing");
+    expect((await session.execute("ls -1N /search/query/turing")).stdout.trim()).toBe("Alan Turing");
+    expect((await session.execute("ls -1N /search/prefix/Alan")).stdout).toBe("Alan Kay\nAlan Turing\n");
+    expect(await vfs.readlink("/search/by-id/1208")).toBe("/pages/Alan Turing");
+    expect((await session.execute("cat /search/by-id/1208/title")).stdout.trim()).toBe("Alan Turing");
+
+    // 4. Live completePath() on /pages and /categories
+    const pageComp = await session.complete("cd /pages/Alan");
+    expect(pageComp.completions).toEqual(["/pages/Alan\\ Kay/", "/pages/Alan\\ Turing/"]);
+    const catComp = await session.complete("cd /categories/Cryp");
+    expect(catComp.completions).toEqual(["/categories/Cryptographers/"]);
+
+    // 5. Entity resolvers (idof, pathof <id>, pathof <url>, ownerof, cd -o) & /home/<contributor>
+    expect((await session.execute('idof "/pages/Alan Turing"')).stdout.trim()).toBe("1208");
+    expect((await session.execute("pathof 1208")).stdout.trim()).toBe("/pages/Alan Turing");
+    expect((await session.execute("pathof https://mock.wiki/wiki/Alan_Turing")).stdout.trim()).toBe(
+      "/pages/Alan Turing"
+    );
+    expect((await session.execute('ownerof "/pages/Alan Turing"')).stdout.trim()).toBe(
+      "/home/HistoryEditor"
+    );
+
+    const cdOwner = await session.execute('cd -o "/pages/Alan Turing"');
+    expect(cdOwner.exitCode).toBe(0);
+    expect(session.cwd).toBe("/home/HistoryEditor");
+    expect((await session.execute("json -r .editcount profile")).stdout.trim()).toBe("420");
+    expect((await session.execute("cat source")).stdout.trim()).toBe("I edit computer science history.");
+    expect((await session.execute("cat talk")).stdout.trim()).toBe("Welcome to MockWiki!");
+    expect((await session.execute("ls -1 subpages")).stdout.trim()).toBe("sandbox");
+    expect((await session.execute("json -r '.[0].title' contributions")).stdout.trim()).toBe("Alan Turing");
+  });
+});

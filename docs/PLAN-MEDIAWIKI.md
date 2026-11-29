@@ -219,19 +219,19 @@ Just as `AidDriver` hard-blocks accidental `publishScenario`, `MediaWikiDriver` 
 ### Phase 1: `@schemanix/driver-mediawiki` Read-Only Core
 *Goal: Full read/navigation/search support across Wikipedia and any MediaWiki site.*
 
-- [ ] **Milestone 1.1: Package Scaffold & MediaWiki Action API Client (`packages/driver-mediawiki`)**
+- [x] **Milestone 1.1: Package Scaffold & MediaWiki Action API Client (`packages/driver-mediawiki`)**
   - Create universal ESM/TS package `@schemanix/driver-mediawiki` (zero Node-only imports; obeys Rule 4).
   - Implement `MediaWikiClient` wrapping `HttpTransport` / `fetch`:
     - Endpoint resolver (`--site wikipedia`, `<lang>.wikipedia`, `wiktionary`, `wikidata`, `uesp`, or arbitrary URL auto-probing `/w/api.php` ➔ `/api.php`).
     - Automatic `format=json&formatversion=2`, browser CORS `origin=*` when cross-origin/anonymous, and `User-Agent` / `Api-User-Agent` etiquette headers.
     - Cached `getSiteInfo()` (`general`, `namespaces`, `namespacealiases`) and batched `getPagesByTitle()` / `getPagesById()`.
-- [ ] **Milestone 1.2: `/site`, `/pages`, `sections/`, `revisions/` & Redirect Symlinks**
+- [x] **Milestone 1.2: `/site`, `/pages`, `sections/`, `revisions/` & Redirect Symlinks**
   - Implement `/` root, `/site` (`j:ro`), and `/pages` (`d:dir`, `E2BIG` on `cat`, visited LRU + `random/`).
   - Implement `/pages/<Title>` (`type: "directory"`, `modeTag: "j:ro"`, `cat` outputs canonical page JSON) with children:
     - `title`, `summary` (`ext: .md`, with lead-section strip fallback when `TextExtracts` is absent), `source` (`ext: .wiki`), `html` (`ext: .html`), `links` (`j:ro`), `templates` (`j:ro`), `categories/` (symlinks), `sections/` (`00 Lead`, `01 ...`), `revisions/` (`<revid>` snapshots), and `talk` symlink.
   - Implement `#REDIRECT` detection ➔ POSIX symlinks (`lstat` / `readlink` / transparent `stat` & `cd`).
   - Handle `/` in titles (`U+2215` `∕` in `readdir` + multi-segment slash fallback in path resolver).
-- [ ] **Milestone 1.3: `/categories`, `/namespaces`, `/search` & Entity Resolvers**
+- [x] **Milestone 1.3: `/categories`, `/namespaces`, `/search` & Entity Resolvers**
   - Implement `/categories/<Name>/{source,subcategories,pages}` with symlink projections.
   - Implement `/namespaces/<Namespace>/<Title>` dynamically driven by `siteinfo.namespaces`.
   - Implement `/search/{recent,query,prefix,by-id}` and optional `completePath()` live prefix completion on `/pages/` and `/categories/`.

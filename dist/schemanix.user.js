@@ -10955,6 +10955,9 @@ WARNING: This link could potentially be dangerous`)) {
             const leafMount = this.matchMount(norm);
             return { virtualPath: norm, mount: leafMount ?? mount };
           }
+          if (!isLast && err instanceof VFSError && err.code === "ENOENT" && this.matchMount(norm)?.driver === mount.driver) {
+            continue;
+          }
           if (isLast && allowMissingLeaf && err instanceof VFSError && err.code === "ENOENT") {
             return { virtualPath: current, mount };
           }
@@ -11273,7 +11276,7 @@ WARNING: This link could potentially be dangerous`)) {
     }
     async resolveEntity(id, signal) {
       const cleanId = id.trim();
-      if (!cleanId || cleanId.includes("/")) return null;
+      if (!cleanId || cleanId.includes("/") && !/^https?:\/\//i.test(cleanId)) return null;
       for (const m of this.mounts) {
         if (typeof m.driver.resolveEntity !== "function") continue;
         const res = await this.runMutation(
@@ -28026,7 +28029,7 @@ WARNING: This link could potentially be dangerous`)) {
       }
       return { path: real, canonicalPath: canonical, stat: st };
     } catch (err) {
-      if (err instanceof VFSError && err.code === "ENOENT" && rawArg && !rawArg.includes("/") && typeof ctx.session.vfs.resolveEntity === "function") {
+      if (err instanceof VFSError && err.code === "ENOENT" && rawArg && (!rawArg.includes("/") || /^https?:\/\//i.test(rawArg)) && typeof ctx.session.vfs.resolveEntity === "function") {
         const entityPath = await ctx.session.vfs.resolveEntity(rawArg, ctx.signal);
         if (entityPath) {
           const st = await ctx.session.vfs.stat(entityPath, ctx.signal);
