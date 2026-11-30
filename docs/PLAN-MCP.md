@@ -98,7 +98,7 @@ Rather than wrapping individual GraphQL queries or REST endpoints into dozens of
 ### Phase 1: Package Scaffold, Guardrails & Core MCP Tools (`snx_exec`, `snx_sites`)
 *Goal: Safe, stateful multi-site MCP server core verified end-to-end over `InMemoryTransport`.*
 
-- [ ] **Milestone 1.1: Workspace Scaffold, `InMemoryLocalFsDriver` & `ReadOnlyDriverWrapper`**
+- [x] **Milestone 1.1: Workspace Scaffold, `InMemoryLocalFsDriver` & `ReadOnlyDriverWrapper`**
   - Create `packages/mcp` (`@schemanix/mcp`), wire root `package.json`, `tsconfig.json`, and `vitest.config.ts`.
   - Implement quota-bounded `InMemoryLocalFsDriver` (matching `BrowserLocalFsDriver` / `NodeLocalFsDriver` `.json` `j:rw` semantics) and `ReadOnlyDriverWrapper`.
 - [ ] **Milestone 1.2: `McpSessionPool` & Privilege-Locked Driver Factory**

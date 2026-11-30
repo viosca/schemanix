@@ -18,6 +18,7 @@ export default defineConfig({
         replacement: path.join(rootDir, "packages/driver-mediawiki/src/index.ts")
       },
       { find: "@schemanix/cli", replacement: path.join(rootDir, "packages/cli/src/index.ts") },
+      { find: "@schemanix/mcp", replacement: path.join(rootDir, "packages/mcp/src/index.ts") },
       {
         find: "@schemanix/web/aid",
         replacement: path.join(rootDir, "packages/web/src/aid-bridge.ts")

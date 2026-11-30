@@ -12,10 +12,10 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "build": "npm run build -w @schemanix/core && npm run build -w @schemanix/shell && npm run build -w @schemanix/driver-aid && npm run build -w @schemanix/driver-mediawiki && npm run build -w @schemanix/cli && npm run build -w @schemanix/web",
+    "build": "npm run build -w @schemanix/core && npm run build -w @schemanix/shell && npm run build -w @schemanix/driver-aid && npm run build -w @schemanix/driver-mediawiki && npm run build -w @schemanix/cli && npm run build -w @schemanix/mcp && npm run build -w @schemanix/web",
     "typecheck": "tsc -b --force",
     "test": "vitest run",
-    "clean": "node -e \"const fs=require('fs'); for (const p of ['core','shell','driver-aid','driver-mediawiki','cli','web']) fs.rmSync('packages/'+p+'/dist',{recursive:true,force:true});\""
+    "clean": "node -e \"const fs=require('fs'); for (const p of ['core','shell','driver-aid','driver-mediawiki','cli','mcp','web']) fs.rmSync('packages/'+p+'/dist',{recursive:true,force:true});\""
   },
   "devDependencies": {
     "@types/node": "^22.13.0",

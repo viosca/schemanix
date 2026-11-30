@@ -1,0 +1,27 @@
+{
+  "name": "@schemanix/mcp",
+  "version": "0.6.1",
+  "description": "Model Context Protocol (MCP) server for Schemanix POSIX & JSON-tree VFS",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@schemanix/cli": "*",
+    "@schemanix/core": "*",
+    "@schemanix/driver-aid": "*",
+    "@schemanix/driver-mediawiki": "*",
+    "@schemanix/shell": "*",
+    "zod": "^3.25.0"
+  },
+  "scripts": {
+    "build": "tsup"
+  },
+  "license": "MIT"
+}

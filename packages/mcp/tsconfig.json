@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "lib": ["ES2022"],
+    "types": ["node"]
+  },
+  "references": [
+    { "path": "../core" },
+    { "path": "../shell" },
+    { "path": "../driver-aid" },
+    { "path": "../driver-mediawiki" },
+    { "path": "../cli" }
+  ],
+  "include": ["src"]
+}
