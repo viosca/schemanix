@@ -39,7 +39,7 @@ export interface AidQolBridgeLike {
   }) => AidOpenDrawerState;
 }
 
-export interface WebSchemanixAppOptions {
+export interface AidWebAppOptions {
   hotkey?: string;
   trapKeyboardEvents?: boolean;
   endpoint?: string;
@@ -51,7 +51,7 @@ export interface WebSchemanixAppOptions {
   pickUploadFiles?: () => Promise<Array<{ path: string; content: Uint8Array }>>;
 }
 
-export interface WebSchemanixApp {
+export interface AidWebApp {
   readonly version: string;
   readonly vfs: SchemanixVFS;
   readonly aidDriver: AidDriver;
@@ -163,7 +163,7 @@ export function trySyncApolloCache(win: unknown, _contentType: "adventure" | "sc
  * Instantiates the AI Dungeon browser Schemanix runtime on top of `createWebSchemanixHost`,
  * wiring AI Dungeon's GraphQL API, dynamic URL shortId binding, and AID-QoL-Tool bridge hooks.
  */
-export function createWebSchemanixApp(options: WebSchemanixAppOptions = {}): WebSchemanixApp {
+export function createAidWebApp(options: AidWebAppOptions = {}): AidWebApp {
   const rawUnsafeWin = (globalThis as unknown as { unsafeWindow?: Window }).unsafeWindow;
   const win =
     options.windowObj ??

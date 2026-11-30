@@ -19,7 +19,7 @@ import {
 } from "@schemanix/web";
 import {
   createBrowserAidAuth,
-  createWebSchemanixApp,
+  createAidWebApp,
   parseAidUrlContext
 } from "@schemanix/web/aid";
 import {
@@ -328,9 +328,9 @@ describe("@schemanix/web", () => {
       __APOLLO_CLIENT__: {
         refetchQueries: (opts: unknown) => refetched.push(opts)
       }
-    } as unknown as Parameters<typeof createWebSchemanixApp>[0]["windowObj"];
+    } as unknown as Parameters<typeof createAidWebApp>[0]["windowObj"];
 
-    const app = createWebSchemanixApp({
+    const app = createAidWebApp({
       endpoint: "https://mock.aid/graphql",
       fetchImpl: mockFetch,
       windowObj: fakeWindow,
@@ -557,7 +557,7 @@ describe("@schemanix/web", () => {
   });
 
   it("keeps @schemanix/web core decoupled from AI Dungeon and supports generic host + MediaWiki adapter", async () => {
-    expect("createWebSchemanixApp" in SchemanixWebCore).toBe(false);
+    expect("createAidWebApp" in SchemanixWebCore).toBe(false);
     expect("createBrowserAidAuth" in SchemanixWebCore).toBe(false);
     expect("parseAidUrlContext" in SchemanixWebCore).toBe(false);
 

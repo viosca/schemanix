@@ -78,7 +78,7 @@ Nodes marked `j:ro` (such as `/site`, `/pages/<Title>/wikidata`, and `/wikidata/
 
 > [!IMPORTANT]
 > Schemanix ships **two separate userscripts** so each bundle stays minimal and independent:
-> * **`dist/schemanix.user.js`** — AI Dungeon (`play.aidungeon.com`)
+> * **`dist/schemanix-aid.user.js`** — AI Dungeon (`play.aidungeon.com`)
 > * **`dist/schemanix-mediawiki.user.js`** — Wikipedia, Wikidata, and MediaWiki sites
 > You can install either or both in Tampermonkey with zero conflict.
 
@@ -102,6 +102,13 @@ To enable it on a private, corporate, or custom-domain MediaWiki wiki, open the 
 * `/pages/active` automatically tracks the page you are currently viewing (including non-mainspace pages like `Talk:...`, `Category:...`, or `User:...`).
 * When you navigate via links, SPA transitions, or VisualEditor hooks (`mw.hook("wikipage.content")`), the terminal header bar updates to show the active wiki and page, and invalidates `/pages/active` automatically.
 * On `Special:` pages, the header displays a read-only `Special:*` badge.
+
+### Local Development Mode *(Optional — Contributors & Local Git Checkout)*
+Skip this unless you are testing a local git checkout or editing `@schemanix/web` source code and want Tampermonkey to load your local build directly from disk without re-importing after every rebuild using [packages/web/schemanix-mediawiki.dev.user.js](packages/web/schemanix-mediawiki.dev.user.js):
+1. Run `npm install` and `npm run build` in `c:\git\schemanix` (or `npm run build -w @schemanix/web` on subsequent edits). Root `dist/schemanix-mediawiki.user.js` is also tracked in git and refreshed on every build, so a fresh `git clone` / `git pull` works immediately.
+2. In `chrome://extensions` (or `edge://extensions`) -> **Details** on Tampermonkey, enable **Allow access to file URLs** (in addition to **Allow User Scripts**).
+3. Import [packages/web/schemanix-mediawiki.dev.user.js](packages/web/schemanix-mediawiki.dev.user.js) into Tampermonkey (update the `@require file:///C:/git/schemanix/dist/schemanix-mediawiki.user.js` line if your checkout lives at a different path), and disable any non-dev copy of `Schemanix Terminal for Wikipedia & MediaWiki` so it isn't loaded twice.
+4. Refresh your Wikipedia / MediaWiki tab after rebuilding or pulling — Tampermonkey will execute the updated `dist/schemanix-mediawiki.user.js` straight from your git `dist/` folder.
 
 ---
 

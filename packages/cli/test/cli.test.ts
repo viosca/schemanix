@@ -16,6 +16,7 @@ import {
   normalizeMountTarget,
   registerCliDriver,
   resolveCliDriver,
+  resolveMountVolumeName,
   runCli,
   unregisterCliDriver,
   type SpawnedMountProcess
@@ -298,7 +299,38 @@ describe("@schemanix/cli", () => {
     expect(spawnedArgs).toContain("--vfs-cache-mode");
     expect(spawnedArgs).toContain("writes");
     expect(spawnedArgs).toContain("T:");
+    expect(spawnedArgs).toContain("--volname");
+    expect(spawnedArgs).toContain("Schemanix-AID");
     expect(killedWith).toBe("SIGINT");
+
+    // 3. Volume labels distinguish drivers & MediaWiki sites
+    expect(resolveMountVolumeName({ driverId: "aid" })).toBe("Schemanix-AID");
+    expect(resolveMountVolumeName({ driverId: "mediawiki" })).toBe("Schemanix-MediaWiki");
+    expect(resolveMountVolumeName({ driverId: "mediawiki", site: "wikipedia" })).toBe(
+      "Schemanix-Wikipedia"
+    );
+    expect(resolveMountVolumeName({ driverId: "mediawiki", site: "https://wiki.archlinux.org" })).toBe(
+      "Schemanix-wiki.archlinux.org"
+    );
+
+    const mwMountArgs: string[] = [];
+    const mwAc = new AbortController();
+    const mwMountRes = await runCli(["mount", "W:", "--site", "wikipedia", "--port", "0"], {
+      platform: "win32",
+      signal: mwAc.signal,
+      writeOut: () => undefined,
+      writeErr: () => undefined,
+      detectRcloneImpl: () => ({ available: true, bin: "rclone", versionLine: "rclone v1.68.0" }),
+      spawnMountImpl: (_cmd, args) => {
+        mwMountArgs.push(...args);
+        return new MockChild();
+      },
+      onMounted: async () => {
+        mwAc.abort();
+      }
+    });
+    expect(mwMountRes.exitCode).toBe(0);
+    expect(mwMountArgs).toContain("Schemanix-Wikipedia");
   });
 
   it("supports pluggable CLI Driver Registry (--driver / --site), anonymous home resolution, and --records-as", async () => {

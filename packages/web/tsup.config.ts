@@ -11,8 +11,8 @@ const AID_USERSCRIPT_BANNER = `// ==UserScript==
 // @grant        GM_registerMenuCommand
 // @license      MIT
 // @namespace    https://github.com/viosca/schemanix
-// @downloadURL  https://github.com/viosca/schemanix/raw/main/dist/schemanix.user.js
-// @updateURL    https://github.com/viosca/schemanix/raw/main/dist/schemanix.user.js
+// @downloadURL  https://github.com/viosca/schemanix/raw/main/dist/schemanix-aid.user.js
+// @updateURL    https://github.com/viosca/schemanix/raw/main/dist/schemanix-aid.user.js
 // @run-at       document-idle
 // ==/UserScript==
 `;
@@ -78,7 +78,7 @@ export default defineConfig([
   },
   {
     entry: {
-      schemanix: "src/userscript.ts"
+      "schemanix-aid": "src/userscript-aid.ts"
     },
     format: ["iife"],
     platform: "browser",

@@ -1,8 +1,12 @@
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AIDClient, auth, config } from "aid-connector";
+import { config } from "aid-connector";
 
+/**
+ * Loads CLI environment variables from `.env` and `~/.config/schemanix/.env`
+ * (and optional `aid-connector` locations).
+ */
 export function loadCliEnv(cwd = process.cwd()): void {
   const moduleDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
@@ -17,22 +21,3 @@ export function loadCliEnv(cwd = process.cwd()): void {
 
   config.loadEnvFromPaths?.(candidates);
 }
-
-export function createAidClient(options: { endpoint?: string; token?: string; allowPublish?: boolean } = {}): AIDClient {
-  loadCliEnv();
-  return new AIDClient({
-    endpoint: options.endpoint || config.graphqlEndpoint,
-    token: options.token || undefined,
-    allowPublish: options.allowPublish
-  });
-}
-
-export async function resolveAidAuthHeader(options: { explicitToken?: string } = {}): Promise<string> {
-  loadCliEnv();
-  if (options.explicitToken) {
-    return auth.formatFirebaseHeader(options.explicitToken);
-  }
-  return auth.getAuthHeader();
-}
-
-export { AIDClient, auth, config };

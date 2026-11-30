@@ -24,7 +24,6 @@ import {
   normalizeProjectionOptions,
   resolveDestinationVfsPathForTransfer,
   resolveOsPath,
-  type CardsProjectionMode,
   type JsonProjectionMode,
   type NormalizedProjectionOptions,
   type RecordsProjectionMode
@@ -51,7 +50,6 @@ export interface SchemanixWebDavServerOptions {
   readOnly?: boolean;
   osExtensions?: boolean;
   recordsAs?: RecordsProjectionMode;
-  cardsAs?: CardsProjectionMode;
   jsonAs?: JsonProjectionMode;
   showFields?: boolean;
   mountPrefix?: string;
@@ -196,7 +194,6 @@ export class SchemanixWebDavServer {
     this.projection = normalizeProjectionOptions({
       osExtensions: options.osExtensions,
       recordsAs: options.recordsAs,
-      cardsAs: options.cardsAs,
       jsonAs: options.jsonAs,
       showFields: options.showFields
     });

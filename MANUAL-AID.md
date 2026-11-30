@@ -22,7 +22,7 @@ Welcome to **Schemanix (`snx`)** — a general-purpose, schema-native Virtual Fi
 
 | If you want to... | Follow these sections | What you need |
 | --- | --- | --- |
-| **Run an interactive shell directly inside AI Dungeon** | **[Section 2](#2-getting-started-built-in-browser-web-shell-schemanixweb)** | Only Tampermonkey + 1-click `schemanix.user.js`. No Node.js, no CLI, no manual API token. |
+| **Run an interactive shell directly inside AI Dungeon** | **[Section 2](#2-getting-started-built-in-browser-web-shell-schemanixweb)** | Only Tampermonkey + 1-click `schemanix-aid.user.js`. No Node.js, no CLI, no manual API token. |
 | **Use a standalone desktop terminal / CLI & local scripts** | **[Section 3](#3-getting-started-windows-npm--npx-snx-cli)** | Node.js 20+, Git, and your AI Dungeon token in `.env`. |
 | **Browse & edit remote Story Cards/scripts in File Explorer, VS Code, or Notepad++** | **[Section 3](#3-getting-started-windows-npm--npx-snx-cli)** + **[Section 5](#5-setting-up-webdav-winfsp--rclone-snx-serve--snx-mount)** | Node.js/CLI + WinFsp + `rclone` (lets you mount `S:\` without needing to live in a shell). |
 | **Copy backups & files between your PC and AI Dungeon inside the shell** | Add **[Section 4](#4-setting-up--using-local)** | Uses `/local` (`mount-local` / `upload` in browser, or automatic cwd mount in CLI). |
@@ -58,35 +58,35 @@ Nodes marked `j:ro` or `j:rw` work **both as JSON files and as directories**:
 * **What this is for:** Opening an interactive terminal (`Alt+Ctrl+\``) directly inside `play.aidungeon.com` using your active browser session — zero Node.js, zero CLI setup, and zero manual API tokens required.
 * **Skip this section if:** You only want the Windows CLI (`snx`) or Windows Explorer WebDAV drive (`S:\`).
 
-Schemanix's browser terminal is packaged as a standalone Tampermonkey userscript (`dist/schemanix.user.js`) and is **not** bundled inside `AID-QoL-Tool.user.js`.
+Schemanix's browser terminal is packaged as a standalone Tampermonkey userscript (`dist/schemanix-aid.user.js`) and is **not** bundled inside `AID-QoL-Tool.user.js`.
 
 ### Step 1: Install Tampermonkey
 1. Download the **Tampermonkey** extension for your browser from [tampermonkey.net](https://www.tampermonkey.net/) (Chrome, Edge, Brave, Opera, or Firefox).
 2. **Chrome / Edge / Chromium (Manifest V3 note)**: Open `chrome://extensions` (or `edge://extensions`), open **Details** on Tampermonkey, and enable **Allow User Scripts** (or Developer Mode if prompted) so the browser permits local/userscript execution.
 
-### Step 2: Install `schemanix.user.js` (Required)
-1. **1-Click Install (No Node.js / `npm` required):** Open [schemanix.user.js](https://github.com/viosca/schemanix/raw/main/dist/schemanix.user.js) *(Tampermonkey intercepts `.user.js` links, prompts **Install**, and automatically receives updates via `@updateURL`)*.
-   * *(Offline alternative: import [dist/schemanix.user.js](dist/schemanix.user.js) from a local checkout via Tampermonkey **Dashboard -> Utilities -> Import from file**, or paste it into **+** -> Create a new script and press `Ctrl+S`.)*
-2. Open [play.aidungeon.com](https://play.aidungeon.com) and press **`Alt+Ctrl+\``** (or click **`⌨️ Toggle Schemanix Terminal (Alt+Ctrl+\`)`** in the Tampermonkey extension menu) to open or hide the terminal modal.
+### Step 2: Install `schemanix-aid.user.js` (Required)
+1. **1-Click Install (No Node.js / `npm` required):** Open [schemanix-aid.user.js](https://github.com/viosca/schemanix/raw/main/dist/schemanix-aid.user.js) *(Tampermonkey intercepts `.user.js` links, prompts **Install**, and automatically receives updates via `@updateURL`)*.
+   * *(Offline alternative: import [dist/schemanix-aid.user.js](dist/schemanix-aid.user.js) from a local checkout via Tampermonkey **Dashboard -> Utilities -> Import from file**, or paste it into **+** -> Create a new script and press `Ctrl+S`.)*
+2. Open [play.aidungeon.com](https://play.aidungeon.com) and press **`Alt+Ctrl+\``** (or click **`⌨️ Toggle Schemanix AI Dungeon Terminal (Alt+Ctrl+\`)`** in the Tampermonkey extension menu) to open or hide the terminal modal.
 
 ### Step 3: Optional Companion — `AID-QoL-Tool`
-If you also install [AID-QoL-Tool](https://github.com/viosca/AID-QoL-Tool) (`AID-QoL-Tool.user.js`) in Tampermonkey alongside `schemanix.user.js`, both scripts coordinate automatically via `window.Schemanix`:
+If you also install [AID-QoL-Tool](https://github.com/viosca/AID-QoL-Tool) (`AID-QoL-Tool.user.js`) in Tampermonkey alongside `schemanix-aid.user.js`, both scripts coordinate automatically via `window.Schemanix`:
 * **Companion Badge & Button**: QoL-Tool's bridge menu displays **`Schemanix Companion: ✓ Connected`** and enables its **`⌨️ Toggle Schemanix Terminal (Alt+Ctrl+\`)`** button.
 * **Input & Sync Coordination**: QoL-Tool suppresses its own hotkeys while the Schemanix terminal modal is focused and warns if Schemanix modifies an adventure while a QoL editor modal is open.
 
 > [!IMPORTANT]
-> Make sure **both** `schemanix.user.js` and `AID-QoL-Tool.user.js` are enabled in Tampermonkey when using the companion integration. Installing `AID-QoL-Tool.user.js` alone does not include the Schemanix terminal.
+> Make sure **both** `schemanix-aid.user.js` and `AID-QoL-Tool.user.js` are enabled in Tampermonkey when using the companion integration. Installing `AID-QoL-Tool.user.js` alone does not include the Schemanix terminal.
 
 ### Handy Web Shell Features
 * **Built-in Editor**: `nano card` or `nano -y card` opens in-browser (`Alt+Y` toggles JSON ⇄ YAML, `Alt+D` previews diffs before saving).
 * **Live Synchronization**: Mutations saved inside Schemanix notify the AI Dungeon UI bridge (`useActiveAdventureSync`) and clear target cache entries.
 
-### Local Development Mode *(Optional — Contributors Modifying Schemanix Source)*
-Skip this unless you are editing `@schemanix/web` source code and want Tampermonkey to load your local build directly from disk without re-importing after every rebuild using [packages/web/schemanix.dev.user.js](packages/web/schemanix.dev.user.js):
-1. Run `npm install` and `npm run build` in `c:\git\schemanix` (or `npm run build -w @schemanix/web` on subsequent edits).
+### Local Development Mode *(Optional — Contributors & Local Git Checkout)*
+Skip this unless you are testing a local git checkout or editing `@schemanix/web` source code and want Tampermonkey to load your local build directly from disk without re-importing after every rebuild using [packages/web/schemanix-aid.dev.user.js](packages/web/schemanix-aid.dev.user.js):
+1. Run `npm install` and `npm run build` in `c:\git\schemanix` (or `npm run build -w @schemanix/web` on subsequent edits). Root `dist/schemanix-aid.user.js` is also git-tracked and refreshed on every build, so a fresh `git clone` / `git pull` works immediately.
 2. In `chrome://extensions` (or `edge://extensions`) -> **Details** on Tampermonkey, enable **Allow access to file URLs** (in addition to **Allow User Scripts**).
-3. Import [packages/web/schemanix.dev.user.js](packages/web/schemanix.dev.user.js) into Tampermonkey (update the `@require file:///C:/git/schemanix/packages/web/dist/schemanix.user.js` line if your repo lives at a different path), and disable any non-dev copy of `Schemanix Terminal` so it isn't loaded twice.
-4. Refresh [play.aidungeon.com](https://play.aidungeon.com) after rebuilding — Tampermonkey will execute the updated `dist/schemanix.user.js` straight from your working tree.
+3. Import [packages/web/schemanix-aid.dev.user.js](packages/web/schemanix-aid.dev.user.js) into Tampermonkey (update the `@require file:///C:/git/schemanix/dist/schemanix-aid.user.js` line if your repo lives at a different path), and disable any non-dev copy of `Schemanix Terminal for AI Dungeon` so it isn't loaded twice.
+4. Refresh [play.aidungeon.com](https://play.aidungeon.com) after rebuilding or pulling — Tampermonkey will execute the updated `dist/schemanix-aid.user.js` straight from your git `dist/` folder.
 
 ---
 
@@ -209,7 +209,7 @@ npx snx serve -p 8765
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--os-extensions` / `--no-os-extensions` | Enabled | Adds `.json` / `.js` / `.txt` extensions so Windows editors recognize file types cleanly (bijectively stripped back to canonical VFS names on write). |
-| `--cards-as files\|dirs` | `files` | Expose Story Cards as `.json` files (`files`) or folders of scalar field files (`dirs`). |
+| `--records-as files\|dirs` | `files` | Expose Story Cards as `.json` files (`files`) or folders of scalar field files (`dirs`). |
 | `--json-as files\|dirs` | `files` | Expose `j:*` JSON nodes (`profile`, `settings`, `gameState`, `/bin/*`) as `.json` files or folders. |
 | `--show-fields` | Off | Expose virtual `.fields/` subdirectories alongside `.json` files in directory listings. |
 | `-r`, `--read-only` | Read-write | Block all WebDAV mutations (`MKCOL`, `PUT`, `MOVE`, `DELETE`). |
@@ -217,7 +217,7 @@ npx snx serve -p 8765
 
 Example — mount scenarios with Story Cards & JSON nodes projected as directories in read-only mode:
 ```powershell
-npx snx mount S: --cards-as dirs --json-as dirs -r
+npx snx mount S: --records-as dirs --json-as dirs -r
 ```
 
 ---

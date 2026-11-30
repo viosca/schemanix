@@ -591,12 +591,12 @@ describe("@schemanix/cli WebDAV server", () => {
     expect(delBackup.status).toBe(204);
   });
 
-  it("supports .fields/ view, --cards-as=dirs, and --no-os-extensions", async () => {
+  it("supports .fields/ view, --records-as=dirs, and --no-os-extensions", async () => {
     const { vfs, adventures, localDir } = createWebDavTestVfs();
     dirsToClean.push(localDir);
 
     // A. Default mode with .fields/ view
-    const srvFiles = createWebDavServer({ vfs, port: 0, osExtensions: true, cardsAs: "files" });
+    const srvFiles = createWebDavServer({ vfs, port: 0, osExtensions: true, recordsAs: "files" });
     serversToClose.push(srvFiles);
     const { url: urlFiles } = await srvFiles.start();
 
@@ -622,8 +622,8 @@ describe("@schemanix/cli WebDAV server", () => {
       "molly, alchemy"
     );
 
-    // B. --cards-as=dirs + --no-os-extensions
-    const srvDirs = createWebDavServer({ vfs, port: 0, osExtensions: false, cardsAs: "dirs" });
+    // B. --records-as=dirs + --no-os-extensions
+    const srvDirs = createWebDavServer({ vfs, port: 0, osExtensions: false, recordsAs: "dirs" });
     serversToClose.push(srvDirs);
     const { url: urlDirs } = await srvDirs.start();
 

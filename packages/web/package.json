@@ -48,7 +48,7 @@
     "aid-connector": "*"
   },
   "scripts": {
-    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsup && node -e \"const fs=require('fs');fs.mkdirSync('../../dist',{recursive:true});fs.copyFileSync('dist/schemanix.user.js','../../dist/schemanix.user.js');fs.copyFileSync('dist/schemanix-mediawiki.user.js','../../dist/schemanix-mediawiki.user.js')\""
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsup && node -e \"const fs=require('fs');fs.mkdirSync('../../dist',{recursive:true});fs.copyFileSync('dist/schemanix-aid.user.js','../../dist/schemanix-aid.user.js');fs.copyFileSync('dist/schemanix-mediawiki.user.js','../../dist/schemanix-mediawiki.user.js')\""
   },
   "license": "MIT"
 }

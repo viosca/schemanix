@@ -10,13 +10,11 @@ import { decodeWinSegment, encodeHrefPath, encodeWinSegment } from "./codec.js";
 import { hasOsProbeSegment, isTempSaveFilename } from "./shield.js";
 
 export type RecordsProjectionMode = "files" | "dirs";
-export type CardsProjectionMode = RecordsProjectionMode;
 export type JsonProjectionMode = "files" | "dirs";
 
 export interface WebDavProjectionOptions {
   osExtensions?: boolean;
   recordsAs?: RecordsProjectionMode;
-  cardsAs?: CardsProjectionMode;
   jsonAs?: JsonProjectionMode;
   showFields?: boolean;
 }
@@ -24,7 +22,6 @@ export interface WebDavProjectionOptions {
 export interface NormalizedProjectionOptions {
   osExtensions: boolean;
   recordsAs: RecordsProjectionMode;
-  cardsAs: CardsProjectionMode;
   jsonAs: JsonProjectionMode;
   showFields: boolean;
 }
@@ -32,12 +29,10 @@ export interface NormalizedProjectionOptions {
 export function normalizeProjectionOptions(
   opts: WebDavProjectionOptions = {}
 ): NormalizedProjectionOptions {
-  const recordsMode: RecordsProjectionMode =
-    (opts.recordsAs ?? opts.cardsAs) === "dirs" ? "dirs" : "files";
+  const recordsMode: RecordsProjectionMode = opts.recordsAs === "dirs" ? "dirs" : "files";
   return {
     osExtensions: opts.osExtensions ?? true,
     recordsAs: recordsMode,
-    cardsAs: recordsMode,
     jsonAs: opts.jsonAs === "dirs" ? "dirs" : "files",
     showFields: Boolean(opts.showFields)
   };
@@ -325,7 +320,7 @@ function buildMissingCandidateVfsPath(
 /**
  * Maps an OS WebDAV path (decoded URL segments) onto Schemanix VFS, handling
  * Explorer Shield probes, temp-save staging paths, `.fields/` views, symlinks,
- * and `--os-extensions` / `--cards-as=dirs` / `--json-as=dirs`.
+ * and `--os-extensions` / `--records-as=dirs` / `--json-as=dirs`.
  */
 export async function resolveOsPath(
   osSegments: ReadonlyArray<string>,

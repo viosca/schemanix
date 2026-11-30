@@ -1,7 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import type { SchemanixFileSystem } from "@schemanix/core";
 import type {
-  CardsProjectionMode,
   JsonProjectionMode,
   RecordsProjectionMode
 } from "./projection.js";
@@ -30,9 +29,9 @@ export interface MountWithRcloneOptions {
   readOnly?: boolean;
   osExtensions?: boolean;
   recordsAs?: RecordsProjectionMode;
-  cardsAs?: CardsProjectionMode;
   jsonAs?: JsonProjectionMode;
   showFields?: boolean;
+  volname?: string;
   rcloneBin?: string;
   platform?: NodeJS.Platform;
   signal?: AbortSignal;
@@ -86,6 +85,71 @@ export function detectRclone(rcloneBin = "rclone"): RcloneDetectionResult {
   }
 }
 
+const KNOWN_MOUNT_VOLUME_LABELS: Readonly<Record<string, string>> = {
+  aid: "AID",
+  aidungeon: "AID",
+  "ai-dungeon": "AID",
+  wikipedia: "Wikipedia",
+  wiktionary: "Wiktionary",
+  wikidata: "Wikidata",
+  wikisource: "Wikisource",
+  wikibooks: "Wikibooks",
+  wikiversity: "Wikiversity",
+  wikiquote: "Wikiquote",
+  wikivoyage: "Wikivoyage",
+  wikinews: "Wikinews",
+  mediawiki: "MediaWiki",
+  uesp: "UESP",
+  archwiki: "ArchWiki",
+  pcgamingwiki: "PCGamingWiki",
+  bulbapedia: "Bulbapedia",
+  coppermind: "Coppermind",
+  liquipedia: "Liquipedia"
+};
+
+/**
+ * Computes a Windows Explorer / rclone `--volname` label (<= 32 chars) distinguishing mounted drivers/sites.
+ */
+export function resolveMountVolumeName(info: { driverId?: string; site?: string } = {}): string {
+  const rawSite = info.site?.trim();
+  if (rawSite) {
+    const lower = rawSite.toLowerCase();
+    const known = KNOWN_MOUNT_VOLUME_LABELS[lower];
+    if (known) {
+      return `Schemanix-${known}`.slice(0, 32);
+    }
+    let label = rawSite;
+    if (/^https?:\/\//i.test(rawSite)) {
+      try {
+        label = new URL(rawSite).hostname.replace(/^www\./i, "");
+      } catch {
+        label = rawSite;
+      }
+    } else if (rawSite.includes(".") && !rawSite.includes("/")) {
+      label = rawSite.replace(/^www\./i, "");
+    }
+    const sanitized = label.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+    if (sanitized) {
+      return `Schemanix-${sanitized}`.slice(0, 32);
+    }
+  }
+
+  const rawDriver = info.driverId?.trim();
+  if (rawDriver) {
+    const lower = rawDriver.toLowerCase();
+    const known = KNOWN_MOUNT_VOLUME_LABELS[lower];
+    if (known) {
+      return `Schemanix-${known}`.slice(0, 32);
+    }
+    const sanitized = rawDriver.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+    if (sanitized) {
+      return `Schemanix-${sanitized}`.slice(0, 32);
+    }
+  }
+
+  return "Schemanix";
+}
+
 /**
  * Builds `rclone mount` arguments targeting the loopback WebDAV server with
  * `--vfs-cache-mode writes` (WinFsp backend on Windows).
@@ -93,8 +157,9 @@ export function detectRclone(rcloneBin = "rclone"): RcloneDetectionResult {
 export function buildRcloneMountArgs(
   serverUrl: string,
   target: string,
-  options: { readOnly?: boolean } = {}
+  options: { readOnly?: boolean; volname?: string } = {}
 ): string[] {
+  const volname = options.volname?.trim() || "Schemanix";
   const args = [
     "mount",
     ":webdav:",
@@ -106,7 +171,7 @@ export function buildRcloneMountArgs(
     "--vfs-cache-mode",
     "writes",
     "--volname",
-    "Schemanix",
+    volname,
     "--dir-cache-time",
     "5s"
   ];
@@ -186,7 +251,6 @@ export async function mountWithRclone(options: MountWithRcloneOptions): Promise<
     readOnly: options.readOnly,
     osExtensions: options.osExtensions,
     recordsAs: options.recordsAs,
-    cardsAs: options.cardsAs,
     jsonAs: options.jsonAs,
     showFields: options.showFields
   });
@@ -202,7 +266,6 @@ export async function mountWithRclone(options: MountWithRcloneOptions): Promise<
         readOnly: options.readOnly,
         osExtensions: options.osExtensions,
         recordsAs: options.recordsAs,
-        cardsAs: options.cardsAs,
         jsonAs: options.jsonAs,
         showFields: options.showFields
       });
@@ -212,7 +275,10 @@ export async function mountWithRclone(options: MountWithRcloneOptions): Promise<
     }
   }
 
-  const rcloneArgs = buildRcloneMountArgs(server.url, target, { readOnly: options.readOnly });
+  const rcloneArgs = buildRcloneMountArgs(server.url, target, {
+    readOnly: options.readOnly,
+    volname: options.volname
+  });
   writeOut(`Schemanix WebDAV listening on ${server.url}\n`);
   writeOut(`Mounting ${target} via ${rcloneInfo.bin} (${rcloneArgs.join(" ")})...\n`);
 

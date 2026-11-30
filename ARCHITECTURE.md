@@ -9,20 +9,26 @@ This document outlines the monorepo package structure, subsystem boundaries, VFS
 
 ## 1. Monorepo Package Topology
 
-Schemanix is organized as a 5-package TypeScript/ESM workspace monorepo so compiler boundaries prevent domain leakage into the kernel or shell:
+Schemanix is organized as a 6-package TypeScript/ESM workspace monorepo so compiler boundaries prevent domain leakage into the kernel or shell:
 
 ```
 schemanix/
+├── dist/
+│   ├── schemanix-aid.user.js          # Standalone AI Dungeon Tampermonkey bundle
+│   └── schemanix-mediawiki.user.js    # Standalone Wikipedia / MediaWiki Tampermonkey bundle
 ├── packages/
-│   ├── core/                  # @schemanix/core — VFS Kernel, Inode Cache, Mounts, Rate Limiter, Transports
-│   ├── shell/                 # @schemanix/shell — Pluggable Shell IR, AST Adapters, picomatch, aid-getopt, Builtins
-│   ├── driver-aid/            # @schemanix/driver-aid — AI Dungeon GraphQL Schema Driver + js-yaml Serializer
-│   ├── cli/                   # @schemanix/cli — Node.js Terminal REPL, Host LocalFS Mount, Token/Env Auth
-│   └── web/                   # @schemanix/web — Xterm.js UI, Scoped Modal Host, Key-Trap, Browser FSA Mount
+│   ├── core/                          # @schemanix/core — VFS Kernel, Inode Cache, Mounts, Rate Limiter, Transports
+│   ├── shell/                         # @schemanix/shell — Pluggable Shell IR, AST Adapters, picomatch, aid-getopt, Builtins
+│   ├── driver-aid/                    # @schemanix/driver-aid — AI Dungeon GraphQL Schema Driver + js-yaml Serializer
+│   ├── driver-mediawiki/              # @schemanix/driver-mediawiki — Universal MediaWiki Action API + Wikibase Driver
+│   ├── cli/                           # @schemanix/cli — Node.js Terminal REPL, Driver Registry, WebDAV/rclone Mount, LocalFS
+│   └── web/                           # @schemanix/web — Xterm.js UI, Scoped Modal Host, Key-Trap, Site Bridges, Browser FSA
 ├── GOLDEN_RULES.md
 ├── ARCHITECTURE.md
+├── MANUAL-AID.md
+├── MANUAL-MEDIAWIKI.md
 ├── PLANNING.md
-└── package.json               # NPM Workspaces root
+└── package.json                       # NPM Workspaces root
 ```
 
 ---
@@ -59,8 +65,9 @@ Schemanix models any structured remote Graph or REST backend as a virtual POSIX 
 ┌────────────────────────────────▼─────────────────────────────────┐
 │ Layer 4: Schema & Host Drivers                                   │
 │   - `@schemanix/driver-aid` (AI Dungeon GraphQL)                 │
+│   - `@schemanix/driver-mediawiki` (MediaWiki Action API/Wikibase)│
 │   - Host `/local` Driver (Node `node:fs` / Browser FSA Picker)   │
-│   - Future: `@schemanix/driver-github`, `@schemanix/driver-wiki` │
+│   - Future: `@schemanix/driver-github`                             │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -72,7 +79,7 @@ Schemanix models any structured remote Graph or REST backend as a virtual POSIX 
 * **Engine**: `@xterm/xterm` (v5+) with `@xterm/addon-fit` and `@xterm/addon-web-links`.
 * **Browser Userscript Safeguards**:
   * **CSS Encapsulation**: Bundles and scopes `xterm.css` (via Shadow DOM or scoped `GM_addStyle`) so Xterm's hidden helper `<textarea>` and character cell metrics never break on host pages.
-  * **Keyboard Event Trapping**: Captures `keydown`/`keypress`/`keyup` inside the modal (`e.stopPropagation()`) while terminal focus is active so typing commands, `Backspace`, `Escape`, or `Enter` never leaks into AI Dungeon's React hotkeys or story input box.
+  * **Keyboard Event Trapping**: Captures `keydown`/`keypress`/`keyup` inside the modal (`e.stopPropagation()`) while terminal focus is active so typing commands, `Backspace`, `Escape`, or `Enter` never leaks into host page hotkeys or editors (such as AI Dungeon's React hotkeys or MediaWiki's search/edit shortcuts).
   * **Lazy Initialization**: Deferred DOM/canvas instantiation until first hotkey invocation (``Alt+Ctrl+` ``).
 
 ### Layer 2: Pluggable Shell Interpreter (`@schemanix/shell`)
@@ -167,11 +174,10 @@ Maps AI Dungeon's flat relational GraphQL backend (`https://api.aidungeon.com/gr
 
 ## 5. Multi-Target Deployment & Host Local Sync
 
-1. **`@schemanix/web` (Embedded Browser Bundle — ~260–320 KB minified, ~80 KB gzipped)**:
-   * Consumed by `AID-QoL-Tool` (e.g., via git submodule `submodules/schemanix` or `@require` single-file bundle).
-   * Acquires Firebase bearer token from `DevBridgeModule` / IndexedDB.
-   * Mounts `/local` via Chromium's **File System Access API (`window.showDirectoryPicker()`)**, with automatic fallback to `.zip`/`.yaml` blob download & drag-and-drop import on browsers without FSA support.
-2. **`@schemanix/cli` (Node.js Desktop Binary)**:
-   * Executable as `schemanix` or `snx`.
-   * Reads auth from `AID_TOKEN` / `.env` / `~/.config/schemanix/auth.json` (compatible with `aid-connector` credentials).
-   * Mounts a designated local host directory at `/local` via `node:fs` so standard `cp -r /adventures/active/cards/* /local/backup/` works out of the box.
+1. **`@schemanix/web` (Isolated Site Userscript Bundles)**:
+   * Emits **`dist/schemanix-aid.user.js`** (AI Dungeon, standalone or alongside `AID-QoL-Tool` via `window.Schemanix`) and **`dist/schemanix-mediawiki.user.js`** (Wikipedia, Wikidata, and MediaWiki sites), plus matching `.dev.user.js` local-dev loaders in `packages/web/`.
+   * Mounts `/local` via Chromium's **File System Access API (`window.showDirectoryPicker()`)**, with automatic fallback to `.json` archive download & upload on browsers without FSA support.
+2. **`@schemanix/cli` (Node.js Desktop Binary & WebDAV Drive Mounter)**:
+   * Executable as `schemanix` or `snx` with pluggable `--driver` / `--site` selection (`aid`, `wikipedia`, `uesp`, any MediaWiki `api.php` URL).
+   * Supports `snx serve` and `snx mount` (`rclone` + WinFsp) with driver/site-qualified Explorer volume labels (`Schemanix-AID`, `Schemanix-Wikipedia`, ...).
+   * Mounts a designated local host directory at `/local` via `node:fs` so standard `cp -r ... /local/backup/` works out of the box.

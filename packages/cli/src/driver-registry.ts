@@ -4,7 +4,8 @@ import path from "node:path";
 import type { SchemanixDriver } from "@schemanix/core";
 import { AidDriver } from "@schemanix/driver-aid";
 import { MediaWikiDriver, resolveSiteEndpointCandidates } from "@schemanix/driver-mediawiki";
-import { createAidClient, loadCliEnv } from "./auth.js";
+import { createAidClient } from "./aid-auth.js";
+import { loadCliEnv } from "./env.js";
 
 export interface CliDriverFactoryContext {
   driverId: string;

@@ -25,7 +25,7 @@ Instead of clicking through nested web forms and rigid dashboards, Schemanix let
 * Live `watch` (`-n 3` default) and `tail -f` with per-tick target path cache invalidation, plus `/local` host sync and `export` / `import`.
 
 Schemanix is architected as a **6-package TypeScript/ESM monorepo** (`@schemanix/core`, `@schemanix/shell`, `@schemanix/driver-aid`, `@schemanix/driver-mediawiki`, `@schemanix/cli`, `@schemanix/web`) targeting two execution environments from one universal core:
-1. **Embedded Web Shell (`@schemanix/web`)**: Runs inside browser userscripts — **`dist/schemanix.user.js`** for AI Dungeon (standalone or alongside **[AID-QoL-Tool](https://github.com/viosca/AID-QoL-Tool)**) and **`dist/schemanix-mediawiki.user.js`** for Wikipedia, Wikidata, and any MediaWiki site — in a lazy-loaded, keyboard-isolated, draggable Xterm.js modal (`Alt+Ctrl+\``).
+1. **Embedded Web Shell (`@schemanix/web`)**: Runs inside browser userscripts — **`dist/schemanix-aid.user.js`** for AI Dungeon (standalone or alongside **[AID-QoL-Tool](https://github.com/viosca/AID-QoL-Tool)**) and **`dist/schemanix-mediawiki.user.js`** for Wikipedia, Wikidata, and any MediaWiki site — in a lazy-loaded, keyboard-isolated, draggable Xterm.js modal (`Alt+Ctrl+\``).
 2. **Standalone Desktop CLI (`@schemanix/cli`)**: Runs via `snx` / `schemanix` in Node.js (e.g. `snx` for AI Dungeon, `snx --site wikipedia` for zero-auth Wikipedia/MediaWiki browsing, or `snx mount W: --site wikipedia -p 8766` for WebDAV drive mounting) for terminal workflows, CI/CD automation, and direct local filesystem syncing.
 
 ---
@@ -110,7 +110,7 @@ Schemanix combines clean custom kernel abstractions with focused, zero-bloat ope
 
 ## 📚 Documentation & Guidelines
 
-* **[MANUAL-AID.md](MANUAL-AID.md)**: **AI Dungeon User Manual & Getting Started Guide** — Browser web shell (`Alt+Ctrl+\``), Windows `snx` CLI, `/local` host mounts, WebDAV + WinFsp + `rclone` drive mounting, `$PATH` scripts, and `~/settings` environment persistence.
+* **[MANUAL-AID.md](MANUAL-AID.md)**: **AI Dungeon User Manual & Getting Started Guide** — Browser web shell (`schemanix-aid.user.js`, `Alt+Ctrl+\``), Windows `snx` CLI, `/local` host mounts, WebDAV + WinFsp + `rclone` drive mounting, `$PATH` scripts, and `~/settings` environment persistence.
 * **[MANUAL-MEDIAWIKI.md](MANUAL-MEDIAWIKI.md)**: **Wikipedia, Wikidata & MediaWiki User Manual** — Zero-auth browser terminal (`schemanix-mediawiki.user.js`) & `snx --site` CLI, lazy section piping, Wikidata JSON-tree queries, WebDAV drive mounting (`W:`), `User:` sandboxes, and safe editing.
 * **[GOLDEN_RULES.md](GOLDEN_RULES.md)**: **Mandatory Developer Tenets** — 7 golden rules guaranteeing cross-platform portability, zero kernel domain leakage, universal runtime compatibility, and safety guardrails.
 * **[ARCHITECTURE.md](ARCHITECTURE.md)**: Monorepo topology, 4-layer architecture, swappable `ShellParser` IR, VFS syscall contract, and `@schemanix/driver-aid` design.

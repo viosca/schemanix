@@ -12,20 +12,21 @@ import {
   type KeyValuePersistence,
   type PagerAction
 } from "@schemanix/shell";
-import { loadCliEnv } from "./auth.js";
+import { loadCliEnv } from "./env.js";
 import { resolveCliDriver } from "./driver-registry.js";
 import { NodeLocalFsDriver } from "./local-fs-driver.js";
 import {
   SchemanixWebDavServer,
   mountWithRclone,
-  type CardsProjectionMode,
+  resolveMountVolumeName,
   type JsonProjectionMode,
   type RcloneDetectionResult,
   type RecordsProjectionMode,
   type SpawnedMountProcess
 } from "./webdav/index.js";
 
-export * from "./auth.js";
+export * from "./aid-auth.js";
+export * from "./env.js";
 export * from "./driver-registry.js";
 export * from "./local-fs-driver.js";
 export * from "./webdav/index.js";
@@ -193,7 +194,6 @@ function getServeHelpText(): string {
     "      --os-extensions     Project .json/.js/.txt extensions (default: enabled)",
     "      --no-os-extensions  Keep raw extensionless VFS names",
     "      --records-as <mode> Project record nodes as 'files' (default) or 'dirs'",
-    "      --cards-as <mode>   Alias for --records-as",
     "      --json-as <mode>    Project all j:* JSON nodes as 'files' (default) or 'dirs'",
     "      --show-fields       List virtual .fields/ directories in Explorer/rclone",
     "      --driver <id>       Select schema driver (default: aid or SNX_DRIVER)",
@@ -220,7 +220,6 @@ function getMountHelpText(): string {
     "      --os-extensions     Project .json/.js/.txt extensions (default: enabled)",
     "      --no-os-extensions  Keep raw extensionless VFS names",
     "      --records-as <mode> Project record nodes as 'files' (default) or 'dirs'",
-    "      --cards-as <mode>   Alias for --records-as",
     "      --json-as <mode>    Project all j:* JSON nodes as 'files' (default) or 'dirs'",
     "      --show-fields       List virtual .fields/ directories in Explorer/rclone",
     "      --rclone-bin <path> Custom path to rclone binary",
@@ -270,7 +269,6 @@ const VALUE_TAKING_FLAGS = new Set([
   "-p",
   "--port",
   "--records-as",
-  "--cards-as",
   "--json-as",
   "--rclone-bin"
 ]);
@@ -336,7 +334,6 @@ function parseWebDavSubcommandFlags(argv: string[], extraSpec: Record<string, un
     "os-extensions": true,
     "no-os-extensions": false,
     "records-as=s": "files",
-    "cards-as=s": "files",
     "json-as=s": "files",
     "show-fields": false,
     "driver=s": "",
@@ -360,7 +357,6 @@ function validateWebDavSubcommandFlags(
   readOnly: boolean;
   osExtensions: boolean;
   recordsAs: RecordsProjectionMode;
-  cardsAs: CardsProjectionMode;
   jsonAs: JsonProjectionMode;
   showFields: boolean;
 } {
@@ -371,7 +367,6 @@ function validateWebDavSubcommandFlags(
       readOnly: false,
       osExtensions: true,
       recordsAs: "files",
-      cardsAs: "files",
       jsonAs: "files",
       showFields: false
     };
@@ -384,25 +379,18 @@ function validateWebDavSubcommandFlags(
       readOnly: false,
       osExtensions: true,
       recordsAs: "files",
-      cardsAs: "files",
       jsonAs: "files",
       showFields: false
     };
   }
-  const hasRecordsAs = parsed.hasFlag("records-as");
-  const hasCardsAs = parsed.hasFlag("cards-as");
-  const recordsAsFlagName = hasRecordsAs ? "--records-as" : "--cards-as";
-  const recordsAsRaw = String(
-    hasRecordsAs ? parsed.flags["records-as"] : hasCardsAs ? parsed.flags["cards-as"] : "files"
-  ).toLowerCase();
+  const recordsAsRaw = String(parsed.flags["records-as"] ?? "files").toLowerCase();
   if (recordsAsRaw !== "files" && recordsAsRaw !== "dirs") {
     return {
-      error: `Invalid ${recordsAsFlagName} value '${recordsAsRaw}'. Expected 'files' or 'dirs'.`,
+      error: `Invalid --records-as value '${recordsAsRaw}'. Expected 'files' or 'dirs'.`,
       port: rawPort,
       readOnly: false,
       osExtensions: true,
       recordsAs: "files",
-      cardsAs: "files",
       jsonAs: "files",
       showFields: false
     };
@@ -415,7 +403,6 @@ function validateWebDavSubcommandFlags(
       readOnly: false,
       osExtensions: true,
       recordsAs: recordsAsRaw as RecordsProjectionMode,
-      cardsAs: recordsAsRaw as CardsProjectionMode,
       jsonAs: "files",
       showFields: false
     };
@@ -428,7 +415,6 @@ function validateWebDavSubcommandFlags(
     readOnly: Boolean(parsed.flags["read-only"]),
     osExtensions,
     recordsAs: recordsAsRaw as RecordsProjectionMode,
-    cardsAs: recordsAsRaw as CardsProjectionMode,
     jsonAs: jsonAsRaw as JsonProjectionMode,
     showFields: Boolean(parsed.flags["show-fields"])
   };
@@ -497,7 +483,6 @@ export async function runServeCommand(
     readOnly: validated.readOnly,
     osExtensions: validated.osExtensions,
     recordsAs: validated.recordsAs,
-    cardsAs: validated.cardsAs,
     jsonAs: validated.jsonAs,
     showFields: validated.showFields
   });
@@ -574,6 +559,14 @@ export async function runMountCommand(
 
   let stdout = "";
   let stderr = "";
+  const rootDriverId = (
+    session.vfs as unknown as {
+      getMounts?: () => ReadonlyArray<{ mountPoint: string; driver?: { id?: string } }>;
+    }
+  )
+    .getMounts?.()
+    .find((m) => m.mountPoint === "/")?.driver?.id;
+  const site = (parsed.flags.site as string) || process.env.SNX_SITE || undefined;
   const exitCode = await mountWithRclone({
     vfs: session.vfs,
     target: parsed.operands[0],
@@ -581,9 +574,9 @@ export async function runMountCommand(
     readOnly: validated.readOnly,
     osExtensions: validated.osExtensions,
     recordsAs: validated.recordsAs,
-    cardsAs: validated.cardsAs,
     jsonAs: validated.jsonAs,
     showFields: validated.showFields,
+    volname: resolveMountVolumeName({ driverId: rootDriverId, site }),
     rcloneBin: (parsed.flags["rclone-bin"] as string) || undefined,
     platform: deps.platform,
     signal: deps.signal,

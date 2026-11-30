@@ -9,8 +9,8 @@
 // @grant        GM_registerMenuCommand
 // @license      MIT
 // @namespace    https://github.com/viosca/schemanix
-// @downloadURL  https://github.com/viosca/schemanix/raw/main/dist/schemanix.user.js
-// @updateURL    https://github.com/viosca/schemanix/raw/main/dist/schemanix.user.js
+// @downloadURL  https://github.com/viosca/schemanix/raw/main/dist/schemanix-aid.user.js
+// @updateURL    https://github.com/viosca/schemanix/raw/main/dist/schemanix-aid.user.js
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -34084,7 +34084,7 @@ ${completions.join("  ")}\r
     }
     return false;
   }
-  function createWebSchemanixApp(options = {}) {
+  function createAidWebApp(options = {}) {
     const rawUnsafeWin = globalThis.unsafeWindow;
     const win = options.windowObj ?? (rawUnsafeWin ?? (typeof window !== "undefined" ? window : void 0));
     const doc = options.documentObj ?? (typeof document !== "undefined" ? document : void 0);
@@ -34213,10 +34213,10 @@ ${completions.join("  ")}\r
     };
   }
 
-  // src/userscript.ts
-  (function bootstrapSchemanixUserscript() {
+  // src/userscript-aid.ts
+  (function bootstrapSchemanixAidUserscript() {
     const targetWindow = typeof unsafeWindow !== "undefined" ? unsafeWindow : typeof window !== "undefined" ? window : void 0;
-    const app = createWebSchemanixApp({
+    const app = createAidWebApp({
       windowObj: targetWindow
     });
     app.modal.install();
@@ -34225,7 +34225,7 @@ ${completions.join("  ")}\r
     }
     if (typeof GM_registerMenuCommand === "function") {
       try {
-        GM_registerMenuCommand("\u2328\uFE0F Toggle Schemanix Terminal (Alt+Ctrl+`)", () => {
+        GM_registerMenuCommand("\u2328\uFE0F Toggle Schemanix AI Dungeon Terminal (Alt+Ctrl+`)", () => {
           void app.toggle();
         });
       } catch {
