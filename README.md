@@ -13,6 +13,15 @@
 
 ---
 
+> [!TIP]
+> **Already have [Tampermonkey](https://www.tampermonkey.net/)? In a hurry? 1-Click Browser Install** *(no Node.js or API tokens required)*:
+> * 🎮 **AI Dungeon (`play.aidungeon.com`):** **[Install `schemanix-aid.user.js`](https://github.com/viosca/schemanix/raw/main/dist/schemanix-aid.user.js)** · [AI Dungeon Manual](MANUAL-AID.md)
+> * 🌐 **Wikipedia, Wikidata & MediaWiki:** **[Install `schemanix-mediawiki.user.js`](https://github.com/viosca/schemanix/raw/main/dist/schemanix-mediawiki.user.js)** · [MediaWiki Manual](MANUAL-MEDIAWIKI.md)
+>
+> *Once installed, open any supported page and press **`Alt+Ctrl+\``** (or click the Tampermonkey menu item) to toggle the terminal.*
+
+---
+
 ## 🌟 What is Schemanix?
 
 **Schemanix** is a portable virtual operating system layer and POSIX-compliant shell that mounts structured remote backends (GraphQL schemas, REST APIs, and object graphs) as a navigable hierarchical JSON-tree filesystem.
