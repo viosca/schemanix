@@ -5,3 +5,4 @@ export * from "./server.js";
 export * from "./resources.js";
 export * from "./prompts.js";
 export * from "./node-site-resolver.js";
+export * from "./cli.js";

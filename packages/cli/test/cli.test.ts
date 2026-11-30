@@ -57,6 +57,14 @@ describe("@schemanix/cli", () => {
     });
     expect(hRes.exitCode).toBe(0);
     expect(hRes.stdout).toContain("Usage: snx");
+    expect(hRes.stdout).toContain("snx mcp");
+
+    const mcpHelpRes = await runCli(["mcp", "--help"], {
+      writeOut: (t) => out.push(t),
+      writeErr: (t) => err.push(t)
+    });
+    expect(mcpHelpRes.exitCode).toBe(0);
+    expect(mcpHelpRes.stdout).toContain("schemanix-mcp");
 
     const badRes = await runCli(["--unknown-flag"], {
       writeOut: (t) => out.push(t),

@@ -123,7 +123,7 @@ Rather than wrapping individual GraphQL queries or REST endpoints into dozens of
 ### Phase 3: CLI Binary (`schemanix-mcp` / `snx-mcp`), `snx mcp` Alias & Documentation
 *Goal: Ready-to-run stdio MCP server for Claude Desktop, Antigravity, Cursor, and VS Code.*
 
-- [ ] **Milestone 3.1: Stdio CLI Entrypoint & `snx mcp` Subcommand**
+- [x] **Milestone 3.1: Stdio CLI Entrypoint & `snx mcp` Subcommand**
   - Implement `packages/mcp/src/cli.ts` & `src/bin.ts` (`StdioServerTransport`, strict `stderr`-only logging, all CLI flags & `--help`), plus runtime `snx mcp` subcommand delegation in `@schemanix/cli`.
   - **Verification:** Child-process stdio integration test spawning the built `dist/bin.js` over real stdin/stdout pipes and executing an MCP handshake + `snx_exec` call (verifying zero stdout pollution).
 - [ ] **Milestone 3.2: `MANUAL-MCP.md` & Top-Level Docs (`README.md`, `ARCHITECTURE.md`)**

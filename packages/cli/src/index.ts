@@ -166,6 +166,7 @@ function getHelpText(): string {
     "Usage: snx [options] [command...]",
     "       snx serve [options]       Start loopback WebDAV server (127.0.0.1)",
     "       snx mount [S:] [options]  Mount Schemanix VFS as a drive via rclone + WinFsp",
+    "       snx mcp [options]         Start Model Context Protocol (MCP) stdio server",
     "",
     "Options:",
     "  -c, --command <cmd>     Execute command string and exit",
@@ -270,12 +271,16 @@ const VALUE_TAKING_FLAGS = new Set([
   "--port",
   "--records-as",
   "--json-as",
-  "--rclone-bin"
+  "--rclone-bin",
+  "--local-max-bytes",
+  "--max-output-bytes",
+  "--timeout-ms",
+  "--max-sessions"
 ]);
 
 function extractSubcommand(
   argv: string[]
-): { subcommand: "serve" | "mount" | null; subArgv: string[] } {
+): { subcommand: "serve" | "mount" | "mcp" | null; subArgv: string[] } {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--") break;
@@ -285,7 +290,7 @@ function extractSubcommand(
       }
       continue;
     }
-    if (arg === "serve" || arg === "mount") {
+    if (arg === "serve" || arg === "mount" || arg === "mcp") {
       return {
         subcommand: arg,
         subArgv: [...argv.slice(0, i), ...argv.slice(i + 1)]
@@ -597,7 +602,39 @@ export async function runMountCommand(
 }
 
 /**
- * Parses CLI flags and runs a subcommand (`serve`, `mount`), one-shot command, or interactive REPL.
+ * Executes `snx mcp` by dynamically loading `@schemanix/mcp` (preserving an acyclic build DAG).
+ */
+export async function runMcpCommand(
+  argv: string[],
+  deps: RunCliDependencies = {}
+): Promise<CliRunResult> {
+  const writeErr = deps.writeErr ?? ((t: string) => process.stderr.write(t));
+  try {
+    const mcpSpecifier = "@schemanix/mcp";
+    const mcpMod = (await import(mcpSpecifier)) as {
+      runMcpCli: (
+        args: string[],
+        options?: {
+          writeOut?: (text: string) => void;
+          writeErr?: (text: string) => void;
+          signal?: AbortSignal;
+        }
+      ) => Promise<CliRunResult>;
+    };
+    return await mcpMod.runMcpCli(argv, {
+      writeOut: deps.writeOut,
+      writeErr: deps.writeErr,
+      signal: deps.signal
+    });
+  } catch (err) {
+    const stderr = `Failed to start '@schemanix/mcp': ${err instanceof Error ? err.message : String(err)}\n`;
+    writeErr(stderr);
+    return { exitCode: 1, stdout: "", stderr };
+  }
+}
+
+/**
+ * Parses CLI flags and runs a subcommand (`serve`, `mount`, `mcp`), one-shot command, or interactive REPL.
  */
 export async function runCli(
   argv: string[],
@@ -609,6 +646,9 @@ export async function runCli(
   }
   if (subcommand === "mount") {
     return runMountCommand(subArgv, deps);
+  }
+  if (subcommand === "mcp") {
+    return runMcpCommand(subArgv, deps);
   }
 
   const parsed = parsePosixFlags(argv, {

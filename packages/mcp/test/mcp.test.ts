@@ -1,6 +1,9 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
 import { SchemanixVFS, VFSError, type HttpTransport } from "@schemanix/core";
@@ -13,6 +16,8 @@ import {
   createSchemanixMcpServer,
   detectDefaultMcpSite,
   normalizeMcpSiteKey,
+  parseMcpCliArgs,
+  runMcpCli,
   truncateUtf8Output
 } from "@schemanix/mcp";
 import { ShellSession } from "@schemanix/shell";
@@ -843,6 +848,102 @@ describe("@schemanix/mcp Milestone 2.2", () => {
       ).rejects.toThrow(/EACCES/);
     } finally {
       await lockedConn.close();
+    }
+  });
+});
+
+describe("@schemanix/mcp Milestone 3.1", () => {
+  it("parses MCP CLI flags, handles --help / --version / errors, and rejects invalid combinations", async () => {
+    const parsed = parseMcpCliArgs([
+      "--site",
+      "uesp",
+      "--lock-site",
+      "--read-only",
+      "--timeout-ms",
+      "5000",
+      "--max-output-bytes",
+      "8192"
+    ]);
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.config).toMatchObject({
+      site: "uesp",
+      lockSite: true,
+      readOnly: true,
+      defaultTimeoutMs: 5000,
+      maxOutputBytes: 8192
+    });
+
+    const helpRes = await runMcpCli(["--help"], {
+      writeOut: () => undefined,
+      writeErr: () => undefined
+    });
+    expect(helpRes.exitCode).toBe(0);
+    expect(helpRes.stdout).toContain("schemanix-mcp");
+    expect(helpRes.stdout).toContain("--lock-site");
+
+    const verRes = await runMcpCli(["-v"], {
+      writeOut: () => undefined,
+      writeErr: () => undefined
+    });
+    expect(verRes.exitCode).toBe(0);
+    expect(verRes.stdout.trim()).toBe(`schemanix-mcp v${MCP_SERVER_VERSION}`);
+
+    const conflictRes = await runMcpCli(["--local", "./tmp", "--no-local"], {
+      writeOut: () => undefined,
+      writeErr: () => undefined
+    });
+    expect(conflictRes.exitCode).toBe(2);
+    expect(conflictRes.stderr).toContain("Cannot combine");
+
+    const badFlagRes = await runMcpCli(["--unknown-mcp-flag"], {
+      writeOut: () => undefined,
+      writeErr: () => undefined
+    });
+    expect(badFlagRes.exitCode).toBe(2);
+  });
+
+  it("serves pure JSON-RPC over real child-process stdio pipes (dist/bin.js)", async () => {
+    const binPath = path.resolve("packages/mcp/dist/bin.js");
+    if (!fs.existsSync(binPath)) {
+      execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["run", "build", "-w", "@schemanix/mcp"], {
+        stdio: "ignore"
+      });
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "snx-mcp-stdio-"));
+    fs.writeFileSync(path.join(tmpDir, "hello.json"), '{"greeting":"hello over stdio"}\n', "utf8");
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [binPath, "--local", tmpDir, "--read-only"],
+      stderr: "pipe"
+    });
+    const client = new Client({ name: "schemanix-stdio-test", version: "1.0.0" });
+
+    try {
+      await client.connect(transport);
+      const tools = await client.listTools();
+      expect(tools.tools.map((t) => t.name).sort()).toEqual(["snx_exec", "snx_sites"]);
+
+      const execRes = await client.callTool({
+        name: "snx_exec",
+        arguments: { command: "json .greeting /local/hello.json" }
+      });
+      expect(execRes.isError).not.toBe(true);
+      expect((execRes.content[0] as { text: string }).text).toContain('"hello over stdio"');
+
+      const resRead = await client.readResource({ uri: "snx://local/hello.json/greeting" });
+      expect(resRead.contents[0].text).toBe("hello over stdio");
+
+      const roWrite = await client.callTool({
+        name: "snx_exec",
+        arguments: { command: "echo blocked > /local/hello.json" }
+      });
+      expect(roWrite.isError).toBe(true);
+      expect((roWrite.content[0] as { text: string }).text).toContain("EROFS");
+    } finally {
+      await client.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
