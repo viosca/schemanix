@@ -10,6 +10,10 @@ import {
   normalizeMcpSiteKey,
   type McpSiteResolver
 } from "./session-pool.js";
+import {
+  createSchemanixMcpServer,
+  type SchemanixMcpServerHandle
+} from "./server.js";
 
 export interface NodeMcpPoolConfig {
   site?: string;
@@ -144,4 +148,17 @@ export function getRegisteredMcpDrivers(): Array<{
     aliases: [...(reg.aliases ?? [])],
     description: reg.description
   }));
+}
+
+/**
+ * Convenience factory creating a Node/CLI-backed `SchemanixMcpServerHandle`.
+ */
+export function createNodeSchemanixMcpServer(
+  config: NodeMcpPoolConfig = {}
+): SchemanixMcpServerHandle {
+  const pool = createNodeMcpSessionPool(config);
+  return createSchemanixMcpServer({
+    pool,
+    drivers: getRegisteredMcpDrivers()
+  });
 }

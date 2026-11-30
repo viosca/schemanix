@@ -103,7 +103,7 @@ Rather than wrapping individual GraphQL queries or REST endpoints into dozens of
   - Implement quota-bounded `InMemoryLocalFsDriver` (matching `BrowserLocalFsDriver` / `NodeLocalFsDriver` `.json` `j:rw` semantics) and `ReadOnlyDriverWrapper`.
 - [x] **Milestone 1.2: `McpSessionPool` & Privilege-Locked Driver Factory**
   - Implement lazy multi-site `ShellSession` pool with shared `/local`, `--lock-site` enforcement, operator-locked `allowPublicEdit` (blocking shell-env privilege escalation), default zero-auth site fallback (`wikipedia` when no `--site`/`--driver`/`AID_TOKEN` is set), per-call `cwd` & `stdin` support, `AbortSignal` + timeout cancellation, and UTF-8-safe output truncation.
-- [ ] **Milestone 1.3: `createSchemanixMcpServer()` & In-Memory MCP Test Suite**
+- [x] **Milestone 1.3: `createSchemanixMcpServer()` & In-Memory MCP Test Suite**
   - Wire `@modelcontextprotocol/sdk` (`McpServer`) with `snx_exec` and `snx_sites`.
   - **Verification:** Vitest suite (`packages/mcp/test/mcp.test.ts`) using `@modelcontextprotocol/sdk` `Client` + `InMemoryTransport` testing multi-site execution, shared `/local` cross-site `cp`, `stdin` piping, `--read-only`, `--lock-site`, shell-env privilege escalation blocking, output truncation, and timeout cancellation.
 

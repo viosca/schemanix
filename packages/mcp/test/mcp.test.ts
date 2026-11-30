@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
 import { SchemanixVFS, VFSError, type HttpTransport } from "@schemanix/core";
 import { MediaWikiDriver } from "@schemanix/driver-mediawiki";
@@ -8,6 +10,7 @@ import {
   MCP_SERVER_VERSION,
   McpSessionPool,
   ReadOnlyDriverWrapper,
+  createSchemanixMcpServer,
   detectDefaultMcpSite,
   normalizeMcpSiteKey,
   truncateUtf8Output
@@ -129,8 +132,8 @@ describe("@schemanix/mcp Milestone 1.1", () => {
     expect(VFSError.erofs("/").code).toBe("EROFS");
   });
 
-  it("keeps memory-local-driver.ts, readonly-driver.ts, and session-pool.ts free of node:* imports (Rule 4)", () => {
-    for (const file of ["memory-local-driver.ts", "readonly-driver.ts", "session-pool.ts"]) {
+  it("keeps memory-local-driver.ts, readonly-driver.ts, session-pool.ts, and server.ts free of node:* imports (Rule 4)", () => {
+    for (const file of ["memory-local-driver.ts", "readonly-driver.ts", "session-pool.ts", "server.ts"]) {
       const src = fs.readFileSync(path.resolve("packages/mcp/src", file), "utf8");
       expect(src).not.toMatch(/from\s+["']node:/);
     }
@@ -437,5 +440,207 @@ describe("@schemanix/mcp Milestone 1.2", () => {
     expect(detectDefaultMcpSite({ env: {} })).toBe("wikipedia");
     expect(detectDefaultMcpSite({ env: { AID_TOKEN: "jwt-123" } })).toBe("aid");
     expect(detectDefaultMcpSite({ site: "uesp", env: { AID_TOKEN: "jwt-123" } })).toBe("uesp");
+  });
+});
+
+async function connectInMemoryMcpClient(
+  handle: ReturnType<typeof createSchemanixMcpServer>
+): Promise<{ client: Client; close: () => Promise<void> }> {
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "schemanix-test-client", version: "1.0.0" });
+  await Promise.all([
+    handle.mcpServer.connect(serverTransport),
+    client.connect(clientTransport)
+  ]);
+  return {
+    client,
+    close: async () => {
+      await client.close();
+      await handle.close();
+    }
+  };
+}
+
+describe("@schemanix/mcp Milestone 1.3", () => {
+  it("exposes snx_exec and snx_sites over InMemoryTransport with multi-site /local transfer and stdin", async () => {
+    const wikiDriver = new InMemoryLocalFsDriver();
+    await wikiDriver.mkdir("/pages/Alan Turing");
+    await wikiDriver.writeFile("/pages/Alan Turing/summary", "Alan Mathison Turing OBE FRS.\n");
+
+    const aidDriver = new InMemoryLocalFsDriver();
+    await aidDriver.mkdir("/cards");
+
+    const pool = new McpSessionPool({
+      defaultSite: "wikipedia",
+      resolveSite: ({ site }) => {
+        if (site === "wikipedia") {
+          return { siteKey: site, driverId: "mediawiki", driver: wikiDriver };
+        }
+        if (site === "aid") {
+          return { siteKey: site, driverId: "aid", driver: aidDriver };
+        }
+        throw new Error(`Unknown site: ${site}`);
+      }
+    });
+
+    const handle = createSchemanixMcpServer({
+      pool,
+      drivers: [
+        { id: "mediawiki", aliases: ["mw", "wiki"], description: "MediaWiki Action API driver" },
+        { id: "aid", aliases: ["aidungeon"], description: "AI Dungeon GraphQL driver" }
+      ]
+    });
+
+    const { client, close } = await connectInMemoryMcpClient(handle);
+    try {
+      const toolsRes = await client.listTools();
+      expect(toolsRes.tools.map((t) => t.name).sort()).toEqual(["snx_exec", "snx_sites"]);
+      const execTool = toolsRes.tools.find((t) => t.name === "snx_exec")!;
+      expect(execTool.annotations?.readOnlyHint).toBe(false);
+      expect(execTool.description).toContain("mediawiki (mw, wiki)");
+
+      // snx_sites probes wikipedia
+      const sitesRes = await client.callTool({
+        name: "snx_sites",
+        arguments: { site: "wikipedia" }
+      });
+      expect(sitesRes.isError).not.toBe(true);
+      const sitesPayload = JSON.parse((sitesRes.content[0] as { text: string }).text);
+      expect(sitesPayload.defaultSite).toBe("wikipedia");
+      expect(sitesPayload.probedSession.site).toBe("wikipedia");
+      expect(sitesPayload.registeredDrivers).toHaveLength(2);
+
+      // Multi-site cross-transfer via shared /local
+      const stageRes = await client.callTool({
+        name: "snx_exec",
+        arguments: {
+          site: "wikipedia",
+          command: "cat '/pages/Alan Turing/summary' > /local/turing.md"
+        }
+      });
+      expect(stageRes.isError).not.toBe(true);
+
+      const cpRes = await client.callTool({
+        name: "snx_exec",
+        arguments: {
+          site: "aid",
+          command: "cp /local/turing.md /cards/Turing.md"
+        }
+      });
+      expect(cpRes.isError).not.toBe(true);
+      expect(await aidDriver.readFile("/cards/Turing.md", "utf-8")).toBe(
+        "Alan Mathison Turing OBE FRS.\n"
+      );
+
+      // stdin piping + json query
+      const stdinRes = await client.callTool({
+        name: "snx_exec",
+        arguments: {
+          site: "aid",
+          command: "cat > /cards/meta.json && json .role /cards/meta.json",
+          stdin: '{"role":"cryptanalyst"}\n'
+        }
+      });
+      expect(stdinRes.isError).not.toBe(true);
+      expect((stdinRes.content[0] as { text: string }).text).toContain('"cryptanalyst"');
+
+      // Non-zero command returns isError=true without dropping the MCP connection
+      const missingRes = await client.callTool({
+        name: "snx_exec",
+        arguments: { command: "cat /does-not-exist" }
+      });
+      expect(missingRes.isError).toBe(true);
+      expect((missingRes.content[0] as { text: string }).text).toContain("ENOENT");
+    } finally {
+      await close();
+    }
+  });
+
+  it("enforces --lock-site, --read-only, privilege lock, and timeout cancellation over MCP JSON-RPC", async () => {
+    const { transport, edits } = createMockMediaWikiTransport();
+    const mwDriver = new MediaWikiDriver({
+      site: "wikipedia",
+      transport,
+      oauthToken: "test-oauth-token",
+      allowPublicEdit: false
+    });
+
+    const lockedHandle = createSchemanixMcpServer({
+      pool: new McpSessionPool({
+        defaultSite: "wikipedia",
+        lockSite: true,
+        allowPublicEdit: false,
+        resolveSite: ({ site }) => ({ siteKey: site, driverId: "mediawiki", driver: mwDriver })
+      })
+    });
+
+    const lockedConn = await connectInMemoryMcpClient(lockedHandle);
+    try {
+      const deniedExec = await lockedConn.client.callTool({
+        name: "snx_exec",
+        arguments: { site: "aid", command: "ls /" }
+      });
+      expect(deniedExec.isError).toBe(true);
+      expect((deniedExec.content[0] as { text: string }).text).toContain("EACCES");
+
+      const deniedSites = await lockedConn.client.callTool({
+        name: "snx_sites",
+        arguments: { site: "aid" }
+      });
+      expect(deniedSites.isError).toBe(true);
+      expect((deniedSites.content[0] as { text: string }).text).toContain("EACCES");
+
+      // Privilege escalation via SNX_MW_ALLOW_PUBLIC_EDIT=1 stays blocked
+      const escRes = await lockedConn.client.callTool({
+        name: "snx_exec",
+        arguments: {
+          command: `export SNX_MW_ALLOW_PUBLIC_EDIT=1 && echo x > '/pages/Alan Turing/source'`
+        }
+      });
+      expect(escRes.isError).toBe(true);
+      expect((escRes.content[0] as { text: string }).text).toContain("EROFS");
+      expect(edits).toHaveLength(0);
+
+      // Timeout cancellation over MCP tool call
+      const watchRes = await lockedConn.client.callTool({
+        name: "snx_exec",
+        arguments: {
+          command: "watch -n 1 echo tick",
+          timeoutMs: 75
+        }
+      });
+      expect(watchRes.isError).toBe(true);
+      const watchText = (watchRes.content[0] as { text: string }).text;
+      expect(watchText).toContain("[exit: 124");
+      expect(watchText).toContain("timed out");
+    } finally {
+      await lockedConn.close();
+    }
+
+    // --read-only server advertises readOnlyHint=true and rejects writes with EROFS
+    const memDriver = new InMemoryLocalFsDriver();
+    await memDriver.writeFile("/a.txt", "hello\n");
+    const roHandle = createSchemanixMcpServer({
+      pool: new McpSessionPool({
+        defaultSite: "mem",
+        readOnly: true,
+        resolveSite: ({ site }) => ({ siteKey: site, driverId: "mem", driver: memDriver })
+      })
+    });
+    const roConn = await connectInMemoryMcpClient(roHandle);
+    try {
+      const toolsRes = await roConn.client.listTools();
+      expect(toolsRes.tools.find((t) => t.name === "snx_exec")?.annotations?.readOnlyHint).toBe(
+        true
+      );
+      const writeRes = await roConn.client.callTool({
+        name: "snx_exec",
+        arguments: { command: "echo blocked > /a.txt" }
+      });
+      expect(writeRes.isError).toBe(true);
+      expect((writeRes.content[0] as { text: string }).text).toContain("EROFS");
+    } finally {
+      await roConn.close();
+    }
   });
 });
