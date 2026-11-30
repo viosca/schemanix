@@ -114,7 +114,7 @@ Rather than wrapping individual GraphQL queries or REST endpoints into dozens of
 
 - [x] **Milestone 2.1: `snx://{site}/{+path}` Resource Templates, Listings & MIME Inference**
   - Implement `resources/templates/list`, `resources/list` (active site entrypoints + staged `/local` files), and `resources/read` (JSON/Markdown/Wikitext/YAML MIME mapping + directory preview fallback).
-- [ ] **Milestone 2.2: Driver-Aware MCP Prompts**
+- [x] **Milestone 2.2: Driver-Aware MCP Prompts**
   - Expose `schemanix-quickstart` and dynamic driver manual prompts (`prompts/list`, `prompts/get`) backed by `driver.manualTopics` & `driver.scopeDescriptions`.
   - **Verification:** End-to-end MCP client tests covering `listResources`, `listResourceTemplates`, `readResource` (including `snx://wikipedia/...`, `snx://local/...`, `ENOENT`, and `--lock-site`), and `getPrompt`.
 

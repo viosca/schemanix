@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { registerSchemanixMcpPrompts } from "./prompts.js";
 import { registerSchemanixMcpResources } from "./resources.js";
 import type { McpSessionPool } from "./session-pool.js";
 
@@ -174,6 +175,7 @@ export function createSchemanixMcpServer(
   );
 
   registerSchemanixMcpResources(mcpServer, pool);
+  registerSchemanixMcpPrompts(mcpServer, pool, drivers);
 
   return {
     mcpServer,

@@ -132,13 +132,14 @@ describe("@schemanix/mcp Milestone 1.1", () => {
     expect(VFSError.erofs("/").code).toBe("EROFS");
   });
 
-  it("keeps memory-local-driver.ts, readonly-driver.ts, session-pool.ts, server.ts, and resources.ts free of node:* imports (Rule 4)", () => {
+  it("keeps memory-local-driver.ts, readonly-driver.ts, session-pool.ts, server.ts, resources.ts, and prompts.ts free of node:* imports (Rule 4)", () => {
     for (const file of [
       "memory-local-driver.ts",
       "readonly-driver.ts",
       "session-pool.ts",
       "server.ts",
-      "resources.ts"
+      "resources.ts",
+      "prompts.ts"
     ]) {
       const src = fs.readFileSync(path.resolve("packages/mcp/src", file), "utf8");
       expect(src).not.toMatch(/from\s+["']node:/);
@@ -753,6 +754,92 @@ describe("@schemanix/mcp Milestone 2.1", () => {
     try {
       await expect(
         lockedConn.client.readResource({ uri: "snx://aid/cards" })
+      ).rejects.toThrow(/EACCES/);
+    } finally {
+      await lockedConn.close();
+    }
+  });
+});
+
+describe("@schemanix/mcp Milestone 2.2", () => {
+  it("exposes schemanix-quickstart, driver-guide, and per-driver prompts synthesized from driver metadata", async () => {
+    const { transport } = createMockMediaWikiTransport();
+    const mwDriver = new MediaWikiDriver({
+      site: "wikipedia",
+      transport
+    });
+    const aidMockDriver = new InMemoryLocalFsDriver();
+
+    const pool = new McpSessionPool({
+      defaultSite: "wikipedia",
+      resolveSite: ({ site }) => {
+        if (site === "wikipedia") {
+          return { siteKey: site, driverId: "mediawiki", driver: mwDriver };
+        }
+        if (site === "aid") {
+          return { siteKey: site, driverId: "aid", driver: aidMockDriver };
+        }
+        throw new Error(`Unknown site: ${site}`);
+      }
+    });
+
+    const handle = createSchemanixMcpServer({
+      pool,
+      drivers: [
+        { id: "mediawiki", aliases: ["mw", "wiki"], description: "MediaWiki Action API driver" },
+        { id: "aid", aliases: ["aidungeon"], description: "AI Dungeon GraphQL driver" }
+      ]
+    });
+
+    const { client, close } = await connectInMemoryMcpClient(handle);
+    try {
+      const listed = await client.listPrompts();
+      expect(listed.prompts.map((p) => p.name).sort()).toEqual([
+        "aid-guide",
+        "driver-guide",
+        "mediawiki-guide",
+        "schemanix-quickstart"
+      ]);
+
+      const quickstart = await client.getPrompt({
+        name: "schemanix-quickstart",
+        arguments: { goal: "Research Alan Turing" }
+      });
+      const qsText = (quickstart.messages[0].content as { text: string }).text;
+      expect(qsText).toContain("j:ro");
+      expect(qsText).toContain("/local");
+      expect(qsText).toContain("mediawiki");
+      expect(qsText).toContain("Research Alan Turing");
+
+      const mwGuide = await client.getPrompt({
+        name: "mediawiki-guide",
+        arguments: { task: "Inspect Turing sections" }
+      });
+      const mwText = (mwGuide.messages[0].content as { text: string }).text;
+      expect(mwText).toContain("/pages");
+      expect(mwText).toContain("/wikidata");
+      expect(mwText).toContain("watchers");
+      expect(mwText).toContain("[redir]");
+      expect(mwText).toContain("Inspect Turing sections");
+    } finally {
+      await close();
+    }
+
+    // --lock-site blocks driver-guide for disallowed site
+    const lockedHandle = createSchemanixMcpServer({
+      pool: new McpSessionPool({
+        defaultSite: "wikipedia",
+        lockSite: true,
+        resolveSite: ({ site }) => ({ siteKey: site, driverId: "mediawiki", driver: mwDriver })
+      })
+    });
+    const lockedConn = await connectInMemoryMcpClient(lockedHandle);
+    try {
+      await expect(
+        lockedConn.client.getPrompt({
+          name: "driver-guide",
+          arguments: { site: "aid" }
+        })
       ).rejects.toThrow(/EACCES/);
     } finally {
       await lockedConn.close();
