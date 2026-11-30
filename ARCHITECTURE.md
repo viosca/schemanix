@@ -18,7 +18,7 @@ schemanix/
 │   └── schemanix-mediawiki.user.js    # Standalone Wikipedia / MediaWiki Tampermonkey bundle
 ├── packages/
 │   ├── core/                          # @schemanix/core — VFS Kernel, Inode Cache, Mounts, Rate Limiter, Transports
-│   ├── shell/                         # @schemanix/shell — Pluggable Shell IR, AST Adapters, picomatch, aid-getopt, Builtins
+│   ├── shell/                         # @schemanix/shell — Pluggable Shell IR, AST Adapters, picomatch, ungetopt, Builtins
 │   ├── driver-aid/                    # @schemanix/driver-aid — AI Dungeon GraphQL Schema Driver + js-yaml Serializer
 │   ├── driver-mediawiki/              # @schemanix/driver-mediawiki — Universal MediaWiki Action API + Wikibase Driver
 │   ├── cli/                           # @schemanix/cli — Node.js Terminal REPL, Driver Registry, WebDAV/rclone Mount, LocalFS
@@ -52,7 +52,7 @@ Schemanix models any structured remote Graph or REST backend as a virtual POSIX 
 │   - Pluggable ShellParser Adapter ➔ Normalized Shell IR          │
 │     • Default: UnbashParser (`unbash`, 0-dep POSIX/Bash AST)     │
 │     • Future Lite Adapters: `shell-quote` or Custom Tokenizer    │
-│   - Globbing (`picomatch`) & Option Parsing (`aid-getopt` POSIX) │
+│   - Globbing (`picomatch`) & Option Parsing (`ungetopt` POSIX)   │
 │   - Async Pipeline Executor (`|`, `>`, `>>`, `&&`, `||`, `;`)    │
 │   - Builtins: pwd, cd, ls, cat, grep, cp, mv, rm, ln, echo, edit │
 └────────────────────────────────┬─────────────────────────────────┘
@@ -96,7 +96,7 @@ Schemanix models any structured remote Graph or REST backend as a virtual POSIX 
   * **Primary Parser**: `UnbashParser` wrapping **`unbash`** (pure ESM, zero dependencies, ~30 KB minified).
   * **Alternative Lite Slots**: Easy ~100-line drop-in adapters for `shell-quote` or a custom micro-lexer if ultra-minimal builds are desired later.
 * **Globbing**: **`picomatch`** (zero dependencies) expands `*`, `?`, `[...]`, and `{a,b}` against cached `readdir()` entries.
-* **Flag Parsing**: **`aid-getopt`** invoked with opt-in **`{ mode: "posix" }`** (enabling clustered short flags like `ls -la` and `rm -rf`, strict `--long` options, and literal `.` / `..` path operands without touching `aid-getopt`'s default `"aid"` mode used by `Entity-Cards` and `Inner-Entity`).
+* **Flag Parsing**: **`ungetopt`** (zero dependencies, pure ESM/CJS) in strict POSIX/GNU mode (enabling clustered short flags like `ls -la` and `rm -rf`, attached arguments like `-n10`, strict `--long` options, Perl `Getopt::Long` compact specs, and literal `.` / `..` path operands with zero domain coupling).
 
 ### Layer 3: The Schemanix VFS Kernel (`@schemanix/core`)
 Exposes the async POSIX-like syscall contract:

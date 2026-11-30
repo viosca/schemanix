@@ -269,13 +269,15 @@ describe("@schemanix/shell", () => {
     ]);
   });
 
-  it("parses clustered POSIX flags and dot-paths via aid-getopt POSIX mode", () => {
+  it("parses clustered POSIX flags and dot-paths via ungetopt POSIX mode", () => {
     const res = parsePosixFlags(["-la", "..", "Molly.yaml"], {
       "long|l": false,
       "all|a": false
     });
     expect(res.flags.long).toBe(true);
     expect(res.flags.all).toBe(true);
+    expect(res.isPresent("long")).toBe(true);
+    expect(res.isPresent("missing")).toBe(false);
     expect(res.operands).toEqual(["..", "Molly.yaml"]);
     expect(res.errors).toEqual([]);
   });

@@ -106,7 +106,7 @@ export function parseMcpCliArgs(
   }
 
   const checkPositiveFlag = (flagName: string): string | undefined => {
-    if (!parsed.hasFlag(flagName)) return undefined;
+    if (!parsed.isPresent(flagName)) return undefined;
     const val = parsed.flags[flagName];
     if (typeof val !== "number" || !Number.isInteger(val) || val <= 0) {
       return `Invalid --${flagName} value '${String(val)}'. Expected a positive integer.`;
@@ -132,16 +132,16 @@ export function parseMcpCliArgs(
       allowPublicEdit: Boolean(parsed.flags["allow-public-edit"]),
       localDir: localDir || undefined,
       noLocal,
-      localMaxBytes: parsed.hasFlag("local-max-bytes")
+      localMaxBytes: parsed.isPresent("local-max-bytes")
         ? Number(parsed.flags["local-max-bytes"])
         : undefined,
-      maxOutputBytes: parsed.hasFlag("max-output-bytes")
+      maxOutputBytes: parsed.isPresent("max-output-bytes")
         ? Number(parsed.flags["max-output-bytes"])
         : undefined,
-      defaultTimeoutMs: parsed.hasFlag("timeout-ms")
+      defaultTimeoutMs: parsed.isPresent("timeout-ms")
         ? Number(parsed.flags["timeout-ms"])
         : undefined,
-      maxSessions: parsed.hasFlag("max-sessions")
+      maxSessions: parsed.isPresent("max-sessions")
         ? Number(parsed.flags["max-sessions"])
         : undefined,
       activeAdventureShortId: String(parsed.flags.adventure || "").trim() || undefined,

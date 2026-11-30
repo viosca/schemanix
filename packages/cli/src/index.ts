@@ -575,7 +575,7 @@ export async function runMountCommand(
   const exitCode = await mountWithRclone({
     vfs: session.vfs,
     target: parsed.operands[0],
-    port: parsed.hasFlag("port") ? validated.port : undefined,
+    port: parsed.isPresent("port") ? validated.port : undefined,
     readOnly: validated.readOnly,
     osExtensions: validated.osExtensions,
     recordsAs: validated.recordsAs,

@@ -13,10 +13,10 @@
   },
   "dependencies": {
     "@schemanix/core": "*",
-    "aid-getopt": "*",
     "js-yaml": "^4.1.0",
     "picomatch": "^4.0.7",
-    "unbash": "^6.0.5"
+    "unbash": "^6.0.5",
+    "ungetopt": "^1.0.0"
   },
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",

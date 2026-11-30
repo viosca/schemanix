@@ -1,4 +1,4 @@
-import AIDGetopt, { type GetoptOptions, type GetoptResult, type GetoptSpec } from "aid-getopt";
+import { posix as ungetoptPosix, type GetoptOptions, type GetoptResult, type GetoptSpec } from "ungetopt";
 import picomatch from "picomatch";
 import {
   parse as unbashParse,
@@ -340,14 +340,14 @@ export class UnbashParser implements ShellParser {
 export const defaultShellParser: ShellParser = new UnbashParser();
 
 /**
- * Parses POSIX/GNU CLI flags from pre-tokenized command arguments using aid-getopt's POSIX mode.
+ * Parses POSIX/GNU CLI flags from pre-tokenized command arguments using ungetopt's POSIX mode.
  */
 export function parsePosixFlags(
   args: string[],
   spec: GetoptSpec = {},
   options: Omit<GetoptOptions, "mode"> = {}
 ): GetoptResult {
-  return AIDGetopt.posix(args, spec, options);
+  return ungetoptPosix(args, spec, options);
 }
 
 /**

@@ -60,7 +60,7 @@ To maintain absolute portability, modularity, and runtime resilience across both
 * **Implementation Directives**:
   * **Never** import native Node modules (`node:fs`, `node:path`, `node:child_process`, `node:crypto`) inside `core`, `shell`, or universal schema drivers. (Host-specific drivers such as a Node `LocalFsDriver` belong strictly in `@schemanix/cli`).
   * Rely exclusively on web-standard primitives (`Uint8Array`, `TextEncoder`/`TextDecoder`, `AbortSignal`, Web `fetch`, ES Modules).
-  * Avoid heavy WASM/compiler monoliths in browser-targeted packages; prefer lightweight, zero-dependency, pure-JS libraries (`unbash`, `picomatch`, `aid-getopt`, `js-yaml`).
+  * Avoid heavy WASM/compiler monoliths in browser-targeted packages; prefer lightweight, zero-dependency, pure-JS libraries (`unbash`, `picomatch`, `ungetopt`, `js-yaml`).
 
 ---
 

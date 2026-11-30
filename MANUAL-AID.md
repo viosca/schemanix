@@ -97,7 +97,7 @@ Skip this unless you are testing a local git checkout or editing `@schemanix/web
 
 ### Prerequisites & Installation
 1. Install **Node.js 20+** and **Git**.
-2. Clone the repository with submodules (`aid-connector` and `aid-getopt`), install dependencies, and build:
+2. Clone the repository with its `aid-connector` submodule, install dependencies, and build:
    ```powershell
    git clone --recurse-submodules https://github.com/viosca/schemanix.git
    cd schemanix

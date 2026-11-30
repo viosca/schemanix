@@ -112,7 +112,7 @@ snx:/$ json '.claims' /wikidata/Q7251
 Schemanix combines clean custom kernel abstractions with focused, zero-bloat open-source building blocks:
 
 * **Terminal UI ("The Glass")**: **[Xterm.js](https://xtermjs.org/)** (`@xterm/xterm` + `@xterm/addon-fit`) renders VT100/ANSI output at 60 FPS inside a keyboard-isolated container with a built-in `Alt+Y` JSON/YAML and `Alt+D` pre-save diff editor modal.
-* **Pluggable Shell Engine (`@schemanix/shell`)**: Normalizes shell syntax into a lightweight **Schemanix Shell IR** behind a swappable `ShellParser` interface—powered by **`unbash`** (0-dep POSIX/Bash AST parser), **`picomatch`** (0-dep Bash globbing), and **`aid-getopt`** (POSIX short-flag clustering & GNU long options).
+* **Pluggable Shell Engine (`@schemanix/shell`)**: Normalizes shell syntax into a lightweight **Schemanix Shell IR** behind a swappable `ShellParser` interface—powered by **`unbash`** (0-dep POSIX/Bash AST parser), **`picomatch`** (0-dep Bash globbing), and **[`ungetopt`](https://github.com/viosca/ungetopt)** (0-dep POSIX/GNU & Perl `Getopt::Long` option parser).
 * **VFS Kernel (`@schemanix/core`)**: Async POSIX syscall layer (`stat`, `lstat`, `readdir`, `readFile`, `writeFile`, `rename`, `unlink`, `symlink`, `readlink`) with universal `j:*` JSON-tree traversal, LRU inode caching, collision-safe entity ID mapping, `AbortSignal` (`Ctrl+C`) cancellation, and token-bucket rate limiting.
 * **Schema & User-Space Views**: Universal JSON-tree lens in `@schemanix/core` paired with **`js-yaml`** user-space `JSON ⇄ YAML` conversion across `/bin/json`, `/bin/yaml`, `less -y`, and `nano -y` (`Alt+Y` + `Alt+D` diff preview) in both Node.js and browser userscripts.
 
@@ -125,7 +125,7 @@ Schemanix combines clean custom kernel abstractions with focused, zero-bloat ope
 * **[MANUAL-MCP.md](MANUAL-MCP.md)**: **MCP Server & AI Agent Guide** — Connect Claude Desktop, Antigravity, Cursor, VS Code, or Claude Code via `schemanix-mcp` / `snx mcp` with multi-site sessions, `snx://` resources, `/local` cross-site staging, and sandboxing flags.
 * **[GOLDEN_RULES.md](GOLDEN_RULES.md)**: **Mandatory Developer Tenets** — 7 golden rules guaranteeing cross-platform portability, zero kernel domain leakage, universal runtime compatibility, and safety guardrails.
 * **[ARCHITECTURE.md](ARCHITECTURE.md)**: Monorepo topology, 4-layer architecture, swappable `ShellParser` IR, VFS syscall contract, and `@schemanix/driver-aid` design.
-* **[PLANNING.md](PLANNING.md)**: Session-by-session implementation roadmap, `aid-getopt` POSIX mode prerequisite, and verification checkpoints.
+* **[PLANNING.md](PLANNING.md)**: Initial monorepo implementation roadmap and verification checkpoints.
 * **[docs/PLAN-MEDIAWIKI.md](docs/PLAN-MEDIAWIKI.md)**: Multi-platform decoupling & universal MediaWiki + Wikibase driver architecture and milestone checklist.
 * **[docs/PLAN-MCP.md](docs/PLAN-MCP.md)**: Model Context Protocol server (`@schemanix/mcp`) architecture, security model, and milestone checklist.
 
