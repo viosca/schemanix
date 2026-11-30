@@ -126,7 +126,7 @@ Rather than wrapping individual GraphQL queries or REST endpoints into dozens of
 - [x] **Milestone 3.1: Stdio CLI Entrypoint & `snx mcp` Subcommand**
   - Implement `packages/mcp/src/cli.ts` & `src/bin.ts` (`StdioServerTransport`, strict `stderr`-only logging, all CLI flags & `--help`), plus runtime `snx mcp` subcommand delegation in `@schemanix/cli`.
   - **Verification:** Child-process stdio integration test spawning the built `dist/bin.js` over real stdin/stdout pipes and executing an MCP handshake + `snx_exec` call (verifying zero stdout pollution).
-- [ ] **Milestone 3.2: `MANUAL-MCP.md` & Top-Level Docs (`README.md`, `ARCHITECTURE.md`)**
+- [x] **Milestone 3.2: `MANUAL-MCP.md` & Top-Level Docs (`README.md`, `ARCHITECTURE.md`)**
   - Author `MANUAL-MCP.md` with copy-paste configurations for Claude Desktop, Antigravity, Cursor, VS Code, and Windsurf; multi-site agent workflow examples; and sandboxing flag reference.
   - Update `README.md`, `ARCHITECTURE.md`, and `.github/workflows/sync.yml` (if needed — note `sync.yml` already runs `npm test` and `npm run build` across all workspaces).
 

@@ -9,7 +9,7 @@ This document outlines the monorepo package structure, subsystem boundaries, VFS
 
 ## 1. Monorepo Package Topology
 
-Schemanix is organized as a 6-package TypeScript/ESM workspace monorepo so compiler boundaries prevent domain leakage into the kernel or shell:
+Schemanix is organized as a 7-package TypeScript/ESM workspace monorepo so compiler boundaries prevent domain leakage into the kernel or shell:
 
 ```
 schemanix/
@@ -22,11 +22,13 @@ schemanix/
 │   ├── driver-aid/                    # @schemanix/driver-aid — AI Dungeon GraphQL Schema Driver + js-yaml Serializer
 │   ├── driver-mediawiki/              # @schemanix/driver-mediawiki — Universal MediaWiki Action API + Wikibase Driver
 │   ├── cli/                           # @schemanix/cli — Node.js Terminal REPL, Driver Registry, WebDAV/rclone Mount, LocalFS
+│   ├── mcp/                           # @schemanix/mcp — MCP Stdio Server, Multi-Site Session Pool, snx:// Resources, Prompts
 │   └── web/                           # @schemanix/web — Xterm.js UI, Scoped Modal Host, Key-Trap, Site Bridges, Browser FSA
 ├── GOLDEN_RULES.md
 ├── ARCHITECTURE.md
 ├── MANUAL-AID.md
 ├── MANUAL-MEDIAWIKI.md
+├── MANUAL-MCP.md
 ├── PLANNING.md
 └── package.json                       # NPM Workspaces root
 ```
@@ -42,6 +44,7 @@ Schemanix models any structured remote Graph or REST backend as a virtual POSIX 
 │ Layer 1: Presentation / Terminal UI ("The Glass")                │
 │   - Browser (@schemanix/web): Xterm.js + FitAddon + Scoped Modal │
 │   - Desktop (@schemanix/cli): Node TTY / Readline REPL           │
+│   - AI Agents (@schemanix/mcp): MCP Tools, snx:// URIs & Prompts │
 └────────────────────────────────┬─────────────────────────────────┘
                                  │ Keystrokes, Signals (Ctrl+C AbortSignal), ANSI stdout/stderr
 ┌────────────────────────────────▼─────────────────────────────────┐
@@ -181,3 +184,6 @@ Maps AI Dungeon's flat relational GraphQL backend (`https://api.aidungeon.com/gr
    * Executable as `schemanix` or `snx` with pluggable `--driver` / `--site` selection (`aid`, `wikipedia`, `uesp`, any MediaWiki `api.php` URL).
    * Supports `snx serve` and `snx mount` (`rclone` + WinFsp) with driver/site-qualified Explorer volume labels (`Schemanix-AID`, `Schemanix-Wikipedia`, ...).
    * Mounts a designated local host directory at `/local` via `node:fs` so standard `cp -r ... /local/backup/` works out of the box.
+3. **`@schemanix/mcp` (Model Context Protocol Stdio Server)**:
+   * Executable as `schemanix-mcp`, `snx-mcp`, or `snx mcp` for Claude Desktop, Antigravity, Cursor, VS Code, and Claude Code.
+   * Hosts a stateful multi-site `McpSessionPool` exposing `snx_exec` and `snx_sites`, `snx://{site}/{+path}` MCP Resources, and driver-aware MCP Prompts, with an isolated `InMemoryLocalFsDriver` `/local` scratchpad by default and operator-locked Rule-7 sandboxing.
