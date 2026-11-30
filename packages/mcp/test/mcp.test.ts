@@ -1,11 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { SchemanixVFS, VFSError } from "@schemanix/core";
+import { SchemanixVFS, VFSError, type HttpTransport } from "@schemanix/core";
+import { MediaWikiDriver } from "@schemanix/driver-mediawiki";
 import {
   InMemoryLocalFsDriver,
   MCP_SERVER_VERSION,
-  ReadOnlyDriverWrapper
+  McpSessionPool,
+  ReadOnlyDriverWrapper,
+  detectDefaultMcpSite,
+  normalizeMcpSiteKey,
+  truncateUtf8Output
 } from "@schemanix/mcp";
 import { ShellSession } from "@schemanix/shell";
 
@@ -124,10 +129,313 @@ describe("@schemanix/mcp Milestone 1.1", () => {
     expect(VFSError.erofs("/").code).toBe("EROFS");
   });
 
-  it("keeps memory-local-driver.ts and readonly-driver.ts free of node:* imports (Rule 4)", () => {
-    for (const file of ["memory-local-driver.ts", "readonly-driver.ts"]) {
+  it("keeps memory-local-driver.ts, readonly-driver.ts, and session-pool.ts free of node:* imports (Rule 4)", () => {
+    for (const file of ["memory-local-driver.ts", "readonly-driver.ts", "session-pool.ts"]) {
       const src = fs.readFileSync(path.resolve("packages/mcp/src", file), "utf8");
       expect(src).not.toMatch(/from\s+["']node:/);
     }
+  });
+});
+
+function createMockMediaWikiTransport(): {
+  transport: HttpTransport;
+  edits: Array<{ title: string; text: string; summary?: string }>;
+} {
+  const edits: Array<{ title: string; text: string; summary?: string }> = [];
+  const transport: HttpTransport = {
+    async fetch(url, init) {
+      const parsed = new URL(url);
+      const params = parsed.searchParams;
+      const bodyParams =
+        typeof init?.body === "string" ? new URLSearchParams(init.body) : new URLSearchParams();
+      const action = bodyParams.get("action") ?? params.get("action");
+      const meta = bodyParams.get("meta") ?? params.get("meta");
+      const prop = bodyParams.get("prop") ?? params.get("prop");
+      const titles = bodyParams.get("titles") ?? params.get("titles") ?? "";
+
+      if (meta === "siteinfo") {
+        return new Response(
+          JSON.stringify({
+            query: {
+              general: {
+                sitename: "Wikipedia",
+                dbname: "enwiki",
+                lang: "en",
+                mainpage: "Main Page",
+                base: "https://en.wikipedia.org/wiki/Main_Page",
+                articlepath: "/wiki/$1",
+                scriptpath: "/w",
+                generator: "MediaWiki 1.43.0"
+              },
+              namespaces: {
+                "0": { id: 0, case: "first-letter", name: "" },
+                "2": { id: 2, case: "first-letter", name: "User" }
+              },
+              namespacealiases: []
+            }
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (meta === "userinfo") {
+        return new Response(
+          JSON.stringify({
+            query: {
+              userinfo: {
+                id: 42,
+                name: "Alice",
+                groups: ["*", "user"],
+                rights: ["read", "edit", "createpage"],
+                editcount: 10
+              }
+            }
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (meta === "tokens") {
+        return new Response(
+          JSON.stringify({ query: { tokens: { csrftoken: "csrf-test+\\" } } }),
+          { status: 200 }
+        );
+      }
+
+      if (action === "edit") {
+        const title = bodyParams.get("title") ?? "";
+        const text = bodyParams.get("text") ?? "";
+        const summary = bodyParams.get("summary") ?? undefined;
+        edits.push({ title, text, summary });
+        return new Response(
+          JSON.stringify({
+            edit: { result: "Success", pageid: 901, title, newrevid: 999 }
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (prop?.includes("info")) {
+        const isSandbox = titles === "User:Alice/sandbox";
+        return new Response(
+          JSON.stringify({
+            query: {
+              pages: [
+                {
+                  pageid: isSandbox ? 901 : 101,
+                  ns: isSandbox ? 2 : 0,
+                  title: titles || "Alan Turing",
+                  lastrevid: isSandbox ? 500 : 100,
+                  length: 40,
+                  touched: "2026-01-01T00:00:00Z",
+                  extract: "Pioneer of computer science.",
+                  revisions: [
+                    {
+                      revid: isSandbox ? 500 : 100,
+                      timestamp: "2026-01-01T00:00:00Z",
+                      user: "Alice",
+                      size: 40,
+                      slots: { main: { content: "Initial wikitext." } }
+                    }
+                  ]
+                }
+              ]
+            }
+          }),
+          { status: 200 }
+        );
+      }
+
+      return new Response(JSON.stringify({ query: {} }), { status: 200 });
+    }
+  };
+  return { transport, edits };
+}
+
+describe("@schemanix/mcp Milestone 1.2", () => {
+  it("supports multi-site stateful sessions, shared /local cross-site cp, stdin, cwd, and ANSI-free output", async () => {
+    const wikiDriver = new InMemoryLocalFsDriver();
+    await wikiDriver.mkdir("/pages/Alan Turing");
+    await wikiDriver.writeFile("/pages/Alan Turing/summary", "Alan Mathison Turing OBE FRS.\n");
+
+    const aidDriver = new InMemoryLocalFsDriver();
+    await aidDriver.mkdir("/cards");
+
+    const pool = new McpSessionPool({
+      defaultSite: "wikipedia",
+      resolveSite: ({ site }) => {
+        if (site === "wikipedia") {
+          return { siteKey: site, driverId: "mediawiki", driver: wikiDriver };
+        }
+        if (site === "aid") {
+          return { siteKey: site, driverId: "aid", driver: aidDriver };
+        }
+        throw new Error(`Unknown test site: ${site}`);
+      }
+    });
+
+    // Stateful cd + ANSI-free output on default site (wikipedia)
+    const cdRes = await pool.execute({ command: "cd '/pages/Alan Turing'" });
+    expect(cdRes.exitCode).toBe(0);
+    expect(cdRes.cwd).toBe("/pages/Alan Turing");
+
+    const lsRes = await pool.execute({ command: "ls -l" });
+    expect(lsRes.exitCode).toBe(0);
+    expect(lsRes.stdout).not.toMatch(/\x1b\[/);
+    expect(lsRes.stdout).toContain("summary");
+
+    // Stage summary into shared /local
+    const stageRes = await pool.execute({ command: "cat summary > /local/turing.md" });
+    expect(stageRes.exitCode).toBe(0);
+
+    // Switch to site="aid" and copy from shared /local into /cards/Turing.md
+    const cpRes = await pool.execute({
+      site: "aid",
+      command: "cp /local/turing.md /cards/Turing.md"
+    });
+    expect(cpRes.exitCode).toBe(0);
+    expect(await aidDriver.readFile("/cards/Turing.md", "utf-8")).toBe(
+      "Alan Mathison Turing OBE FRS.\n"
+    );
+
+    // stdin piping + cwd override
+    const stdinRes = await pool.execute({
+      command: `cat > /local/data.json`,
+      stdin: '{"title":"Schemanix","ok":true}\n'
+    });
+    expect(stdinRes.exitCode).toBe(0);
+
+    const queryRes = await pool.execute({
+      command: "json .title data.json",
+      cwd: "/local"
+    });
+    expect(queryRes.exitCode).toBe(0);
+    expect(queryRes.stdout.trim()).toBe('"Schemanix"');
+    expect(queryRes.formattedText).toContain("[exit: 0 | site: wikipedia | cwd: /local]");
+
+    const summary = await pool.describeSites();
+    expect(summary.local.mode).toBe("memory");
+    expect(summary.activeSessions.map((s) => s.site).sort()).toEqual(["aid", "wikipedia"]);
+  });
+
+  it("enforces --lock-site, --read-only, privilege escalation lock, and non-interactive refusals", async () => {
+    const { transport, edits } = createMockMediaWikiTransport();
+    const mwDriver = new MediaWikiDriver({
+      site: "wikipedia",
+      transport,
+      oauthToken: "test-oauth-token",
+      allowPublicEdit: false
+    });
+
+    const lockedPool = new McpSessionPool({
+      defaultSite: "wikipedia",
+      lockSite: true,
+      allowPublicEdit: false,
+      resolveSite: ({ site }) => ({
+        siteKey: site,
+        driverId: "mediawiki",
+        driver: mwDriver
+      })
+    });
+
+    // Cross-site blocked when lockSite=true
+    const denied = await lockedPool.execute({ site: "aid", command: "ls /" });
+    expect(denied.exitCode).toBe(1);
+    expect(denied.stderr).toContain("EACCES");
+
+    // Sandbox write + SNX_EDIT_SUMMARY works
+    const sandboxWrite = await lockedPool.execute({
+      command: 'export SNX_EDIT_SUMMARY="mcp draft" && echo "Sandbox line" > ~/sandbox'
+    });
+    expect(sandboxWrite.exitCode).toBe(0);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]).toMatchObject({
+      title: "User:Alice/sandbox",
+      text: "Sandbox line\n",
+      summary: "mcp draft"
+    });
+
+    // Attempted privilege escalation via shell env SNX_MW_ALLOW_PUBLIC_EDIT=1 MUST remain blocked
+    const hackAttempt = await lockedPool.execute({
+      command: `export SNX_MW_ALLOW_PUBLIC_EDIT=1 && echo "hack" > '/pages/Alan Turing/source'`
+    });
+    expect(hackAttempt.exitCode).not.toBe(0);
+    expect(hackAttempt.stderr).toContain("EROFS");
+    expect(edits).toHaveLength(1);
+
+    // Non-interactive rm without -f and nano fail cleanly without hanging
+    const memDriver = new InMemoryLocalFsDriver();
+    await memDriver.writeFile("/note.txt", "keep me\n");
+    const roPool = new McpSessionPool({
+      defaultSite: "mem",
+      readOnly: true,
+      resolveSite: ({ site }) => ({ siteKey: site, driverId: "mem", driver: memDriver })
+    });
+
+    const roWrite = await roPool.execute({ command: "echo nope > /note.txt" });
+    expect(roWrite.exitCode).not.toBe(0);
+    expect(roWrite.stderr).toContain("EROFS");
+
+    const rmPromptless = await lockedPool.execute({ command: "rm /local/missing.txt" });
+    expect(rmPromptless.exitCode).not.toBe(0);
+
+    const nanoRes = await lockedPool.execute({ command: "nano /local/x.txt" });
+    expect(nanoRes.exitCode).not.toBe(0);
+    expect(nanoRes.stderr).toContain("interactive editor");
+  });
+
+  it("handles timeout cancellation, UTF-8-safe output truncation, LRU eviction, and site defaults", async () => {
+    const createdSites: string[] = [];
+    const pool = new McpSessionPool({
+      defaultSite: "s1",
+      maxSessions: 2,
+      resolveSite: ({ site }) => {
+        createdSites.push(site);
+        return { siteKey: site, driverId: "mem", driver: new InMemoryLocalFsDriver() };
+      }
+    });
+
+    // Timeout cancellation on unbounded watch
+    const watchRes = await pool.execute({
+      command: "watch -n 1 echo tick",
+      timeoutMs: 75
+    });
+    expect(watchRes.timedOut).toBe(true);
+    expect(watchRes.exitCode).toBe(124);
+    expect(watchRes.stderr).toContain("timed out");
+
+    // UTF-8-safe truncation (4-byte emoji never split into U+FFFD)
+    const emojis = "🚀".repeat(80);
+    const trunc = truncateUtf8Output(emojis, 50);
+    expect(trunc.truncated).toBe(true);
+    expect(trunc.text).not.toContain("\uFFFD");
+    expect(trunc.text).toContain("output truncated at 50 of 320 bytes");
+
+    const bigExec = await pool.execute({
+      command: `echo '${emojis}'`,
+      maxOutputBytes: 256
+    });
+    expect(bigExec.truncated).toBe(true);
+    expect(bigExec.stdout).not.toContain("\uFFFD");
+
+    // LRU eviction (maxSessions=2) while keeping shared /local
+    await pool.execute({ site: "s1", command: "echo shared > /local/shared.txt" });
+    await pool.execute({ site: "s2", command: "pwd" });
+    await pool.execute({ site: "s3", command: "pwd" });
+    expect(pool.getActiveSessions().map((s) => s.siteKey)).toEqual(["s2", "s3"]);
+    const sharedStillThere = await pool.execute({
+      site: "s3",
+      command: "cat /local/shared.txt"
+    });
+    expect(sharedStillThere.stdout.trim()).toBe("shared");
+    expect(createdSites).toEqual(["s1", "s2", "s3"]);
+
+    // Site key normalization & zero-auth vs AID_TOKEN defaults
+    expect(normalizeMcpSiteKey("AI-Dungeon", "wikipedia")).toBe("aid");
+    expect(normalizeMcpSiteKey("mw", "wikipedia")).toBe("wikipedia");
+    expect(normalizeMcpSiteKey("https://Coppermind.net/", "wikipedia")).toBe("https://coppermind.net");
+    expect(detectDefaultMcpSite({ env: {} })).toBe("wikipedia");
+    expect(detectDefaultMcpSite({ env: { AID_TOKEN: "jwt-123" } })).toBe("aid");
+    expect(detectDefaultMcpSite({ site: "uesp", env: { AID_TOKEN: "jwt-123" } })).toBe("uesp");
   });
 });
