@@ -813,6 +813,8 @@ describe("@schemanix/mcp Milestone 2.2", () => {
       const qsText = (quickstart.messages[0].content as { text: string }).text;
       expect(qsText).toContain("j:ro");
       expect(qsText).toContain("/local");
+      expect(qsText).toContain("toon");
+      expect(qsText).toContain("gron");
       expect(qsText).toContain("mediawiki");
       expect(qsText).toContain("Research Alan Turing");
 

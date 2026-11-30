@@ -611,6 +611,7 @@ export function createJsonHandler(): ShellCommandHandler {
     const parsed = parsePosixFlags(args, {
       "raw|r": false,
       "compact|c": false,
+      "toon|t": false,
       "in-place|i": false,
       set: {
         type: "string",
@@ -627,12 +628,18 @@ export function createJsonHandler(): ShellCommandHandler {
 
     const rawMode = Boolean(parsed.flags.raw);
     const compact = Boolean(parsed.flags.compact);
+    const toonMode = Boolean(parsed.flags.toon);
     const inPlace = Boolean(parsed.flags["in-place"]);
     const setExprs = Array.isArray(parsed.flags.set)
       ? (parsed.flags.set as string[])
       : parsed.flags.set
         ? [String(parsed.flags.set)]
         : [];
+
+    if (toonMode && (inPlace || setExprs.length > 0)) {
+      ctx.writeErr("json: cannot combine -t/--toon with -i/--in-place or -s/--set\n");
+      return 2;
+    }
 
     let pathQuery = ".";
     let fileArgs = [...parsed.operands];
@@ -678,6 +685,10 @@ export function createJsonHandler(): ShellCommandHandler {
       }
 
       const result = evaluateJsonQuery(root, pathQuery);
+      if (toonMode) {
+        ctx.writeOut(formatToon(isJsonStream(result) ? result.items : result));
+        return;
+      }
       if (isJsonStream(result)) {
         if (rawMode) {
           for (const item of result.items) {
@@ -1151,6 +1162,259 @@ export function createGronHandler(defaultUngron = false): ShellCommandHandler {
         }
       } catch (err) {
         ctx.writeErr(`${cmdName}: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
+      }
+    }
+
+    return exitCode;
+  };
+}
+
+export type ToonDelimiter = "," | "\t" | "|";
+
+export interface ToonFormatOptions {
+  delimiter?: ToonDelimiter;
+}
+
+const VALID_TOON_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+const TOON_NUMERIC_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+const TOON_LEADING_ZERO_RE = /^0\d+$/;
+
+function isToonScalar(val: unknown): val is string | number | boolean | null | undefined {
+  return (
+    val === null ||
+    val === undefined ||
+    typeof val === "string" ||
+    typeof val === "number" ||
+    typeof val === "boolean"
+  );
+}
+
+function encodeToonPrimitive(val: unknown, delimiter: ToonDelimiter): string {
+  if (val === null || val === undefined) return "null";
+  if (typeof val === "boolean") return val ? "true" : "false";
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) return "null";
+    return Object.is(val, -0) ? "0" : String(val);
+  }
+  const str = String(val);
+  if (
+    str.length === 0 ||
+    str !== str.trim() ||
+    str.includes(delimiter) ||
+    /[:\\"[\]{}\x00-\x1f\x7f]/.test(str) ||
+    str.startsWith("-") ||
+    str.startsWith("#") ||
+    str === "true" ||
+    str === "false" ||
+    str === "null" ||
+    TOON_NUMERIC_RE.test(str) ||
+    TOON_LEADING_ZERO_RE.test(str)
+  ) {
+    return JSON.stringify(str);
+  }
+  return str;
+}
+
+function encodeToonKey(key: string): string {
+  if (
+    VALID_TOON_KEY_RE.test(key) &&
+    key !== "true" &&
+    key !== "false" &&
+    key !== "null"
+  ) {
+    return key;
+  }
+  return JSON.stringify(key);
+}
+
+function collectTabularColumns(arr: Record<string, unknown>[]): string[] | null {
+  if (arr.length === 0) return null;
+  const cols: string[] = [];
+  const seen = new Set<string>();
+  for (const item of arr) {
+    if (!isPlainRecord(item)) return null;
+    const keys = Object.keys(item);
+    if (keys.length === 0) return null;
+    for (const k of keys) {
+      if (!isToonScalar(item[k])) return null;
+      if (!seen.has(k)) {
+        seen.add(k);
+        cols.push(k);
+      }
+    }
+  }
+  return cols.length > 0 ? cols : null;
+}
+
+/**
+ * Formats a JSON/YAML value in Token-Oriented Object Notation (TOON),
+ * rendering uniform/semi-uniform object arrays as compact schema-header tables.
+ */
+export function formatToon(value: unknown, options: ToonFormatOptions = {}): string {
+  const delimiter: ToonDelimiter = options.delimiter ?? ",";
+  const delimTag = delimiter === "\t" ? "\t" : delimiter === "|" ? "|" : "";
+  const lines: string[] = [];
+
+  const renderArray = (arr: unknown[], keyPrefix: string, indent: string): void => {
+    const headerPrefix = `${indent}${keyPrefix}[${arr.length}${delimTag}]`;
+
+    if (arr.length === 0) {
+      lines.push(`${headerPrefix}:`);
+      return;
+    }
+
+    if (arr.every(isToonScalar)) {
+      const cells = arr.map((v) => encodeToonPrimitive(v, delimiter)).join(delimiter);
+      lines.push(`${headerPrefix}: ${cells}`);
+      return;
+    }
+
+    const cols = collectTabularColumns(arr as Record<string, unknown>[]);
+    if (cols) {
+      const colList = cols.map(encodeToonKey).join(delimiter);
+      lines.push(`${headerPrefix}{${colList}}:`);
+      for (const obj of arr as Record<string, unknown>[]) {
+        const row = cols.map((c) => encodeToonPrimitive(obj[c], delimiter)).join(delimiter);
+        lines.push(`${indent}  ${row}`);
+      }
+      return;
+    }
+
+    lines.push(`${headerPrefix}:`);
+    const itemIndent = `${indent}  `;
+    const childIndent = `${indent}    `;
+    for (const item of arr) {
+      if (isToonScalar(item)) {
+        lines.push(`${itemIndent}- ${encodeToonPrimitive(item, delimiter)}`);
+      } else if (Array.isArray(item)) {
+        renderArray(item, "- ", itemIndent);
+      } else if (isPlainRecord(item)) {
+        const entries = Object.entries(item);
+        if (entries.length === 0) {
+          lines.push(`${itemIndent}- {}`);
+          continue;
+        }
+        const [firstKey, firstVal] = entries[0];
+        const fk = encodeToonKey(firstKey);
+        if (isToonScalar(firstVal)) {
+          lines.push(`${itemIndent}- ${fk}: ${encodeToonPrimitive(firstVal, delimiter)}`);
+        } else if (Array.isArray(firstVal)) {
+          renderArray(firstVal, `- ${fk}`, itemIndent);
+        } else if (isPlainRecord(firstVal)) {
+          const subEntries = Object.entries(firstVal);
+          if (subEntries.length === 0) {
+            lines.push(`${itemIndent}- ${fk}: {}`);
+          } else {
+            lines.push(`${itemIndent}- ${fk}:`);
+            renderObjectFields(firstVal, `${childIndent}  `);
+          }
+        }
+        for (let idx = 1; idx < entries.length; idx++) {
+          renderField(entries[idx][0], entries[idx][1], childIndent);
+        }
+      } else {
+        lines.push(`${itemIndent}- ${encodeToonPrimitive(String(item), delimiter)}`);
+      }
+    }
+  };
+
+  const renderField = (key: string, val: unknown, indent: string): void => {
+    const ek = encodeToonKey(key);
+    if (isToonScalar(val)) {
+      lines.push(`${indent}${ek}: ${encodeToonPrimitive(val, delimiter)}`);
+    } else if (Array.isArray(val)) {
+      renderArray(val, ek, indent);
+    } else if (isPlainRecord(val)) {
+      if (Object.keys(val).length === 0) {
+        lines.push(`${indent}${ek}: {}`);
+      } else {
+        lines.push(`${indent}${ek}:`);
+        renderObjectFields(val, `${indent}  `);
+      }
+    } else {
+      lines.push(`${indent}${ek}: ${encodeToonPrimitive(String(val), delimiter)}`);
+    }
+  };
+
+  const renderObjectFields = (obj: Record<string, unknown>, indent: string): void => {
+    for (const [k, v] of Object.entries(obj)) {
+      renderField(k, v, indent);
+    }
+  };
+
+  if (isToonScalar(value)) {
+    lines.push(encodeToonPrimitive(value, delimiter));
+  } else if (Array.isArray(value)) {
+    renderArray(value, "", "");
+  } else if (isPlainRecord(value)) {
+    if (Object.keys(value).length === 0) {
+      lines.push("{}");
+    } else {
+      renderObjectFields(value, "");
+    }
+  } else {
+    lines.push(encodeToonPrimitive(String(value), delimiter));
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Shell command handler for `toon` (Token-Oriented Object Notation).
+ */
+export function createToonHandler(): ShellCommandHandler {
+  return async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {
+      "tab|T": false,
+      "delimiter|d=s": ","
+    });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`toon: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+
+    let delimiter: ToonDelimiter = ",";
+    if (parsed.flags.tab) {
+      delimiter = "\t";
+    } else if (parsed.isPresent("delimiter")) {
+      const rawDelim = String(parsed.flags.delimiter ?? "");
+      if (rawDelim === "," || rawDelim === "|") {
+        delimiter = rawDelim;
+      } else if (rawDelim === "tab" || rawDelim === "\\t" || rawDelim === "\t") {
+        delimiter = "\t";
+      } else {
+        ctx.writeErr(`toon: invalid delimiter '${rawDelim}'. Expected ',', 'tab', or '|'.\n`);
+        return 2;
+      }
+    }
+
+    const targets = parsed.operands.length > 0 ? parsed.operands : ["-"];
+    let exitCode = 0;
+
+    for (const target of targets) {
+      let text: string;
+      if (target === "-") {
+        text = ctx.stdin;
+      } else {
+        try {
+          const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
+          const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
+          text = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
+        } catch (err) {
+          ctx.writeErr(`toon: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
+          exitCode = 1;
+          continue;
+        }
+      }
+
+      try {
+        const data = tryParseJsonStructure(text).ok
+          ? JSON.parse(text)
+          : getYamlEngine().load(text);
+        ctx.writeOut(formatToon(data, { delimiter }));
+      } catch (err) {
+        ctx.writeErr(`toon: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
         exitCode = 1;
       }
     }

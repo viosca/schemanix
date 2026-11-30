@@ -102,8 +102,8 @@ export function buildQuickstartPromptText(
     [
       "## Progressive Disclosure & Navigation",
       "- Start with `ls -l /` or `snx_sites` to see root scopes.",
-      "- Prefer targeted reads (`ls <dir>`, `head`, `tail`, `grep`, `json '<query>' <path>`, or individual `sections/`) instead of dumping huge files.",
-      "- Nodes tagged `j:ro` or `j:rw` work both as JSON files (`cat`, `json`, `yaml`, `patch`) and as traversable directories (`cd`, `ls`, `cat <field>`)."
+      "- Prefer targeted reads (`ls <dir>`, `head`, `tail`, `grep`, `json '<query>' <path>`, `toon <path>` / `json -t` for compact tabular arrays, `gron -b <path> | grep <pat>` for path-preserving search, or individual `sections/`) instead of dumping huge files.",
+      "- Nodes tagged `j:ro` or `j:rw` work both as JSON files (`cat`, `json`, `yaml`, `toon`, `gron`, `patch`) and as traversable directories (`cd`, `ls`, `cat <field>`)."
     ].join("\n"),
     [
       "## Surgical Mutations & `stdin` Piping",

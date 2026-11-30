@@ -2039,4 +2039,67 @@ describe("@schemanix/shell", () => {
     expect(manUngron.exitCode).toBe(0);
     expect(manUngron.stdout).toContain("--compact");
   });
+
+  it("supports toon, cat -t, and json -t with tabular arrays, quoting triggers, delimiters, and list fallback", async () => {
+    const session = createTestSession();
+    const local = new MemoryHostDriver();
+    session.vfs.mount("/local", local);
+
+    const payload = {
+      location: { city: "Berlin", country: "DE" },
+      tags: ["true", "123", "-dash", "#hash", "a,b", "plain", ""],
+      emptyArr: [],
+      emptyObj: {},
+      records: [
+        { id: 101, name: "Molly Millions", role: "Person", note: "ice, mirrored" },
+        { id: 102, name: "Chiba City", role: "Location", note: "key: value" }
+      ],
+      mixed: [1, { nested: { ok: true } }, ["x", "y"]]
+    };
+    const rawJson = JSON.stringify(payload, null, 2) + "\n";
+    await local.writeFile("/toon.json", rawJson);
+
+    // Tabular array + scalar quoting rules
+    const toonRes = await session.execute("toon /local/toon.json");
+    expect(toonRes.exitCode).toBe(0);
+    expect(toonRes.stdout.length).toBeLessThan(rawJson.length * 0.75);
+    expect(toonRes.stdout).toContain("location:\n  city: Berlin\n  country: DE");
+    expect(toonRes.stdout).toContain('tags[7]: "true","123","-dash","#hash","a,b",plain,""');
+    expect(toonRes.stdout).toContain("emptyArr[0]:");
+    expect(toonRes.stdout).toContain("emptyObj: {}");
+    expect(toonRes.stdout).toContain("records[2]{id,name,role,note}:");
+    expect(toonRes.stdout).toContain('  101,Molly Millions,Person,"ice, mirrored"');
+    expect(toonRes.stdout).toContain('  102,Chiba City,Location,"key: value"');
+    expect(toonRes.stdout).toContain("mixed[3]:\n  - 1\n  - nested:\n      ok: true\n  - [2]: x,y");
+
+    // Tab (-T) and pipe (-d '|') delimiters
+    const tabRes = await session.execute("toon -T /local/toon.json");
+    expect(tabRes.exitCode).toBe(0);
+    expect(tabRes.stdout).toContain("records[2\t]{id\tname\trole\tnote}:");
+    expect(tabRes.stdout).toContain("  101\tMolly Millions\tPerson\tice, mirrored");
+
+    const pipeRes = await session.execute("toon -d '|' /local/toon.json");
+    expect(pipeRes.exitCode).toBe(0);
+    expect(pipeRes.stdout).toContain("records[2|]{id|name|role|note}:");
+
+    // cat -t and json -t and YAML piping
+    const catToon = await session.execute("cat -t /local/toon.json");
+    expect(catToon.exitCode).toBe(0);
+    expect(catToon.stdout).toBe(toonRes.stdout);
+
+    const jsonToon = await session.execute("json -t '.records' /local/toon.json");
+    expect(jsonToon.exitCode).toBe(0);
+    expect(jsonToon.stdout).toContain("[2]{id,name,role,note}:");
+
+    const yamlToToon = await session.execute("cat -y /local/toon.json | toon");
+    expect(yamlToToon.exitCode).toBe(0);
+    expect(yamlToToon.stdout).toBe(toonRes.stdout);
+
+    // Flag conflict rejections & manual page
+    expect((await session.execute("cat -yt /local/toon.json")).exitCode).toBe(2);
+    expect((await session.execute("json -ti -s .a=1 /local/toon.json")).exitCode).toBe(2);
+    const manToon = await session.execute("man toon");
+    expect(manToon.exitCode).toBe(0);
+    expect(manToon.stdout).toContain("--delimiter");
+  });
 });

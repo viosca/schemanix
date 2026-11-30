@@ -33,7 +33,7 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     ],
     notes: [
       "Paths are unified under one POSIX tree: /bin (JSON command specs), /etc (system config), /home/<user> (workspace, profile, settings), /search (public catalog), and /local (optional host directory).",
-      "JSON nodes (mode j:ro / j:rw) act simultaneously as files (cat, json, patch, yaml) and traversable directories (cd, ls, grep).",
+      "JSON nodes (mode j:ro / j:rw) act simultaneously as files (cat, json, patch, yaml, toon, gron) and traversable directories (cd, ls, grep).",
       "Command substitution $(...) and `...` defaults to newline splitting so entity names and usernames with spaces stay intact unquoted; tilde supports quoted names via ~'User Name'.",
       "Environment variables persist via `export -s KEY=VAL` to ~/settings (falling back to ~/.bashrc). Scripts in $PATH (default /bin:/local/bin) run directly by name or path."
     ],
@@ -91,30 +91,32 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
   },
   cat: {
     name: "cat",
-    summary: "concatenate and print files (with optional YAML projection)",
-    synopsis: "cat [-ny] [file...]",
+    summary: "concatenate and print files (with optional YAML or TOON projection)",
+    synopsis: "cat [-nyt] [file...]",
     options: [
       { flags: "-n, --number", description: "number all output lines" },
-      { flags: "-y, --yaml", description: "convert JSON files to YAML when printing" }
+      { flags: "-y, --yaml", description: "convert JSON files to YAML when printing" },
+      { flags: "-t, --toon", description: "convert JSON files to compact TOON when printing" }
     ]
   },
   json: {
     name: "json",
     summary: "format, query, project, filter, or atomically update JSON nodes/files",
     synopsis: [
-      "json [-r | --raw] [-c | --compact] [.path | query] [file...]",
+      "json [-r | --raw] [-c | --compact] [-t | --toon] [.path | query] [file...]",
       "json [-i | --in-place] [-s .path=val ...] [file...]"
     ],
     options: [
       { flags: "-r, --raw", description: "output strings without quotes" },
       { flags: "-c, --compact", description: "compact single-line JSON output" },
+      { flags: "-t, --toon", description: "render query result in compact TOON format" },
       { flags: "-i, --in-place", description: "write updated JSON back to file atomically" },
       { flags: "-s, --set <.path=val>", description: "assign a JSON path before printing or saving" }
     ],
     examples: [
       "json -r .title records/alpha",
       "json '.[].title' ..",
-      "json 'select(.pinned)' records",
+      "json -t 'select(.pinned)' records",
       "json -i -s .pinned=true -s .tags='[\"core\"]' ."
     ]
   },
@@ -132,6 +134,20 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     synopsis: "yaml [-j | --json] [file...]",
     options: [
       { flags: "-j, --json", description: "convert YAML input to pretty JSON" }
+    ]
+  },
+  toon: {
+    name: "toon",
+    summary: "render JSON/YAML in Token-Oriented Object Notation (TOON) for LLM token efficiency",
+    synopsis: "toon [-T | --tab] [-d <,|tab|\\|> | --delimiter <delim>] [file...]",
+    options: [
+      { flags: "-T, --tab", description: "use tab delimiter instead of comma" },
+      { flags: "-d, --delimiter <delim>", description: "field delimiter: ',' (default), 'tab', or '|'" }
+    ],
+    examples: [
+      "toon storyCards",
+      "toon -T records",
+      "json -t 'select(.isPinned)' storyCards"
     ]
   },
   gron: {

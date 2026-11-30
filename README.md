@@ -114,7 +114,7 @@ Schemanix combines clean custom kernel abstractions with focused, zero-bloat ope
 * **Terminal UI ("The Glass")**: **[Xterm.js](https://xtermjs.org/)** (`@xterm/xterm` + `@xterm/addon-fit`) renders VT100/ANSI output at 60 FPS inside a keyboard-isolated container with a built-in `Alt+Y` JSON/YAML and `Alt+D` pre-save diff editor modal.
 * **Pluggable Shell Engine (`@schemanix/shell`)**: Normalizes shell syntax into a lightweight **Schemanix Shell IR** behind a swappable `ShellParser` interface—powered by **`unbash`** (0-dep POSIX/Bash AST parser), **`picomatch`** (0-dep Bash globbing), and **[`ungetopt`](https://github.com/viosca/ungetopt)** (0-dep POSIX/GNU & Perl `Getopt::Long` option parser).
 * **VFS Kernel (`@schemanix/core`)**: Async POSIX syscall layer (`stat`, `lstat`, `readdir`, `readFile`, `writeFile`, `rename`, `unlink`, `symlink`, `readlink`) with universal `j:*` JSON-tree traversal, LRU inode caching, collision-safe entity ID mapping, `AbortSignal` (`Ctrl+C`) cancellation, and token-bucket rate limiting.
-* **Schema & User-Space Views**: Universal JSON-tree lens in `@schemanix/core` paired with **`js-yaml`** user-space `JSON ⇄ YAML` conversion across `/bin/json`, `/bin/yaml`, `less -y`, and `nano -y` (`Alt+Y` + `Alt+D` diff preview) in both Node.js and browser userscripts.
+* **Schema & User-Space Views**: Universal JSON-tree lens in `@schemanix/core` paired with **`js-yaml`** (`yaml`), **`toon`** (LLM token-compact tabular view), and **`gron`** (`path = value` flattening/ungron) across `/bin/json`, `/bin/yaml`, `/bin/toon`, `/bin/gron`, `cat -y/-t`, `less -y`, and `nano -y` in both Node.js and browser userscripts.
 
 ---
 

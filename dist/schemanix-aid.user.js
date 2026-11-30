@@ -23833,7 +23833,7 @@ WARNING: This link could potentially be dangerous`)) {
       ],
       notes: [
         "Paths are unified under one POSIX tree: /bin (JSON command specs), /etc (system config), /home/<user> (workspace, profile, settings), /search (public catalog), and /local (optional host directory).",
-        "JSON nodes (mode j:ro / j:rw) act simultaneously as files (cat, json, patch, yaml) and traversable directories (cd, ls, grep).",
+        "JSON nodes (mode j:ro / j:rw) act simultaneously as files (cat, json, patch, yaml, toon, gron) and traversable directories (cd, ls, grep).",
         "Command substitution $(...) and `...` defaults to newline splitting so entity names and usernames with spaces stay intact unquoted; tilde supports quoted names via ~'User Name'.",
         "Environment variables persist via `export -s KEY=VAL` to ~/settings (falling back to ~/.bashrc). Scripts in $PATH (default /bin:/local/bin) run directly by name or path."
       ],
@@ -23891,30 +23891,32 @@ WARNING: This link could potentially be dangerous`)) {
     },
     cat: {
       name: "cat",
-      summary: "concatenate and print files (with optional YAML projection)",
-      synopsis: "cat [-ny] [file...]",
+      summary: "concatenate and print files (with optional YAML or TOON projection)",
+      synopsis: "cat [-nyt] [file...]",
       options: [
         { flags: "-n, --number", description: "number all output lines" },
-        { flags: "-y, --yaml", description: "convert JSON files to YAML when printing" }
+        { flags: "-y, --yaml", description: "convert JSON files to YAML when printing" },
+        { flags: "-t, --toon", description: "convert JSON files to compact TOON when printing" }
       ]
     },
     json: {
       name: "json",
       summary: "format, query, project, filter, or atomically update JSON nodes/files",
       synopsis: [
-        "json [-r | --raw] [-c | --compact] [.path | query] [file...]",
+        "json [-r | --raw] [-c | --compact] [-t | --toon] [.path | query] [file...]",
         "json [-i | --in-place] [-s .path=val ...] [file...]"
       ],
       options: [
         { flags: "-r, --raw", description: "output strings without quotes" },
         { flags: "-c, --compact", description: "compact single-line JSON output" },
+        { flags: "-t, --toon", description: "render query result in compact TOON format" },
         { flags: "-i, --in-place", description: "write updated JSON back to file atomically" },
         { flags: "-s, --set <.path=val>", description: "assign a JSON path before printing or saving" }
       ],
       examples: [
         "json -r .title records/alpha",
         "json '.[].title' ..",
-        "json 'select(.pinned)' records",
+        "json -t 'select(.pinned)' records",
         `json -i -s .pinned=true -s .tags='["core"]' .`
       ]
     },
@@ -23932,6 +23934,20 @@ WARNING: This link could potentially be dangerous`)) {
       synopsis: "yaml [-j | --json] [file...]",
       options: [
         { flags: "-j, --json", description: "convert YAML input to pretty JSON" }
+      ]
+    },
+    toon: {
+      name: "toon",
+      summary: "render JSON/YAML in Token-Oriented Object Notation (TOON) for LLM token efficiency",
+      synopsis: "toon [-T | --tab] [-d <,|tab|\\|> | --delimiter <delim>] [file...]",
+      options: [
+        { flags: "-T, --tab", description: "use tab delimiter instead of comma" },
+        { flags: "-d, --delimiter <delim>", description: "field delimiter: ',' (default), 'tab', or '|'" }
+      ],
+      examples: [
+        "toon storyCards",
+        "toon -T records",
+        "json -t 'select(.isPinned)' storyCards"
       ]
     },
     gron: {
@@ -25353,6 +25369,7 @@ WARNING: This link could potentially be dangerous`)) {
       const parsed = parsePosixFlags(args, {
         "raw|r": false,
         "compact|c": false,
+        "toon|t": false,
         "in-place|i": false,
         set: {
           type: "string",
@@ -25369,8 +25386,13 @@ WARNING: This link could potentially be dangerous`)) {
       }
       const rawMode = Boolean(parsed.flags.raw);
       const compact = Boolean(parsed.flags.compact);
+      const toonMode = Boolean(parsed.flags.toon);
       const inPlace = Boolean(parsed.flags["in-place"]);
       const setExprs = Array.isArray(parsed.flags.set) ? parsed.flags.set : parsed.flags.set ? [String(parsed.flags.set)] : [];
+      if (toonMode && (inPlace || setExprs.length > 0)) {
+        ctx.writeErr("json: cannot combine -t/--toon with -i/--in-place or -s/--set\n");
+        return 2;
+      }
       let pathQuery = ".";
       let fileArgs = [...parsed.operands];
       if (setExprs.length === 0 && fileArgs.length > 0) {
@@ -25409,6 +25431,10 @@ WARNING: This link could potentially be dangerous`)) {
           return;
         }
         const result = evaluateJsonQuery(root, pathQuery);
+        if (toonMode) {
+          ctx.writeOut(formatToon(isJsonStream(result) ? result.items : result));
+          return;
+        }
         if (isJsonStream(result)) {
           if (rawMode) {
             for (const item of result.items) {
@@ -25818,6 +25844,205 @@ WARNING: This link could potentially be dangerous`)) {
           }
         } catch (err) {
           ctx.writeErr(`${cmdName}: ${target}: ${err instanceof Error ? err.message : String(err)}
+`);
+          exitCode = 1;
+        }
+      }
+      return exitCode;
+    };
+  }
+  var VALID_TOON_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+  var TOON_NUMERIC_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+  var TOON_LEADING_ZERO_RE = /^0\d+$/;
+  function isToonScalar(val) {
+    return val === null || val === void 0 || typeof val === "string" || typeof val === "number" || typeof val === "boolean";
+  }
+  function encodeToonPrimitive(val, delimiter) {
+    if (val === null || val === void 0) return "null";
+    if (typeof val === "boolean") return val ? "true" : "false";
+    if (typeof val === "number") {
+      if (!Number.isFinite(val)) return "null";
+      return Object.is(val, -0) ? "0" : String(val);
+    }
+    const str2 = String(val);
+    if (str2.length === 0 || str2 !== str2.trim() || str2.includes(delimiter) || /[:\\"[\]{}\x00-\x1f\x7f]/.test(str2) || str2.startsWith("-") || str2.startsWith("#") || str2 === "true" || str2 === "false" || str2 === "null" || TOON_NUMERIC_RE.test(str2) || TOON_LEADING_ZERO_RE.test(str2)) {
+      return JSON.stringify(str2);
+    }
+    return str2;
+  }
+  function encodeToonKey(key) {
+    if (VALID_TOON_KEY_RE.test(key) && key !== "true" && key !== "false" && key !== "null") {
+      return key;
+    }
+    return JSON.stringify(key);
+  }
+  function collectTabularColumns(arr) {
+    if (arr.length === 0) return null;
+    const cols = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const item of arr) {
+      if (!isPlainRecord2(item)) return null;
+      const keys = Object.keys(item);
+      if (keys.length === 0) return null;
+      for (const k of keys) {
+        if (!isToonScalar(item[k])) return null;
+        if (!seen.has(k)) {
+          seen.add(k);
+          cols.push(k);
+        }
+      }
+    }
+    return cols.length > 0 ? cols : null;
+  }
+  function formatToon(value, options = {}) {
+    const delimiter = options.delimiter ?? ",";
+    const delimTag = delimiter === "	" ? "	" : delimiter === "|" ? "|" : "";
+    const lines = [];
+    const renderArray = (arr, keyPrefix, indent) => {
+      const headerPrefix = `${indent}${keyPrefix}[${arr.length}${delimTag}]`;
+      if (arr.length === 0) {
+        lines.push(`${headerPrefix}:`);
+        return;
+      }
+      if (arr.every(isToonScalar)) {
+        const cells = arr.map((v) => encodeToonPrimitive(v, delimiter)).join(delimiter);
+        lines.push(`${headerPrefix}: ${cells}`);
+        return;
+      }
+      const cols = collectTabularColumns(arr);
+      if (cols) {
+        const colList = cols.map(encodeToonKey).join(delimiter);
+        lines.push(`${headerPrefix}{${colList}}:`);
+        for (const obj of arr) {
+          const row = cols.map((c) => encodeToonPrimitive(obj[c], delimiter)).join(delimiter);
+          lines.push(`${indent}  ${row}`);
+        }
+        return;
+      }
+      lines.push(`${headerPrefix}:`);
+      const itemIndent = `${indent}  `;
+      const childIndent = `${indent}    `;
+      for (const item of arr) {
+        if (isToonScalar(item)) {
+          lines.push(`${itemIndent}- ${encodeToonPrimitive(item, delimiter)}`);
+        } else if (Array.isArray(item)) {
+          renderArray(item, "- ", itemIndent);
+        } else if (isPlainRecord2(item)) {
+          const entries = Object.entries(item);
+          if (entries.length === 0) {
+            lines.push(`${itemIndent}- {}`);
+            continue;
+          }
+          const [firstKey, firstVal] = entries[0];
+          const fk = encodeToonKey(firstKey);
+          if (isToonScalar(firstVal)) {
+            lines.push(`${itemIndent}- ${fk}: ${encodeToonPrimitive(firstVal, delimiter)}`);
+          } else if (Array.isArray(firstVal)) {
+            renderArray(firstVal, `- ${fk}`, itemIndent);
+          } else if (isPlainRecord2(firstVal)) {
+            const subEntries = Object.entries(firstVal);
+            if (subEntries.length === 0) {
+              lines.push(`${itemIndent}- ${fk}: {}`);
+            } else {
+              lines.push(`${itemIndent}- ${fk}:`);
+              renderObjectFields(firstVal, `${childIndent}  `);
+            }
+          }
+          for (let idx = 1; idx < entries.length; idx++) {
+            renderField(entries[idx][0], entries[idx][1], childIndent);
+          }
+        } else {
+          lines.push(`${itemIndent}- ${encodeToonPrimitive(String(item), delimiter)}`);
+        }
+      }
+    };
+    const renderField = (key, val, indent) => {
+      const ek = encodeToonKey(key);
+      if (isToonScalar(val)) {
+        lines.push(`${indent}${ek}: ${encodeToonPrimitive(val, delimiter)}`);
+      } else if (Array.isArray(val)) {
+        renderArray(val, ek, indent);
+      } else if (isPlainRecord2(val)) {
+        if (Object.keys(val).length === 0) {
+          lines.push(`${indent}${ek}: {}`);
+        } else {
+          lines.push(`${indent}${ek}:`);
+          renderObjectFields(val, `${indent}  `);
+        }
+      } else {
+        lines.push(`${indent}${ek}: ${encodeToonPrimitive(String(val), delimiter)}`);
+      }
+    };
+    const renderObjectFields = (obj, indent) => {
+      for (const [k, v] of Object.entries(obj)) {
+        renderField(k, v, indent);
+      }
+    };
+    if (isToonScalar(value)) {
+      lines.push(encodeToonPrimitive(value, delimiter));
+    } else if (Array.isArray(value)) {
+      renderArray(value, "", "");
+    } else if (isPlainRecord2(value)) {
+      if (Object.keys(value).length === 0) {
+        lines.push("{}");
+      } else {
+        renderObjectFields(value, "");
+      }
+    } else {
+      lines.push(encodeToonPrimitive(String(value), delimiter));
+    }
+    return `${lines.join("\n")}
+`;
+  }
+  function createToonHandler() {
+    return async (args, ctx) => {
+      const parsed = parsePosixFlags(args, {
+        "tab|T": false,
+        "delimiter|d=s": ","
+      });
+      if (parsed.errors.length > 0) {
+        ctx.writeErr(`toon: ${parsed.errors.join("; ")}
+`);
+        return 2;
+      }
+      let delimiter = ",";
+      if (parsed.flags.tab) {
+        delimiter = "	";
+      } else if (parsed.isPresent("delimiter")) {
+        const rawDelim = String(parsed.flags.delimiter ?? "");
+        if (rawDelim === "," || rawDelim === "|") {
+          delimiter = rawDelim;
+        } else if (rawDelim === "tab" || rawDelim === "\\t" || rawDelim === "	") {
+          delimiter = "	";
+        } else {
+          ctx.writeErr(`toon: invalid delimiter '${rawDelim}'. Expected ',', 'tab', or '|'.
+`);
+          return 2;
+        }
+      }
+      const targets = parsed.operands.length > 0 ? parsed.operands : ["-"];
+      let exitCode = 0;
+      for (const target of targets) {
+        let text;
+        if (target === "-") {
+          text = ctx.stdin;
+        } else {
+          try {
+            const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
+            const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
+            text = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
+          } catch (err) {
+            ctx.writeErr(`toon: ${target}: ${err instanceof Error ? err.message : String(err)}
+`);
+            exitCode = 1;
+            continue;
+          }
+        }
+        try {
+          const data = tryParseJsonStructure(text).ok ? JSON.parse(text) : getYamlEngine().load(text);
+          ctx.writeOut(formatToon(data, { delimiter }));
+        } catch (err) {
+          ctx.writeErr(`toon: ${target}: ${err instanceof Error ? err.message : String(err)}
 `);
           exitCode = 1;
         }
@@ -28231,7 +28456,8 @@ WARNING: This link could potentially be dangerous`)) {
     map2.set("cat", async (args, ctx) => {
       const parsed = parsePosixFlags(args, {
         "number|n": false,
-        "yaml|y": false
+        "yaml|y": false,
+        "toon|t": false
       });
       if (parsed.errors.length > 0) {
         ctx.writeErr(`cat: ${parsed.errors.join("; ")}
@@ -28240,11 +28466,18 @@ WARNING: This link could potentially be dangerous`)) {
       }
       const numberLines = Boolean(parsed.flags.number);
       const asYaml = Boolean(parsed.flags.yaml);
+      const asToon = Boolean(parsed.flags.toon);
+      if (asYaml && asToon) {
+        ctx.writeErr("cat: cannot combine -y/--yaml with -t/--toon\n");
+        return 2;
+      }
       let lineCounter = 1;
       const emitText = (text) => {
         let rendered = text;
         if (asYaml && tryParseJsonStructure(text).ok) {
           rendered = convertJsonYaml(text, "json", "yaml");
+        } else if (asToon && tryParseJsonStructure(text).ok) {
+          rendered = formatToon(JSON.parse(text));
         }
         if (!numberLines) {
           ctx.writeOut(rendered);
@@ -29720,6 +29953,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
     map2.set("patch", createPatchHandler());
     map2.set("gron", createGronHandler(false));
     map2.set("ungron", createGronHandler(true));
+    map2.set("toon", createToonHandler());
     map2.set("yaml", async (args, ctx) => {
       const parsed = parsePosixFlags(args, { "json|j": false });
       if (parsed.errors.length > 0) {
@@ -29875,10 +30109,11 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         "  man [-yj] <cmd|topic>    Show manual page (-y YAML, -j JSON; try `man schemanix`)",
         "",
         "Inspect, Pipeline & Live Watch:",
-        "  cat [-ny] [file...]      Print file contents or stdin (-y YAML)",
-        "  json [-rcis] [q] [f...]  Query, project/filter, or atomically update JSON (-i -s)",
+        "  cat [-nyt] [file...]     Print file contents or stdin (-y YAML, -t TOON)",
+        "  json [-rcist] [q] [f...] Query, project (-t TOON), or atomically update JSON (-i -s)",
         "  patch [-fn] [f...] [obj] Deep-merge JSON updates in one writeFile",
         "  yaml [-j] [file...]      Convert JSON <-> YAML (-j outputs JSON)",
+        "  toon [-Td] [file...]     Render JSON/YAML in LLM token-compact TOON format",
         "  gron [-ubsc] [file...]   Flatten JSON/YAML to greppable path=value lines (-u ungron)",
         "  head / tail [-nf] [-s N] Print first/last lines or follow live updates (-f)",
         "  watch [-n S] [-td] <cmd> Run command periodically (default 3s) with cache invalidation",

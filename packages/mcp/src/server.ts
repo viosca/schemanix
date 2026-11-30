@@ -47,8 +47,8 @@ function buildExecToolDescription(
   const lines = [
     "Execute a POSIX / JSON-tree shell command or pipeline inside Schemanix VFS.",
     `Session mode: ${scopeMode}; writes: ${writeMode}; /local: ${localInfo}.`,
-    "Key idioms: ls -l, cat, grep, head, tail, json '<query>' <path>, json -i -s .key=val <path>, yaml, diff -r, patch, cp, mv, rm -f, ln -s, originof, pathof, man <topic>.",
-    "Nodes tagged j:ro / j:rw act as both JSON files (cat/json/patch) and directories (cd/ls/cat field). Use /local to stage or transfer files across sites."
+    "Key idioms: ls -l, cat [-t], grep, head, tail, json [-t] '<query>' <path>, json -i -s .key=val <path>, yaml, toon, gron [-bu], diff -r, patch, cp, mv, rm -f, ln -s, originof, pathof, man <topic>.",
+    "Nodes tagged j:ro / j:rw act as both JSON files (cat/json/toon/gron/patch) and directories (cd/ls/cat field). Use /local to stage or transfer files across sites."
   ];
 
   if (drivers && drivers.length > 0) {

@@ -20,7 +20,7 @@ import {
   type CommandManualSpec
 } from "./bin-driver.js";
 import { matchGlob, parsePosixFlags, shellQuoteName } from "./index.js";
-import { createGronHandler, createJsonHandler, createPatchHandler } from "./json-tools.js";
+import { createGronHandler, createJsonHandler, createPatchHandler, createToonHandler, formatToon } from "./json-tools.js";
 import { createTailHandler, createWatchHandler } from "./live-tools.js";
 import type { ShellCommandContext, ShellCommandHandler } from "./session.js";
 import {
@@ -1341,7 +1341,8 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
   map.set("cat", async (args, ctx) => {
     const parsed = parsePosixFlags(args, {
       "number|n": false,
-      "yaml|y": false
+      "yaml|y": false,
+      "toon|t": false
     });
 
     if (parsed.errors.length > 0) {
@@ -1351,12 +1352,19 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
 
     const numberLines = Boolean(parsed.flags.number);
     const asYaml = Boolean(parsed.flags.yaml);
+    const asToon = Boolean(parsed.flags.toon);
+    if (asYaml && asToon) {
+      ctx.writeErr("cat: cannot combine -y/--yaml with -t/--toon\n");
+      return 2;
+    }
     let lineCounter = 1;
 
     const emitText = (text: string) => {
       let rendered = text;
       if (asYaml && tryParseJsonStructure(text).ok) {
         rendered = convertJsonYaml(text, "json", "yaml");
+      } else if (asToon && tryParseJsonStructure(text).ok) {
+        rendered = formatToon(JSON.parse(text));
       }
       if (!numberLines) {
         ctx.writeOut(rendered);
@@ -2985,6 +2993,7 @@ async function executeCopyCommand(
   map.set("patch", createPatchHandler());
   map.set("gron", createGronHandler(false));
   map.set("ungron", createGronHandler(true));
+  map.set("toon", createToonHandler());
 
   map.set("yaml", async (args, ctx) => {
     const parsed = parsePosixFlags(args, { "json|j": false });
@@ -3143,10 +3152,11 @@ async function executeCopyCommand(
       "  man [-yj] <cmd|topic>    Show manual page (-y YAML, -j JSON; try `man schemanix`)",
       "",
       "Inspect, Pipeline & Live Watch:",
-      "  cat [-ny] [file...]      Print file contents or stdin (-y YAML)",
-      "  json [-rcis] [q] [f...]  Query, project/filter, or atomically update JSON (-i -s)",
+      "  cat [-nyt] [file...]     Print file contents or stdin (-y YAML, -t TOON)",
+      "  json [-rcist] [q] [f...] Query, project (-t TOON), or atomically update JSON (-i -s)",
       "  patch [-fn] [f...] [obj] Deep-merge JSON updates in one writeFile",
       "  yaml [-j] [file...]      Convert JSON <-> YAML (-j outputs JSON)",
+      "  toon [-Td] [file...]     Render JSON/YAML in LLM token-compact TOON format",
       "  gron [-ubsc] [file...]   Flatten JSON/YAML to greppable path=value lines (-u ungron)",
       "  head / tail [-nf] [-s N] Print first/last lines or follow live updates (-f)",
       "  watch [-n S] [-td] <cmd> Run command periodically (default 3s) with cache invalidation",
