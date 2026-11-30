@@ -1958,4 +1958,85 @@ describe("@schemanix/shell", () => {
     const comp = await session.complete("cd /unbounded/Alan");
     expect(comp.completions).toEqual(["/unbounded/Alan\\ Kay/", "/unbounded/Alan\\ Turing/"]);
   });
+
+  it("supports gron and ungron (-b, -s, -u, -c) with grep filtering and YAML input", async () => {
+    const session = createTestSession();
+    const local = new MemoryHostDriver();
+    session.vfs.mount("/local", local);
+
+    // Standard gron on a complex JSON file with special keys & array
+    await local.writeFile(
+      "/complex.json",
+      JSON.stringify({
+        z: 1,
+        a: { b: true },
+        "weird.key=1": "ok",
+        emptyObj: {},
+        emptyArr: [],
+        items: [
+          null,
+          { title: "Molly Millions", type: "Person" },
+          { title: "Chiba City", type: "Location" }
+        ]
+      }) + "\n"
+    );
+
+    const gronStd = await session.execute("gron /local/complex.json");
+    expect(gronStd.exitCode).toBe(0);
+    expect(gronStd.stdout).toContain("json = {};");
+    expect(gronStd.stdout).toContain('json["weird.key=1"] = "ok";');
+    expect(gronStd.stdout).toContain("json.items[0] = null;");
+    expect(gronStd.stdout).toContain('json.items[1].title = "Molly Millions";');
+
+    // Bare (-b) & sorted (-s) modes omit json prefix, ';', and non-empty container lines
+    const gronBareSorted = await session.execute("gron -bs /local/complex.json");
+    expect(gronBareSorted.exitCode).toBe(0);
+    const bareLines = gronBareSorted.stdout.trim().split("\n");
+    expect(bareLines[0]).toBe(".a.b = true");
+    expect(bareLines).toContain(".emptyArr = []");
+    expect(bareLines).toContain(".emptyObj = {}");
+    expect(bareLines).toContain('["weird.key=1"] = "ok"');
+    expect(bareLines).not.toContain("json = {}");
+
+    // Lossless round-trip: gron -> ungron AND gron -b -> ungron -c
+    const roundStd = await session.execute("gron /local/complex.json | ungron");
+    expect(roundStd.exitCode).toBe(0);
+    expect(JSON.parse(roundStd.stdout)).toEqual({
+      z: 1,
+      a: { b: true },
+      "weird.key=1": "ok",
+      emptyObj: {},
+      emptyArr: [],
+      items: [
+        null,
+        { title: "Molly Millions", type: "Person" },
+        { title: "Chiba City", type: "Location" }
+      ]
+    });
+
+    const roundBare = await session.execute("gron -b /local/complex.json | gron -uc");
+    expect(roundBare.exitCode).toBe(0);
+    expect(roundBare.stdout.trim().startsWith("{")).toBe(true);
+    expect(JSON.parse(roundBare.stdout)).toEqual(JSON.parse(roundStd.stdout));
+
+    // Classic gron | grep | ungron sparse-array compaction
+    const filtered = await session.execute("gron /local/complex.json | grep -i molly | ungron");
+    expect(filtered.exitCode).toBe(0);
+    expect(JSON.parse(filtered.stdout)).toEqual({
+      items: [{ title: "Molly Millions" }]
+    });
+
+    // Works on YAML input too
+    const yamlGron = await session.execute("cat -y /local/complex.json | gron -b | grep '^\\.a\\.b'");
+    expect(yamlGron.exitCode).toBe(0);
+    expect(yamlGron.stdout.trim()).toBe(".a.b = true");
+
+    // Manual pages
+    const manGron = await session.execute("man gron");
+    expect(manGron.exitCode).toBe(0);
+    expect(manGron.stdout).toContain("--ungron");
+    const manUngron = await session.execute("man ungron");
+    expect(manUngron.exitCode).toBe(0);
+    expect(manUngron.stdout).toContain("--compact");
+  });
 });

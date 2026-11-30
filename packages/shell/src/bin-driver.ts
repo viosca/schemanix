@@ -134,6 +134,35 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
       { flags: "-j, --json", description: "convert YAML input to pretty JSON" }
     ]
   },
+  gron: {
+    name: "gron",
+    summary: "flatten JSON/YAML into greppable path=value lines (and reconstruct with -u)",
+    synopsis: "gron [-u | --ungron] [-b | --bare] [-s | --sort] [-c | --compact] [file...]",
+    options: [
+      { flags: "-u, --ungron", description: "reconstruct JSON from gron assignment lines" },
+      { flags: "-b, --bare", description: "omit 'json' prefix, trailing ';', and non-empty container lines" },
+      { flags: "-s, --sort", description: "sort object keys alphabetically when flattening" },
+      { flags: "-c, --compact", description: "output single-line compact JSON when using -u" }
+    ],
+    examples: [
+      "gron records",
+      "gron -b adventure.json",
+      "gron records | grep -i molly",
+      "gron records | grep -i molly | ungron"
+    ]
+  },
+  ungron: {
+    name: "ungron",
+    summary: "reconstruct JSON from greppable gron path=value lines (alias for gron -u)",
+    synopsis: "ungron [-c | --compact] [file...]",
+    options: [
+      { flags: "-c, --compact", description: "output single-line compact JSON" }
+    ],
+    examples: [
+      "gron records | grep -i molly | ungron",
+      "gron -b item.json | ungron -c"
+    ]
+  },
   pushd: {
     name: "pushd",
     summary: "push current directory onto stack and cd to directory (or swap top 2)",

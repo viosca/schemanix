@@ -1,7 +1,13 @@
 import { resolvePath } from "@schemanix/core";
 import { parsePosixFlags } from "./index.js";
 import type { ShellCommandHandler } from "./session.js";
-import { BATCH_COPY_CONCURRENCY, batchTextDecoder, runWithWorkerPool } from "./utils.js";
+import {
+  BATCH_COPY_CONCURRENCY,
+  batchTextDecoder,
+  getYamlEngine,
+  runWithWorkerPool,
+  tryParseJsonStructure
+} from "./utils.js";
 
 type PathToken =
   | { kind: "key"; value: string }
@@ -830,6 +836,324 @@ export function createPatchHandler(): ShellCommandHandler {
       },
       ctx.signal
     );
+
+    return exitCode;
+  };
+}
+
+export interface GronFormatOptions {
+  bare?: boolean;
+  sort?: boolean;
+  prefix?: string;
+}
+
+const VALID_JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function appendGronKeyPath(basePath: string, key: string): string {
+  if (VALID_JS_IDENT_RE.test(key)) {
+    return `${basePath}.${key}`;
+  }
+  return `${basePath}[${JSON.stringify(key)}]`;
+}
+
+/**
+ * Flattens a JSON/YAML value into line-oriented `path = value` assignments (`gron` format).
+ */
+export function formatGron(value: unknown, options: GronFormatOptions = {}): string {
+  const bare = Boolean(options.bare);
+  const sort = Boolean(options.sort);
+  const rootPrefix = options.prefix ?? (bare ? "" : "json");
+  const suffix = bare ? "" : ";";
+  const lines: string[] = [];
+
+  const visit = (node: unknown, currentPath: string): void => {
+    if (Array.isArray(node)) {
+      if (!bare || node.length === 0) {
+        lines.push(`${currentPath || "."} = []${suffix}`);
+      }
+      for (let i = 0; i < node.length; i++) {
+        visit(node[i], `${currentPath}[${i}]`);
+      }
+      return;
+    }
+
+    if (isPlainRecord(node)) {
+      const keys = sort ? Object.keys(node).sort() : Object.keys(node);
+      if (!bare || keys.length === 0) {
+        lines.push(`${currentPath || "."} = {}${suffix}`);
+      }
+      for (const key of keys) {
+        visit(node[key], appendGronKeyPath(currentPath, key));
+      }
+      return;
+    }
+
+    const serialized = JSON.stringify(node === undefined ? null : node);
+    lines.push(`${currentPath || "."} = ${serialized}${suffix}`);
+  };
+
+  visit(value, rootPrefix);
+  return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+}
+
+type GronSegment = { kind: "key"; value: string } | { kind: "index"; value: number };
+
+function parseGronAssignmentLine(line: string): { segments: GronSegment[]; value: unknown } {
+  let i = 0;
+  const len = line.length;
+
+  while (i < len && /\s/.test(line[i])) i++;
+
+  // Skip optional `json` root identifier when followed by `.`, `[`, whitespace, or `=`
+  if (line.startsWith("json", i)) {
+    const after = line[i + 4];
+    if (after === undefined || after === "." || after === "[" || after === "=" || /\s/.test(after)) {
+      i += 4;
+    }
+  }
+
+  const segments: GronSegment[] = [];
+
+  while (i < len) {
+    const ch = line[i];
+    if (ch === "=" || /\s/.test(ch)) {
+      break;
+    }
+    if (ch === ".") {
+      i++;
+      if (i >= len || line[i] === "=" || /\s/.test(line[i])) {
+        // Standalone `.` root
+        break;
+      }
+      const start = i;
+      while (i < len && line[i] !== "." && line[i] !== "[" && line[i] !== "=" && !/\s/.test(line[i])) {
+        i++;
+      }
+      const ident = line.slice(start, i);
+      if (!ident) {
+        throw new Error(`Invalid gron path in line: ${line}`);
+      }
+      segments.push({ kind: "key", value: ident });
+      continue;
+    }
+    if (ch === "[") {
+      i++;
+      if (i < len && line[i] === '"') {
+        const strStart = i;
+        i++;
+        let closed = false;
+        while (i < len) {
+          if (line[i] === "\\" && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (line[i] === '"') {
+            i++;
+            closed = true;
+            break;
+          }
+          i++;
+        }
+        if (!closed || line[i] !== "]") {
+          throw new Error(`Unclosed quoted key in gron line: ${line}`);
+        }
+        const keyStr = JSON.parse(line.slice(strStart, i)) as string;
+        i++; // skip ']'
+        segments.push({ kind: "key", value: keyStr });
+        continue;
+      }
+
+      const closeIdx = line.indexOf("]", i);
+      if (closeIdx === -1) {
+        throw new Error(`Unclosed '[' in gron line: ${line}`);
+      }
+      const idxRaw = line.slice(i, closeIdx).trim();
+      if (!/^(?:0|[1-9]\d*)$/.test(idxRaw)) {
+        throw new Error(`Invalid array index '${idxRaw}' in gron line: ${line}`);
+      }
+      segments.push({ kind: "index", value: Number(idxRaw) });
+      i = closeIdx + 1;
+      continue;
+    }
+
+    throw new Error(`Unexpected character '${ch}' in gron path: ${line}`);
+  }
+
+  while (i < len && /\s/.test(line[i])) i++;
+  if (line[i] !== "=") {
+    throw new Error(`Expected '=' in gron line: ${line}`);
+  }
+  i++;
+
+  let rhs = line.slice(i).trim();
+  if (rhs.endsWith(";")) {
+    rhs = rhs.slice(0, -1).trim();
+  }
+  if (!rhs) {
+    throw new Error(`Missing value in gron line: ${line}`);
+  }
+
+  return { segments, value: JSON.parse(rhs) };
+}
+
+function assignSafeObjectKey(obj: Record<string, unknown>, key: string, val: unknown): void {
+  Object.defineProperty(obj, key, {
+    value: val,
+    writable: true,
+    enumerable: true,
+    configurable: true
+  });
+}
+
+function compactSparseArrays(node: unknown): unknown {
+  if (Array.isArray(node)) {
+    const out: unknown[] = [];
+    for (let i = 0; i < node.length; i++) {
+      if (i in node) {
+        out.push(compactSparseArrays(node[i]));
+      }
+    }
+    return out;
+  }
+  if (isPlainRecord(node)) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(node)) {
+      assignSafeObjectKey(out, key, compactSparseArrays(node[key]));
+    }
+    return out;
+  }
+  return node;
+}
+
+/**
+ * Reconstructs a JSON value from `gron` (or `gron -b`) assignment lines,
+ * compacting sparse array indices produced by `grep` filtering.
+ */
+export function parseUngron(input: string): unknown {
+  const lines = input
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  if (lines.length === 0) {
+    throw new Error("Empty gron input");
+  }
+
+  let root: unknown = undefined;
+
+  for (const line of lines) {
+    const { segments, value } = parseGronAssignmentLine(line);
+    if (segments.length === 0) {
+      root = value;
+      continue;
+    }
+
+    if (root === undefined) {
+      root = segments[0].kind === "index" ? [] : {};
+    }
+
+    let curr: any = root;
+    for (let s = 0; s < segments.length - 1; s++) {
+      const seg = segments[s];
+      const nextSeg = segments[s + 1];
+      if (seg.kind === "index") {
+        if (!Array.isArray(curr)) {
+          throw new Error(`Expected array container at index [${seg.value}]`);
+        }
+        if (!(seg.value in curr) || curr[seg.value] === null || typeof curr[seg.value] !== "object") {
+          curr[seg.value] = nextSeg.kind === "index" ? [] : {};
+        }
+        curr = curr[seg.value];
+      } else {
+        if (!isPlainRecord(curr)) {
+          throw new Error(`Expected object container at key '${seg.value}'`);
+        }
+        const existing = Object.prototype.hasOwnProperty.call(curr, seg.value)
+          ? curr[seg.value]
+          : undefined;
+        if (existing === undefined || existing === null || typeof existing !== "object") {
+          assignSafeObjectKey(curr, seg.value, nextSeg.kind === "index" ? [] : {});
+        }
+        curr = curr[seg.value];
+      }
+    }
+
+    const leaf = segments[segments.length - 1];
+    if (leaf.kind === "index") {
+      if (!Array.isArray(curr)) {
+        throw new Error(`Expected array container at index [${leaf.value}]`);
+      }
+      curr[leaf.value] = value;
+    } else {
+      if (!isPlainRecord(curr)) {
+        throw new Error(`Expected object container at key '${leaf.value}'`);
+      }
+      assignSafeObjectKey(curr, leaf.value, value);
+    }
+  }
+
+  return compactSparseArrays(root);
+}
+
+/**
+ * Shell command handler for `gron` and `ungron` (`gron -u`).
+ */
+export function createGronHandler(defaultUngron = false): ShellCommandHandler {
+  return async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {
+      "ungron|u": defaultUngron,
+      "bare|b": false,
+      "sort|s": false,
+      "compact|c": false,
+      "json|j": false
+    });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`${defaultUngron ? "ungron" : "gron"}: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+
+    const ungron = Boolean(parsed.flags.ungron);
+    const bare = Boolean(parsed.flags.bare);
+    const sort = Boolean(parsed.flags.sort);
+    const compact = Boolean(parsed.flags.compact);
+    const cmdName = ungron ? "ungron" : "gron";
+    const targets = parsed.operands.length > 0 ? parsed.operands : ["-"];
+    let exitCode = 0;
+
+    for (const target of targets) {
+      let text: string;
+      if (target === "-") {
+        text = ctx.stdin;
+      } else {
+        try {
+          const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
+          const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
+          text = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
+        } catch (err) {
+          ctx.writeErr(`${cmdName}: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
+          exitCode = 1;
+          continue;
+        }
+      }
+
+      try {
+        if (ungron) {
+          const reconstructed = parseUngron(text);
+          const out = compact
+            ? JSON.stringify(reconstructed)
+            : JSON.stringify(reconstructed, null, 2);
+          ctx.writeOut(`${out}\n`);
+        } else {
+          const data = tryParseJsonStructure(text).ok
+            ? JSON.parse(text)
+            : getYamlEngine().load(text);
+          ctx.writeOut(formatGron(data, { bare, sort }));
+        }
+      } catch (err) {
+        ctx.writeErr(`${cmdName}: ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
+        exitCode = 1;
+      }
+    }
 
     return exitCode;
   };

@@ -23990,6 +23990,35 @@ WARNING: This link could potentially be dangerous`)) {
         { flags: "-j, --json", description: "convert YAML input to pretty JSON" }
       ]
     },
+    gron: {
+      name: "gron",
+      summary: "flatten JSON/YAML into greppable path=value lines (and reconstruct with -u)",
+      synopsis: "gron [-u | --ungron] [-b | --bare] [-s | --sort] [-c | --compact] [file...]",
+      options: [
+        { flags: "-u, --ungron", description: "reconstruct JSON from gron assignment lines" },
+        { flags: "-b, --bare", description: "omit 'json' prefix, trailing ';', and non-empty container lines" },
+        { flags: "-s, --sort", description: "sort object keys alphabetically when flattening" },
+        { flags: "-c, --compact", description: "output single-line compact JSON when using -u" }
+      ],
+      examples: [
+        "gron records",
+        "gron -b adventure.json",
+        "gron records | grep -i molly",
+        "gron records | grep -i molly | ungron"
+      ]
+    },
+    ungron: {
+      name: "ungron",
+      summary: "reconstruct JSON from greppable gron path=value lines (alias for gron -u)",
+      synopsis: "ungron [-c | --compact] [file...]",
+      options: [
+        { flags: "-c, --compact", description: "output single-line compact JSON" }
+      ],
+      examples: [
+        "gron records | grep -i molly | ungron",
+        "gron -b item.json | ungron -c"
+      ]
+    },
     pushd: {
       name: "pushd",
       summary: "push current directory onto stack and cd to directory (or swap top 2)",
@@ -25587,6 +25616,268 @@ WARNING: This link could potentially be dangerous`)) {
         },
         ctx.signal
       );
+      return exitCode;
+    };
+  }
+  var VALID_JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+  function appendGronKeyPath(basePath, key) {
+    if (VALID_JS_IDENT_RE.test(key)) {
+      return `${basePath}.${key}`;
+    }
+    return `${basePath}[${JSON.stringify(key)}]`;
+  }
+  function formatGron(value, options = {}) {
+    const bare = Boolean(options.bare);
+    const sort = Boolean(options.sort);
+    const rootPrefix = options.prefix ?? (bare ? "" : "json");
+    const suffix = bare ? "" : ";";
+    const lines = [];
+    const visit = (node, currentPath) => {
+      if (Array.isArray(node)) {
+        if (!bare || node.length === 0) {
+          lines.push(`${currentPath || "."} = []${suffix}`);
+        }
+        for (let i = 0; i < node.length; i++) {
+          visit(node[i], `${currentPath}[${i}]`);
+        }
+        return;
+      }
+      if (isPlainRecord(node)) {
+        const keys = sort ? Object.keys(node).sort() : Object.keys(node);
+        if (!bare || keys.length === 0) {
+          lines.push(`${currentPath || "."} = {}${suffix}`);
+        }
+        for (const key of keys) {
+          visit(node[key], appendGronKeyPath(currentPath, key));
+        }
+        return;
+      }
+      const serialized = JSON.stringify(node === void 0 ? null : node);
+      lines.push(`${currentPath || "."} = ${serialized}${suffix}`);
+    };
+    visit(value, rootPrefix);
+    return lines.length > 0 ? `${lines.join("\n")}
+` : "";
+  }
+  function parseGronAssignmentLine(line) {
+    let i = 0;
+    const len = line.length;
+    while (i < len && /\s/.test(line[i])) i++;
+    if (line.startsWith("json", i)) {
+      const after = line[i + 4];
+      if (after === void 0 || after === "." || after === "[" || after === "=" || /\s/.test(after)) {
+        i += 4;
+      }
+    }
+    const segments = [];
+    while (i < len) {
+      const ch = line[i];
+      if (ch === "=" || /\s/.test(ch)) {
+        break;
+      }
+      if (ch === ".") {
+        i++;
+        if (i >= len || line[i] === "=" || /\s/.test(line[i])) {
+          break;
+        }
+        const start = i;
+        while (i < len && line[i] !== "." && line[i] !== "[" && line[i] !== "=" && !/\s/.test(line[i])) {
+          i++;
+        }
+        const ident = line.slice(start, i);
+        if (!ident) {
+          throw new Error(`Invalid gron path in line: ${line}`);
+        }
+        segments.push({ kind: "key", value: ident });
+        continue;
+      }
+      if (ch === "[") {
+        i++;
+        if (i < len && line[i] === '"') {
+          const strStart = i;
+          i++;
+          let closed = false;
+          while (i < len) {
+            if (line[i] === "\\" && i + 1 < len) {
+              i += 2;
+              continue;
+            }
+            if (line[i] === '"') {
+              i++;
+              closed = true;
+              break;
+            }
+            i++;
+          }
+          if (!closed || line[i] !== "]") {
+            throw new Error(`Unclosed quoted key in gron line: ${line}`);
+          }
+          const keyStr = JSON.parse(line.slice(strStart, i));
+          i++;
+          segments.push({ kind: "key", value: keyStr });
+          continue;
+        }
+        const closeIdx = line.indexOf("]", i);
+        if (closeIdx === -1) {
+          throw new Error(`Unclosed '[' in gron line: ${line}`);
+        }
+        const idxRaw = line.slice(i, closeIdx).trim();
+        if (!/^(?:0|[1-9]\d*)$/.test(idxRaw)) {
+          throw new Error(`Invalid array index '${idxRaw}' in gron line: ${line}`);
+        }
+        segments.push({ kind: "index", value: Number(idxRaw) });
+        i = closeIdx + 1;
+        continue;
+      }
+      throw new Error(`Unexpected character '${ch}' in gron path: ${line}`);
+    }
+    while (i < len && /\s/.test(line[i])) i++;
+    if (line[i] !== "=") {
+      throw new Error(`Expected '=' in gron line: ${line}`);
+    }
+    i++;
+    let rhs = line.slice(i).trim();
+    if (rhs.endsWith(";")) {
+      rhs = rhs.slice(0, -1).trim();
+    }
+    if (!rhs) {
+      throw new Error(`Missing value in gron line: ${line}`);
+    }
+    return { segments, value: JSON.parse(rhs) };
+  }
+  function assignSafeObjectKey(obj, key, val) {
+    Object.defineProperty(obj, key, {
+      value: val,
+      writable: true,
+      enumerable: true,
+      configurable: true
+    });
+  }
+  function compactSparseArrays(node) {
+    if (Array.isArray(node)) {
+      const out = [];
+      for (let i = 0; i < node.length; i++) {
+        if (i in node) {
+          out.push(compactSparseArrays(node[i]));
+        }
+      }
+      return out;
+    }
+    if (isPlainRecord(node)) {
+      const out = {};
+      for (const key of Object.keys(node)) {
+        assignSafeObjectKey(out, key, compactSparseArrays(node[key]));
+      }
+      return out;
+    }
+    return node;
+  }
+  function parseUngron(input) {
+    const lines = input.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 0);
+    if (lines.length === 0) {
+      throw new Error("Empty gron input");
+    }
+    let root = void 0;
+    for (const line of lines) {
+      const { segments, value } = parseGronAssignmentLine(line);
+      if (segments.length === 0) {
+        root = value;
+        continue;
+      }
+      if (root === void 0) {
+        root = segments[0].kind === "index" ? [] : {};
+      }
+      let curr = root;
+      for (let s = 0; s < segments.length - 1; s++) {
+        const seg = segments[s];
+        const nextSeg = segments[s + 1];
+        if (seg.kind === "index") {
+          if (!Array.isArray(curr)) {
+            throw new Error(`Expected array container at index [${seg.value}]`);
+          }
+          if (!(seg.value in curr) || curr[seg.value] === null || typeof curr[seg.value] !== "object") {
+            curr[seg.value] = nextSeg.kind === "index" ? [] : {};
+          }
+          curr = curr[seg.value];
+        } else {
+          if (!isPlainRecord(curr)) {
+            throw new Error(`Expected object container at key '${seg.value}'`);
+          }
+          const existing = Object.prototype.hasOwnProperty.call(curr, seg.value) ? curr[seg.value] : void 0;
+          if (existing === void 0 || existing === null || typeof existing !== "object") {
+            assignSafeObjectKey(curr, seg.value, nextSeg.kind === "index" ? [] : {});
+          }
+          curr = curr[seg.value];
+        }
+      }
+      const leaf = segments[segments.length - 1];
+      if (leaf.kind === "index") {
+        if (!Array.isArray(curr)) {
+          throw new Error(`Expected array container at index [${leaf.value}]`);
+        }
+        curr[leaf.value] = value;
+      } else {
+        if (!isPlainRecord(curr)) {
+          throw new Error(`Expected object container at key '${leaf.value}'`);
+        }
+        assignSafeObjectKey(curr, leaf.value, value);
+      }
+    }
+    return compactSparseArrays(root);
+  }
+  function createGronHandler(defaultUngron = false) {
+    return async (args, ctx) => {
+      const parsed = parsePosixFlags(args, {
+        "ungron|u": defaultUngron,
+        "bare|b": false,
+        "sort|s": false,
+        "compact|c": false,
+        "json|j": false
+      });
+      if (parsed.errors.length > 0) {
+        ctx.writeErr(`${defaultUngron ? "ungron" : "gron"}: ${parsed.errors.join("; ")}
+`);
+        return 2;
+      }
+      const ungron = Boolean(parsed.flags.ungron);
+      const bare = Boolean(parsed.flags.bare);
+      const sort = Boolean(parsed.flags.sort);
+      const compact = Boolean(parsed.flags.compact);
+      const cmdName = ungron ? "ungron" : "gron";
+      const targets = parsed.operands.length > 0 ? parsed.operands : ["-"];
+      let exitCode = 0;
+      for (const target of targets) {
+        let text;
+        if (target === "-") {
+          text = ctx.stdin;
+        } else {
+          try {
+            const resolved = resolvePath(ctx.session.cwd, target, ctx.session.env.HOME);
+            const raw = await ctx.session.vfs.readFile(resolved, "utf-8", ctx.signal);
+            text = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
+          } catch (err) {
+            ctx.writeErr(`${cmdName}: ${target}: ${err instanceof Error ? err.message : String(err)}
+`);
+            exitCode = 1;
+            continue;
+          }
+        }
+        try {
+          if (ungron) {
+            const reconstructed = parseUngron(text);
+            const out = compact ? JSON.stringify(reconstructed) : JSON.stringify(reconstructed, null, 2);
+            ctx.writeOut(`${out}
+`);
+          } else {
+            const data = tryParseJsonStructure(text).ok ? JSON.parse(text) : getYamlEngine().load(text);
+            ctx.writeOut(formatGron(data, { bare, sort }));
+          }
+        } catch (err) {
+          ctx.writeErr(`${cmdName}: ${target}: ${err instanceof Error ? err.message : String(err)}
+`);
+          exitCode = 1;
+        }
+      }
       return exitCode;
     };
   }
@@ -29483,6 +29774,8 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
     map2.set("less", createPagerHandler("less"));
     map2.set("json", createJsonHandler());
     map2.set("patch", createPatchHandler());
+    map2.set("gron", createGronHandler(false));
+    map2.set("ungron", createGronHandler(true));
     map2.set("yaml", async (args, ctx) => {
       const parsed = parsePosixFlags(args, { "json|j": false });
       if (parsed.errors.length > 0) {
@@ -29642,6 +29935,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         "  json [-rcis] [q] [f...]  Query, project/filter, or atomically update JSON (-i -s)",
         "  patch [-fn] [f...] [obj] Deep-merge JSON updates in one writeFile",
         "  yaml [-j] [file...]      Convert JSON <-> YAML (-j outputs JSON)",
+        "  gron [-ubsc] [file...]   Flatten JSON/YAML to greppable path=value lines (-u ungron)",
         "  head / tail [-nf] [-s N] Print first/last lines or follow live updates (-f)",
         "  watch [-n S] [-td] <cmd> Run command periodically (default 3s) with cache invalidation",
         "  grep [-inrRvlc] pat [p]  Search text patterns",

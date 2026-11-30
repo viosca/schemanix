@@ -20,7 +20,7 @@ import {
   type CommandManualSpec
 } from "./bin-driver.js";
 import { matchGlob, parsePosixFlags, shellQuoteName } from "./index.js";
-import { createJsonHandler, createPatchHandler } from "./json-tools.js";
+import { createGronHandler, createJsonHandler, createPatchHandler } from "./json-tools.js";
 import { createTailHandler, createWatchHandler } from "./live-tools.js";
 import type { ShellCommandContext, ShellCommandHandler } from "./session.js";
 import {
@@ -2983,6 +2983,8 @@ async function executeCopyCommand(
 
   map.set("json", createJsonHandler());
   map.set("patch", createPatchHandler());
+  map.set("gron", createGronHandler(false));
+  map.set("ungron", createGronHandler(true));
 
   map.set("yaml", async (args, ctx) => {
     const parsed = parsePosixFlags(args, { "json|j": false });
@@ -3145,6 +3147,7 @@ async function executeCopyCommand(
       "  json [-rcis] [q] [f...]  Query, project/filter, or atomically update JSON (-i -s)",
       "  patch [-fn] [f...] [obj] Deep-merge JSON updates in one writeFile",
       "  yaml [-j] [file...]      Convert JSON <-> YAML (-j outputs JSON)",
+      "  gron [-ubsc] [file...]   Flatten JSON/YAML to greppable path=value lines (-u ungron)",
       "  head / tail [-nf] [-s N] Print first/last lines or follow live updates (-f)",
       "  watch [-n S] [-td] <cmd> Run command periodically (default 3s) with cache invalidation",
       "  grep [-inrRvlc] pat [p]  Search text patterns",
