@@ -132,8 +132,14 @@ describe("@schemanix/mcp Milestone 1.1", () => {
     expect(VFSError.erofs("/").code).toBe("EROFS");
   });
 
-  it("keeps memory-local-driver.ts, readonly-driver.ts, session-pool.ts, and server.ts free of node:* imports (Rule 4)", () => {
-    for (const file of ["memory-local-driver.ts", "readonly-driver.ts", "session-pool.ts", "server.ts"]) {
+  it("keeps memory-local-driver.ts, readonly-driver.ts, session-pool.ts, server.ts, and resources.ts free of node:* imports (Rule 4)", () => {
+    for (const file of [
+      "memory-local-driver.ts",
+      "readonly-driver.ts",
+      "session-pool.ts",
+      "server.ts",
+      "resources.ts"
+    ]) {
       const src = fs.readFileSync(path.resolve("packages/mcp/src", file), "utf8");
       expect(src).not.toMatch(/from\s+["']node:/);
     }
@@ -641,6 +647,115 @@ describe("@schemanix/mcp Milestone 1.3", () => {
       expect((writeRes.content[0] as { text: string }).text).toContain("EROFS");
     } finally {
       await roConn.close();
+    }
+  });
+});
+
+describe("@schemanix/mcp Milestone 2.1", () => {
+  it("lists resource templates, surfaces /local and active site resources, infers MIME, and reads j:* / dir previews", async () => {
+    const wikiDriver = new InMemoryLocalFsDriver();
+    await wikiDriver.writeFile("/site", '{"sitename":"Wikipedia","lang":"en"}\n');
+    await wikiDriver.mkdir("/pages/Alan Turing");
+    await wikiDriver.writeFile(
+      "/pages/Alan Turing/summary",
+      "Alan Mathison Turing was an English mathematician.\n"
+    );
+    await wikiDriver.writeFile("/pages/Alan Turing/source", "'''Alan Turing'''\n");
+    await wikiDriver.symlink("/pages/Alan Turing", "/pages/active");
+
+    // Wrap wikiDriver to expose metadata.extension on summary (.md) & source (.wiki) and j:ro on /site
+    const metaWikiDriver: typeof wikiDriver = Object.assign(Object.create(Object.getPrototypeOf(wikiDriver)), wikiDriver, {
+      async stat(p: string, sig?: AbortSignal) {
+        const st = await wikiDriver.stat(p, sig);
+        if (p === "/site") return { ...st, modeTag: "j:ro" };
+        if (p.endsWith("/summary")) return { ...st, metadata: { extension: ".md" } };
+        if (p.endsWith("/source")) return { ...st, metadata: { extension: ".wiki" } };
+        return st;
+      }
+    });
+
+    const pool = new McpSessionPool({
+      defaultSite: "wikipedia",
+      lockSite: false,
+      resolveSite: ({ site }) => {
+        if (site === "wikipedia") {
+          return { siteKey: site, driverId: "mediawiki", driver: metaWikiDriver };
+        }
+        throw new Error(`Unknown site: ${site}`);
+      }
+    });
+
+    // Stage files in /local
+    await pool.execute({ command: "echo '# Scratch Notes' > /local/notes.md" });
+    await pool.execute({
+      command: "cat > /local/card.json",
+      stdin: '{"name":"Molly","type":"Person"}\n'
+    });
+
+    const handle = createSchemanixMcpServer({ pool });
+    const { client, close } = await connectInMemoryMcpClient(handle);
+    try {
+      const templates = await client.listResourceTemplates();
+      expect(templates.resourceTemplates.map((t) => t.uriTemplate)).toContain(
+        "snx://{site}/{+path}"
+      );
+
+      const listed = await client.listResources();
+      const uris = listed.resources.map((r) => r.uri);
+      expect(uris).toContain("snx://local/notes.md");
+      expect(uris).toContain("snx://local/card.json");
+      expect(uris).toContain("snx://wikipedia/site");
+      expect(uris).toContain("snx://wikipedia/pages/active");
+
+      // Read Markdown summary with URL-encoded space
+      const sumRes = await client.readResource({
+        uri: "snx://wikipedia/pages/Alan%20Turing/summary"
+      });
+      expect(sumRes.contents[0]).toMatchObject({
+        mimeType: "text/markdown",
+        text: "Alan Mathison Turing was an English mathematician.\n"
+      });
+
+      // Read Wikitext source
+      const srcRes = await client.readResource({
+        uri: "snx://wikipedia/pages/Alan%20Turing/source"
+      });
+      expect(srcRes.contents[0].mimeType).toBe("text/x-wiki");
+
+      // Read /local JSON file and traverse its JSON-tree scalar leaf!
+      const jsonRes = await client.readResource({ uri: "snx://local/card.json" });
+      expect(jsonRes.contents[0].mimeType).toBe("application/json");
+      const leafRes = await client.readResource({ uri: "snx://local/card.json/name" });
+      expect(leafRes.contents[0].text).toBe("Molly");
+
+      // Read plain d:dir directory -> clean directory preview listing child snx:// URIs
+      const dirRes = await client.readResource({ uri: "snx://wikipedia/pages" });
+      expect(dirRes.contents[0].mimeType).toBe("text/plain");
+      expect(dirRes.contents[0].text).toContain("snx://wikipedia/pages/Alan%20Turing");
+
+      // ENOENT rejects cleanly with MCP error
+      await expect(
+        client.readResource({ uri: "snx://wikipedia/does-not-exist" })
+      ).rejects.toThrow(/ENOENT/);
+    } finally {
+      await close();
+    }
+
+    // --lock-site blocks cross-site resource reads with EACCES
+    const lockedHandle = createSchemanixMcpServer({
+      pool: new McpSessionPool({
+        defaultSite: "wikipedia",
+        lockSite: true,
+        resolveSite: ({ site }) => ({ siteKey: site, driverId: "mediawiki", driver: metaWikiDriver })
+      })
+    });
+    const lockedConn = await connectInMemoryMcpClient(lockedHandle);
+    try {
+      await expect(
+        lockedConn.client.readResource({ uri: "snx://aid/cards" })
+      ).rejects.toThrow(/EACCES/);
+    } finally {
+      await lockedConn.close();
     }
   });
 });

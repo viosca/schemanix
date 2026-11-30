@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { registerSchemanixMcpResources } from "./resources.js";
 import type { McpSessionPool } from "./session-pool.js";
 
 export const MCP_SERVER_VERSION = "0.6.1";
@@ -171,6 +172,8 @@ export function createSchemanixMcpServer(
       }
     }
   );
+
+  registerSchemanixMcpResources(mcpServer, pool);
 
   return {
     mcpServer,

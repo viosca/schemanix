@@ -112,7 +112,7 @@ Rather than wrapping individual GraphQL queries or REST endpoints into dozens of
 ### Phase 2: MCP Resources (`snx://`) & MCP Prompts
 *Goal: Direct `@`-mentionable VFS resources and driver-aware agent starter prompts.*
 
-- [ ] **Milestone 2.1: `snx://{site}/{+path}` Resource Templates, Listings & MIME Inference**
+- [x] **Milestone 2.1: `snx://{site}/{+path}` Resource Templates, Listings & MIME Inference**
   - Implement `resources/templates/list`, `resources/list` (active site entrypoints + staged `/local` files), and `resources/read` (JSON/Markdown/Wikitext/YAML MIME mapping + directory preview fallback).
 - [ ] **Milestone 2.2: Driver-Aware MCP Prompts**
   - Expose `schemanix-quickstart` and dynamic driver manual prompts (`prompts/list`, `prompts/get`) backed by `driver.manualTopics` & `driver.scopeDescriptions`.
