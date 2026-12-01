@@ -98,6 +98,8 @@ Out of the box, `dist/schemanix-mediawiki.user.js` matches:
 
 To enable it on a private, corporate, or custom-domain MediaWiki wiki, open the script's **Settings** tab in Tampermonkey and add your wiki URL pattern under **User matches** (for example `https://wiki.example.com/*`). The bridge auto-detects `api.php` via `window.mw.config` or `<meta name="generator" content="MediaWiki ...">`.
 
+> See **[docs/MEDIAWIKI-SITES.md](docs/MEDIAWIKI-SITES.md)** for a full directory of supported Wikimedia projects, wiki farms (`wiki.gg`, Miraheze, Fandom, Liquipedia), and major gaming, Linux/dev, and science MediaWiki sites.
+
 ### Dynamic `/pages/active` Tracking
 * `/pages/active` automatically tracks the page you are currently viewing (including non-mainspace pages like `Talk:...`, `Category:...`, or `User:...`).
 * When you navigate via links, SPA transitions, or VisualEditor hooks (`mw.hook("wikipage.content")`), the terminal header bar updates to show the active wiki and page, and invalidates `/pages/active` automatically.

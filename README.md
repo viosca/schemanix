@@ -122,6 +122,7 @@ Schemanix combines clean custom kernel abstractions with focused, zero-bloat ope
 
 * **[MANUAL-AID.md](MANUAL-AID.md)**: **AI Dungeon User Manual & Getting Started Guide** — Browser web shell (`schemanix-aid.user.js`, `Alt+Ctrl+\``), Windows `snx` CLI, `/local` host mounts, WebDAV + WinFsp + `rclone` drive mounting, `$PATH` scripts, and `~/settings` environment persistence.
 * **[MANUAL-MEDIAWIKI.md](MANUAL-MEDIAWIKI.md)**: **Wikipedia, Wikidata & MediaWiki User Manual** — Zero-auth browser terminal (`schemanix-mediawiki.user.js`) & `snx --site` CLI, lazy section piping, Wikidata JSON-tree queries, WebDAV drive mounting (`W:`), `User:` sandboxes, and safe editing.
+* **[docs/MEDIAWIKI-SITES.md](docs/MEDIAWIKI-SITES.md)**: **Supported MediaWiki Sites Directory** — Presets, Wikimedia sister projects, wiki farms (`wiki.gg`, Miraheze, Fandom, Liquipedia), and major gaming, Linux/dev, and science wikis.
 * **[MANUAL-MCP.md](MANUAL-MCP.md)**: **MCP Server & AI Agent Guide** — Connect Claude Desktop, Antigravity, Cursor, VS Code, or Claude Code via `schemanix-mcp` / `snx mcp` with multi-site sessions, `snx://` resources, `/local` cross-site staging, and sandboxing flags.
 * **[GOLDEN_RULES.md](GOLDEN_RULES.md)**: **Mandatory Developer Tenets** — 7 golden rules guaranteeing cross-platform portability, zero kernel domain leakage, universal runtime compatibility, and safety guardrails.
 * **[ARCHITECTURE.md](ARCHITECTURE.md)**: Monorepo topology, 4-layer architecture, swappable `ShellParser` IR, VFS syscall contract, and `@schemanix/driver-aid` design.
