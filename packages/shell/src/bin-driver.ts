@@ -35,7 +35,7 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
       "Paths are unified under one POSIX tree: /bin (JSON command specs), /etc (system config), /home/<user> (workspace, profile, settings), /search (public catalog), and /local (optional host directory).",
       "JSON nodes (mode j:ro / j:rw) act simultaneously as files (cat, json, patch, yaml, toon, gron) and traversable directories (cd, ls, grep).",
       "Command substitution $(...) and `...` defaults to newline splitting so entity names and usernames with spaces stay intact unquoted; tilde supports quoted names via ~'User Name'.",
-      "Environment variables persist via `export -s KEY=VAL` to ~/settings (falling back to ~/.bashrc). Scripts in $PATH (default /bin:/local/bin) run directly by name or path."
+      "Environment variables persist via `export -s KEY=VAL` to ~/settings (falling back to ~/.bashrc). Set `SNX_FORMAT=json|yaml|toon|gron` (check with `printenv SNX_FORMAT`) to control default unpiped stdout views while keeping pipes/redirects canonical JSON."
     ],
     examples: [
       "man ls",
@@ -43,7 +43,7 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
       "cd $(ownerof item_42)",
       "cd ~'Ada Lovelace'/projects",
       "cat -y /bin/json",
-      "export -s EDITOR=nano"
+      "export -s SNX_FORMAT=yaml"
     ]
   },
   pwd: {
@@ -91,10 +91,11 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
   },
   cat: {
     name: "cat",
-    summary: "concatenate and print files (with optional YAML or TOON projection)",
-    synopsis: "cat [-nyt] [file...]",
+    summary: "concatenate and print files (with optional JSON/YAML/TOON projection)",
+    synopsis: "cat [-njyt] [file...]",
     options: [
       { flags: "-n, --number", description: "number all output lines" },
+      { flags: "-j, --json", description: "force canonical JSON output (overriding SNX_FORMAT)" },
       { flags: "-y, --yaml", description: "convert JSON files to YAML when printing" },
       { flags: "-t, --toon", description: "convert JSON files to compact TOON when printing" }
     ]
@@ -103,12 +104,14 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     name: "json",
     summary: "format, query, project, filter, or atomically update JSON nodes/files",
     synopsis: [
-      "json [-r | --raw] [-c | --compact] [-t | --toon] [.path | query] [file...]",
+      "json [-r | --raw] [-c | --compact] [-j | -y | -t] [.path | query] [file...]",
       "json [-i | --in-place] [-s .path=val ...] [file...]"
     ],
     options: [
       { flags: "-r, --raw", description: "output strings without quotes" },
       { flags: "-c, --compact", description: "compact single-line JSON output" },
+      { flags: "-j, --json", description: "force JSON output (overriding SNX_FORMAT)" },
+      { flags: "-y, --yaml", description: "render query result as YAML" },
       { flags: "-t, --toon", description: "render query result in compact TOON format" },
       { flags: "-i, --in-place", description: "write updated JSON back to file atomically" },
       { flags: "-s, --set <.path=val>", description: "assign a JSON path before printing or saving" }
@@ -452,6 +455,7 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     ],
     examples: [
       "export PATH=/bin:/local/bin",
+      "export -s SNX_FORMAT=yaml",
       "export -s PATH=/bin:/local/bin FOO=bar",
       "export -f json ~/projects/demo /local/backup.json"
     ]
@@ -465,6 +469,15 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     name: "env",
     summary: "print environment variables",
     synopsis: "env"
+  },
+  printenv: {
+    name: "printenv",
+    summary: "print all or selected environment variable values",
+    synopsis: "printenv [VAR...]",
+    examples: [
+      "printenv SNX_FORMAT",
+      "printenv HOME USER"
+    ]
   },
   history: {
     name: "history",

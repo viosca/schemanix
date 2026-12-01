@@ -20,7 +20,15 @@ import {
   type CommandManualSpec
 } from "./bin-driver.js";
 import { matchGlob, parsePosixFlags, shellQuoteName } from "./index.js";
-import { createGronHandler, createJsonHandler, createPatchHandler, createToonHandler, formatToon } from "./json-tools.js";
+import {
+  createGronHandler,
+  createJsonHandler,
+  createPatchHandler,
+  createToonHandler,
+  formatGron,
+  formatToon,
+  resolveSessionOutputFormat
+} from "./json-tools.js";
 import { createTailHandler, createWatchHandler } from "./live-tools.js";
 import type { ShellCommandContext, ShellCommandHandler } from "./session.js";
 import {
@@ -1341,6 +1349,7 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
   map.set("cat", async (args, ctx) => {
     const parsed = parsePosixFlags(args, {
       "number|n": false,
+      "json|j": false,
       "yaml|y": false,
       "toon|t": false
     });
@@ -1351,20 +1360,32 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     }
 
     const numberLines = Boolean(parsed.flags.number);
+    const asJson = Boolean(parsed.flags.json);
     const asYaml = Boolean(parsed.flags.yaml);
     const asToon = Boolean(parsed.flags.toon);
-    if (asYaml && asToon) {
-      ctx.writeErr("cat: cannot combine -y/--yaml with -t/--toon\n");
+    if ([asJson, asYaml, asToon].filter(Boolean).length > 1) {
+      ctx.writeErr("cat: cannot combine multiple format flags (-j, -y, -t)\n");
       return 2;
     }
     let lineCounter = 1;
 
     const emitText = (text: string) => {
       let rendered = text;
-      if (asYaml && tryParseJsonStructure(text).ok) {
-        rendered = convertJsonYaml(text, "json", "yaml");
-      } else if (asToon && tryParseJsonStructure(text).ok) {
-        rendered = formatToon(JSON.parse(text));
+      if (tryParseJsonStructure(text).ok) {
+        const fmt = asJson
+          ? "json"
+          : asYaml
+            ? "yaml"
+            : asToon
+              ? "toon"
+              : resolveSessionOutputFormat(ctx);
+        if (fmt === "yaml") {
+          rendered = convertJsonYaml(text, "json", "yaml");
+        } else if (fmt === "toon") {
+          rendered = formatToon(JSON.parse(text));
+        } else if (fmt === "gron") {
+          rendered = formatGron(JSON.parse(text), { bare: true });
+        }
       }
       if (!numberLines) {
         ctx.writeOut(rendered);
@@ -1601,6 +1622,32 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
       ctx.writeOut(lines.join("\n") + "\n");
     }
     return 0;
+  });
+
+  map.set("printenv", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, {});
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`printenv: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    if (parsed.operands.length === 0) {
+      const lines = Object.keys(ctx.session.env)
+        .sort()
+        .map((k) => `${k}=${ctx.session.env[k]}`);
+      if (lines.length > 0) {
+        ctx.writeOut(lines.join("\n") + "\n");
+      }
+      return 0;
+    }
+    let missing = false;
+    for (const name of parsed.operands) {
+      if (Object.prototype.hasOwnProperty.call(ctx.session.env, name)) {
+        ctx.writeOut(`${ctx.session.env[name]}\n`);
+      } else {
+        missing = true;
+      }
+    }
+    return missing ? 1 : 0;
   });
 
   map.set("export", async (args, ctx) => {
@@ -2327,9 +2374,16 @@ async function executeCopyCommand(
   map.set("scp", (args, ctx) => executeCopyCommand("scp", args, ctx));
 
   const editHandler: ShellCommandHandler = async (args, ctx) => {
-    const parsed = parsePosixFlags(args, { "yaml|y": false });
+    const parsed = parsePosixFlags(args, {
+      "yaml|y": false,
+      "json|j": false
+    });
     if (parsed.errors.length > 0) {
       ctx.writeErr(`edit: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    if (parsed.flags.yaml && parsed.flags.json) {
+      ctx.writeErr("edit: cannot combine -y/--yaml with -j/--json\n");
       return 2;
     }
     if (parsed.operands.length !== 1) {
@@ -2371,7 +2425,9 @@ async function executeCopyCommand(
       }
     }
 
-    const wantsYaml = Boolean(parsed.flags.yaml) && isJsonNode;
+    const envPrefersYaml = (ctx.session.env.SNX_FORMAT ?? "").trim().toLowerCase() === "yaml";
+    const wantsYaml =
+      !parsed.flags.json && (Boolean(parsed.flags.yaml) || envPrefersYaml) && isJsonNode;
     let editorInitial = initial;
     if (wantsYaml && initial.trim() !== "") {
       try {
@@ -2778,10 +2834,15 @@ async function executeCopyCommand(
     async (args, ctx) => {
       const parsed = parsePosixFlags(args, {
         "yaml|y": false,
+        "json|j": false,
         "ignore-case|i": false
       });
       if (parsed.errors.length > 0) {
         ctx.writeErr(`${cmdName}: ${parsed.errors.join("; ")}\n`);
+        return 2;
+      }
+      if (parsed.flags.yaml && parsed.flags.json) {
+        ctx.writeErr(`${cmdName}: cannot combine -y/--yaml with -j/--json\n`);
         return 2;
       }
 
@@ -2804,7 +2865,11 @@ async function executeCopyCommand(
       }
 
       const canToggleYaml = tryParseJsonStructure(fullText).ok;
-      let viewMode: "json" | "yaml" = canToggleYaml && Boolean(parsed.flags.yaml) ? "yaml" : "json";
+      const envPrefersYaml = (ctx.session.env.SNX_FORMAT ?? "").trim().toLowerCase() === "yaml";
+      let viewMode: "json" | "yaml" =
+        canToggleYaml && !parsed.flags.json && (Boolean(parsed.flags.yaml) || envPrefersYaml)
+          ? "yaml"
+          : "json";
 
       const renderModeText = (): string => {
         if (!canToggleYaml || viewMode === "json") return fullText;
@@ -3152,8 +3217,8 @@ async function executeCopyCommand(
       "  man [-yj] <cmd|topic>    Show manual page (-y YAML, -j JSON; try `man schemanix`)",
       "",
       "Inspect, Pipeline & Live Watch:",
-      "  cat [-nyt] [file...]     Print file contents or stdin (-y YAML, -t TOON)",
-      "  json [-rcist] [q] [f...] Query, project (-t TOON), or atomically update JSON (-i -s)",
+      "  cat [-njyt] [file...]    Print file contents or stdin (-j JSON, -y YAML, -t TOON)",
+      "  json [-rcjyist] [q] [f]  Query, project (-j/-y/-t), or atomically update JSON (-i -s)",
       "  patch [-fn] [f...] [obj] Deep-merge JSON updates in one writeFile",
       "  yaml [-j] [file...]      Convert JSON <-> YAML (-j outputs JSON)",
       "  toon [-Td] [file...]     Render JSON/YAML in LLM token-compact TOON format",

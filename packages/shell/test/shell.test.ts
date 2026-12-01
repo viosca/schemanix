@@ -2102,4 +2102,86 @@ describe("@schemanix/shell", () => {
     expect(manToon.exitCode).toBe(0);
     expect(manToon.stdout).toContain("--delimiter");
   });
+
+  it("supports SNX_FORMAT default unpiped views, printenv, -j overrides, YAML auto-detect, and export -s persistence", async () => {
+    const sharedStorage = new Map<string, string>();
+    const persistence = {
+      getItem: (k: string) => sharedStorage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        sharedStorage.set(k, v);
+      },
+      removeItem: (k: string) => {
+        sharedStorage.delete(k);
+      }
+    };
+
+    const local = new MemoryHostDriver();
+    await local.writeFile(
+      "/data.json",
+      JSON.stringify({
+        title: "Chiba",
+        records: [
+          { id: 1, name: "Molly" },
+          { id: 2, name: "Case" }
+        ]
+      }) + "\n"
+    );
+
+    const s1 = createTestSession({ persistence });
+    s1.vfs.mount("/local", local);
+
+    // Default SNX_FORMAT=json & printenv
+    const peDefault = await s1.execute("printenv SNX_FORMAT");
+    expect(peDefault.exitCode).toBe(0);
+    expect(peDefault.stdout.trim()).toBe("json");
+    expect((await s1.execute("printenv DOES_NOT_EXIST")).exitCode).toBe(1);
+    expect((await s1.execute("printenv")).stdout).toContain("SNX_FORMAT=json");
+
+    // Persist SNX_FORMAT=toon via export -s
+    expect((await s1.execute("export -s SNX_FORMAT=toon")).exitCode).toBe(0);
+    expect((await s1.execute("printenv SNX_FORMAT")).stdout.trim()).toBe("toon");
+
+    // Unpiped cat & json automatically emit TOON
+    const autoCat = await s1.execute("cat /local/data.json");
+    expect(autoCat.exitCode).toBe(0);
+    expect(autoCat.stdout).toContain("records[2]{id,name}:");
+
+    const autoJson = await s1.execute("json '.records' /local/data.json");
+    expect(autoJson.exitCode).toBe(0);
+    expect(autoJson.stdout).toContain("[2]{id,name}:");
+
+    // Explicit -j overrides back to canonical JSON
+    const forceJson = await s1.execute("cat -j /local/data.json");
+    expect(forceJson.exitCode).toBe(0);
+    expect(JSON.parse(forceJson.stdout).title).toBe("Chiba");
+
+    // Piped & redirected streams stay canonical JSON even with SNX_FORMAT=toon
+    const piped = await s1.execute("cat /local/data.json | json -r '.title'");
+    expect(piped.exitCode).toBe(0);
+    expect(piped.stdout.trim()).toBe("Chiba");
+
+    expect((await s1.execute("cat /local/data.json > /local/copy.json")).exitCode).toBe(0);
+    const copiedRaw = await local.readFile("/copy.json", "utf-8");
+    expect(JSON.parse(String(copiedRaw)).records).toHaveLength(2);
+
+    // YAML input auto-detection on json & patch
+    const yamlQuery = await s1.execute("cat -y /local/data.json | json -r '.records[0].name'");
+    expect(yamlQuery.exitCode).toBe(0);
+    expect(yamlQuery.stdout.trim()).toBe("Molly");
+
+    expect((await s1.execute("patch -d 'title: Straylight' /local/copy.json")).exitCode).toBe(0);
+    expect(JSON.parse(String(await local.readFile("/copy.json", "utf-8"))).title).toBe("Straylight");
+
+    // Fresh session on the same VFS/persistence loads persisted SNX_FORMAT=toon from ~/settings
+    const s2 = new ShellSession({
+      vfs: s1.vfs,
+      cwd: "/home/viosca",
+      home: "/home/viosca",
+      user: "viosca",
+      persistence
+    });
+    await s2.loadStartupFiles();
+    expect((await s2.execute("printenv SNX_FORMAT")).stdout.trim()).toBe("toon");
+    expect((await s2.execute("cat /local/data.json")).stdout).toContain("records[2]{id,name}:");
+  });
 });

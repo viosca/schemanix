@@ -815,6 +815,7 @@ describe("@schemanix/mcp Milestone 2.2", () => {
       expect(qsText).toContain("/local");
       expect(qsText).toContain("toon");
       expect(qsText).toContain("gron");
+      expect(qsText).toContain("SNX_FORMAT");
       expect(qsText).toContain("mediawiki");
       expect(qsText).toContain("Research Alan Turing");
 
@@ -825,6 +826,7 @@ describe("@schemanix/mcp Milestone 2.2", () => {
       const mwText = (mwGuide.messages[0].content as { text: string }).text;
       expect(mwText).toContain("/pages");
       expect(mwText).toContain("/wikidata");
+      expect(mwText).toContain("format=json");
       expect(mwText).toContain("watchers");
       expect(mwText).toContain("[redir]");
       expect(mwText).toContain("Inspect Turing sections");
@@ -859,6 +861,8 @@ describe("@schemanix/mcp Milestone 3.1", () => {
     const parsed = parseMcpCliArgs([
       "--site",
       "uesp",
+      "--format",
+      "toon",
       "--lock-site",
       "--read-only",
       "--timeout-ms",
@@ -869,11 +873,15 @@ describe("@schemanix/mcp Milestone 3.1", () => {
     expect(parsed.error).toBeUndefined();
     expect(parsed.config).toMatchObject({
       site: "uesp",
+      format: "toon",
       lockSite: true,
       readOnly: true,
       defaultTimeoutMs: 5000,
       maxOutputBytes: 8192
     });
+
+    const badFmt = parseMcpCliArgs(["--format", "bogus"]);
+    expect(badFmt.error).toContain("Invalid --format value 'bogus'");
 
     const helpRes = await runMcpCli(["--help"], {
       writeOut: () => undefined,
@@ -924,6 +932,12 @@ describe("@schemanix/mcp Milestone 3.1", () => {
 
     try {
       await client.connect(transport);
+      const instructions = client.getInstructions() ?? "";
+      expect(instructions).toContain("SNX_FORMAT");
+      expect(instructions).toContain("toon");
+      expect(instructions).toContain("gron");
+      expect(instructions).toContain("snx_sites");
+
       const tools = await client.listTools();
       expect(tools.tools.map((t) => t.name).sort()).toEqual(["snx_exec", "snx_sites"]);
 
@@ -947,5 +961,95 @@ describe("@schemanix/mcp Milestone 3.1", () => {
       await client.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("reloads persisted ~/settings SNX_FORMAT on fresh McpSessionPool unless defaultFormat is explicitly set", async () => {
+    const sharedFiles = new Map<string, string>();
+    const makeHomeDriver = () => {
+      const driver = new InMemoryLocalFsDriver({ maxBytes: 1024 * 1024 });
+      return {
+        id: "mockhome",
+        name: "Mock Home Driver",
+        capabilities: driver.capabilities,
+        resolveHomeDirectory: async () => ({ username: "alice", homePath: "/home/alice" }),
+        stat: async (p: string, s?: AbortSignal) => {
+          if (p === "/home" || p === "/home/alice") {
+            return { name: p === "/home" ? "home" : "alice", path: p, type: "dir" as const, size: 0 };
+          }
+          if (p === "/home/alice/settings") {
+            const val = sharedFiles.get(p);
+            if (val === undefined) throw new Error(`ENOENT: ${p}`);
+            return { name: "settings", path: p, type: "file" as const, size: val.length, modeTag: "j:rw" as const };
+          }
+          return driver.stat(p, s);
+        },
+        lstat: async (p: string, s?: AbortSignal) => {
+          if (p === "/home" || p === "/home/alice") {
+            return { name: p === "/home" ? "home" : "alice", path: p, type: "dir" as const, size: 0 };
+          }
+          if (p === "/home/alice/settings") {
+            const val = sharedFiles.get(p);
+            if (val === undefined) throw new Error(`ENOENT: ${p}`);
+            return { name: "settings", path: p, type: "file" as const, size: val.length, modeTag: "j:rw" as const };
+          }
+          return driver.lstat(p, s);
+        },
+        readdir: async (p: string, s?: AbortSignal) => {
+          if (p === "/home") return [{ name: "alice", type: "dir" as const }];
+          if (p === "/home/alice") {
+            return sharedFiles.has("/home/alice/settings")
+              ? [{ name: "settings", type: "file" as const }]
+              : [];
+          }
+          return driver.readdir(p, s);
+        },
+        readFile: async (p: string) => {
+          if (p === "/home/alice/settings") {
+            const val = sharedFiles.get(p);
+            if (val === undefined) throw new Error(`ENOENT: ${p}`);
+            return val;
+          }
+          return driver.readFile(p, "utf-8");
+        },
+        writeFile: async (p: string, content: string | Uint8Array) => {
+          if (p === "/home/alice/settings") {
+            sharedFiles.set(p, typeof content === "string" ? content : new TextDecoder().decode(content));
+            return;
+          }
+          return driver.writeFile(p, content);
+        },
+        rename: driver.rename.bind(driver),
+        unlink: driver.unlink.bind(driver),
+        mkdir: driver.mkdir.bind(driver),
+        rmdir: driver.rmdir.bind(driver),
+        symlink: driver.symlink.bind(driver),
+        readlink: driver.readlink.bind(driver)
+      };
+    };
+    await makeHomeDriver().writeFile("/home/alice/settings", "{}\n");
+
+    const pool1 = new McpSessionPool({
+      defaultSite: "mock",
+      resolveSite: () => ({ siteKey: "mock", driverId: "mockhome", driver: makeHomeDriver() })
+    });
+    const saveRes = await pool1.execute({ command: "export -s SNX_FORMAT=toon" });
+    expect(saveRes.exitCode).toBe(0);
+
+    // Fresh pool without explicit defaultFormat reloads persisted SNX_FORMAT=toon
+    const pool2 = new McpSessionPool({
+      defaultSite: "mock",
+      resolveSite: () => ({ siteKey: "mock", driverId: "mockhome", driver: makeHomeDriver() })
+    });
+    const sites2 = await pool2.describeSites("mock");
+    expect(sites2.probedSession?.format).toBe("toon");
+
+    // Fresh pool with explicit defaultFormat="yaml" overrides persisted ~/settings
+    const pool3 = new McpSessionPool({
+      defaultSite: "mock",
+      defaultFormat: "yaml",
+      resolveSite: () => ({ siteKey: "mock", driverId: "mockhome", driver: makeHomeDriver() })
+    });
+    const sites3 = await pool3.describeSites("mock");
+    expect(sites3.probedSession?.format).toBe("yaml");
   });
 });

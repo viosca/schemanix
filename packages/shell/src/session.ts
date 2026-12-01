@@ -183,6 +183,7 @@ export class ShellSession {
       PWD: this.cwd,
       OLDPWD: this.cwd,
       PATH: "/bin:/local/bin",
+      SNX_FORMAT: "json",
       USER: options.user ?? "schemanix",
       ...(options.env ?? {})
     };

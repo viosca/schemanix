@@ -1,6 +1,6 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { parsePosixFlags } from "@schemanix/shell";
+import { parsePosixFlags, type SnxOutputFormat } from "@schemanix/shell";
 import {
   createNodeSchemanixMcpServer,
   type NodeMcpPoolConfig
@@ -34,6 +34,7 @@ export function getMcpHelpText(): string {
     "Options:",
     "      --site <preset|url>     Default target site (default: aid if AID_TOKEN set, else wikipedia)",
     "      --driver <id>           Default driver ID (e.g. wikipedia/mediawiki, aid)",
+    "      --format <fmt>          Default unpiped output view: json | yaml | toon | gron",
     "      --lock-site             Restrict server to the default site only (EACCES on others)",
     "  -r, --read-only             Hard-lock all writes across all drivers and /local (EROFS)",
     "      --allow-public-edit     Unlock MediaWiki public namespace edits (operator-only lock)",
@@ -66,6 +67,7 @@ export function parseMcpCliArgs(
     "version|v": false,
     "site=s": "",
     "driver=s": "",
+    "format=s": "",
     "lock-site": false,
     "read-only|r": false,
     "allow-public-edit": false,
@@ -121,12 +123,27 @@ export function parseMcpCliArgs(
     }
   }
 
+  let format: SnxOutputFormat | undefined;
+  if (parsed.isPresent("format")) {
+    const rawFmt = String(parsed.flags.format || "").trim().toLowerCase();
+    if (rawFmt !== "json" && rawFmt !== "yaml" && rawFmt !== "toon" && rawFmt !== "gron") {
+      return {
+        help: false,
+        version: false,
+        error: `Invalid --format value '${rawFmt}'. Expected json, yaml, toon, or gron.`,
+        config: {}
+      };
+    }
+    format = rawFmt;
+  }
+
   return {
     help: Boolean(parsed.flags.help),
     version: Boolean(parsed.flags.version),
     config: {
       site: String(parsed.flags.site || "").trim() || undefined,
       driver: String(parsed.flags.driver || "").trim() || undefined,
+      format,
       lockSite: Boolean(parsed.flags["lock-site"]),
       readOnly: Boolean(parsed.flags["read-only"]),
       allowPublicEdit: Boolean(parsed.flags["allow-public-edit"]),

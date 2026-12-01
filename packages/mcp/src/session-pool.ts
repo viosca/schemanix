@@ -12,7 +12,7 @@ import {
   type VFSEncoding,
   type VFSStat
 } from "@schemanix/core";
-import { ShellSession } from "@schemanix/shell";
+import { ShellSession, normalizeSnxFormat, type SnxOutputFormat } from "@schemanix/shell";
 import { InMemoryLocalFsDriver } from "./memory-local-driver.js";
 import { ReadOnlyDriverWrapper } from "./readonly-driver.js";
 
@@ -40,6 +40,7 @@ export interface McpSessionPoolOptions {
   resolveSite: McpSiteResolver;
   defaultSite?: string;
   defaultDriver?: string;
+  defaultFormat?: SnxOutputFormat;
   lockSite?: boolean;
   readOnly?: boolean;
   allowPublicEdit?: boolean;
@@ -88,12 +89,14 @@ export interface McpSessionDescriptor {
   driverId: string;
   cwd: string;
   home: string;
+  format: SnxOutputFormat;
   readOnly: boolean;
   scopes: Record<string, string>;
 }
 
 export interface McpSitesSummary {
   defaultSite: string;
+  defaultFormat: SnxOutputFormat;
   lockSite: boolean;
   readOnly: boolean;
   allowPublicEdit: boolean;
@@ -307,6 +310,7 @@ function formatExecOutput(
 export class McpSessionPool {
   readonly defaultSite: string;
   readonly defaultDriver?: string;
+  readonly defaultFormat: SnxOutputFormat;
   readonly lockSite: boolean;
   readonly readOnly: boolean;
   readonly allowPublicEdit: boolean;
@@ -317,6 +321,7 @@ export class McpSessionPool {
   readonly maxTimeoutMs: number;
   readonly maxOutputBytes: number;
 
+  private readonly hasExplicitDefaultFormat: boolean;
   private readonly resolveSite: McpSiteResolver;
   private readonly sessions = new Map<string, McpPooledSessionEntry>();
 
@@ -324,6 +329,8 @@ export class McpSessionPool {
     this.resolveSite = options.resolveSite;
     this.defaultSite = normalizeMcpSiteKey(options.defaultSite, "wikipedia");
     this.defaultDriver = options.defaultDriver;
+    this.hasExplicitDefaultFormat = options.defaultFormat !== undefined;
+    this.defaultFormat = normalizeSnxFormat(options.defaultFormat);
     this.lockSite = Boolean(options.lockSite);
     this.readOnly = Boolean(options.readOnly);
     this.allowPublicEdit = Boolean(options.allowPublicEdit);
@@ -369,6 +376,7 @@ export class McpSessionPool {
       driverId: entry.driverId,
       cwd: entry.session.cwd,
       home: entry.session.env.HOME || "/",
+      format: normalizeSnxFormat(entry.session.env.SNX_FORMAT),
       readOnly: Boolean(entry.driver.capabilities.readOnly),
       scopes: entry.driver.scopeDescriptions ? { ...entry.driver.scopeDescriptions } : {}
     };
@@ -412,7 +420,11 @@ export class McpSessionPool {
       vfs.mount("/local", this.localDriver);
     }
 
-    const session = new ShellSession({ vfs, color: false });
+    const session = new ShellSession({
+      vfs,
+      color: false,
+      env: { SNX_FORMAT: this.defaultFormat }
+    });
     try {
       const homeRes = await vfs.resolveHomeDirectory?.(signal);
       if (homeRes?.username) {
@@ -420,6 +432,15 @@ export class McpSessionPool {
       }
     } catch {
       // Anonymous or offline fallback keeps '/'
+    }
+
+    try {
+      await session.loadStartupFiles(signal);
+    } catch {
+      // Ignore missing or offline startup files cleanly
+    }
+    if (this.hasExplicitDefaultFormat) {
+      session.env.SNX_FORMAT = this.defaultFormat;
     }
 
     if (this.sessions.size >= this.maxSessions) {
@@ -575,6 +596,7 @@ export class McpSessionPool {
 
     return {
       defaultSite: this.defaultSite,
+      defaultFormat: this.defaultFormat,
       lockSite: this.lockSite,
       readOnly: this.readOnly,
       allowPublicEdit: this.allowPublicEdit,

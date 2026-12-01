@@ -143,10 +143,12 @@ export function createCliSession(options: CreateCliSessionOptions = {}): ShellSe
   }
 
   const persistence = options.persistence ?? createCliFilePersistence();
+  const snxFormat = process.env.SNX_FORMAT?.trim();
 
   return new ShellSession({
     vfs,
     user: process.env.USER || process.env.USERNAME || "schemanix",
+    env: snxFormat ? { SNX_FORMAT: snxFormat.toLowerCase() } : undefined,
     color: options.color ?? Boolean(process.stdout.isTTY),
     persistence,
     onProgress: options.onProgress ?? createDefaultProgressReporter(),
@@ -272,6 +274,7 @@ const VALUE_TAKING_FLAGS = new Set([
   "--records-as",
   "--json-as",
   "--rclone-bin",
+  "--format",
   "--local-max-bytes",
   "--max-output-bytes",
   "--timeout-ms",

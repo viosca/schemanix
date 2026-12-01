@@ -46,8 +46,8 @@ function buildExecToolDescription(
 
   const lines = [
     "Execute a POSIX / JSON-tree shell command or pipeline inside Schemanix VFS.",
-    `Session mode: ${scopeMode}; writes: ${writeMode}; /local: ${localInfo}.`,
-    "Key idioms: ls -l, cat [-t], grep, head, tail, json [-t] '<query>' <path>, json -i -s .key=val <path>, yaml, toon, gron [-bu], diff -r, patch, cp, mv, rm -f, ln -s, originof, pathof, man <topic>.",
+    `Session mode: ${scopeMode}; default format: ${pool.defaultFormat} (SNX_FORMAT); writes: ${writeMode}; /local: ${localInfo}.`,
+    "Key idioms: ls -l, cat [-jyt], grep, head, tail, json [-jyt] '<query>' <path>, json -i -s .key=val <path>, yaml, toon, gron [-bu], printenv SNX_FORMAT, export -s SNX_FORMAT=toon, diff -r, patch, cp, mv, rm -f, ln -s, originof, pathof, man <topic>.",
     "Nodes tagged j:ro / j:rw act as both JSON files (cat/json/toon/gron/patch) and directories (cd/ls/cat field). Use /local to stage or transfer files across sites."
   ];
 
@@ -61,6 +61,46 @@ function buildExecToolDescription(
 }
 
 /**
+ * Builds the concise orientation document returned in MCP `InitializeResult.instructions`
+ * when a client connects to Schemanix.
+ */
+export function buildServerInstructions(
+  pool: McpSessionPool,
+  drivers?: ReadonlyArray<McpDriverMetadata>
+): string {
+  const scopeMode = pool.lockSite
+    ? `locked to site '${pool.defaultSite}'`
+    : `multi-site (default site: '${pool.defaultSite}')`;
+  const writeMode = pool.readOnly
+    ? "read-only (EROFS on all writes)"
+    : pool.allowPublicEdit
+      ? "read-write (public edits unlocked)"
+      : "Rule-7 safe defaults (sandboxes/drafts writable; public edits guarded)";
+  const localInfo =
+    pool.localMode === "disabled"
+      ? "disabled"
+      : pool.localMode === "host"
+        ? "mounted host directory at /local"
+        : "shared in-memory scratchpad at /local";
+
+  const lines = [
+    `Schemanix mounts remote schemas (GraphQL/REST) and /local as a unified POSIX & JSON-tree VFS (${scopeMode}; default SNX_FORMAT=${pool.defaultFormat}; writes: ${writeMode}; /local: ${localInfo}).`,
+    ...(drivers && drivers.length > 0
+      ? [
+          `Drivers: ${drivers.map((d) => `${d.id}${d.aliases.length ? ` (${d.aliases.join(", ")})` : ""}`).join("; ")}.`
+        ]
+      : []),
+    "Dual j:ro/j:rw nodes work both as JSON files (cat/json/toon/gron/patch) and as traversable directories (cd/ls/cat <field>).",
+    "Token-efficient reads: prefer `ls -l`, `toon <path>` or `json -t '<query>' <path>` for compact tables, `gron -b <path> | grep <pat>` for path-preserving search, `head`/`tail`, or `sections/`.",
+    "Default unpiped view: `SNX_FORMAT` (`json|yaml|toon|gron`; inspect via `printenv SNX_FORMAT`, persist via `export -s SNX_FORMAT=toon`, override per call with `-j`/`-y`/`-t`). Pipes/redirects stay canonical JSON.",
+    "Safe mutations: use `json -i -s .key=val <path>`, `patch`, or `snx_exec.stdin` for multi-line writes; stage cross-site transfers in `/local`.",
+    "Discovery: call `snx_sites` for live session state/scopes, or run `man <topic>` / `<cmd> --help` inside `snx_exec`."
+  ];
+
+  return lines.join("\n");
+}
+
+/**
  * Creates a transport-neutral Schemanix `McpServer` exposing `snx_exec` and `snx_sites`
  * backed by a stateful `McpSessionPool` (zero `node:*` imports).
  */
@@ -68,10 +108,15 @@ export function createSchemanixMcpServer(
   options: CreateSchemanixMcpServerOptions
 ): SchemanixMcpServerHandle {
   const { pool, drivers } = options;
-  const mcpServer = new McpServer({
-    name: options.name ?? "schemanix",
-    version: options.version ?? MCP_SERVER_VERSION
-  });
+  const mcpServer = new McpServer(
+    {
+      name: options.name ?? "schemanix",
+      version: options.version ?? MCP_SERVER_VERSION
+    },
+    {
+      instructions: buildServerInstructions(pool, drivers)
+    }
+  );
 
   mcpServer.registerTool(
     "snx_exec",

@@ -23891,7 +23891,7 @@ WARNING: This link could potentially be dangerous`)) {
         "Paths are unified under one POSIX tree: /bin (JSON command specs), /etc (system config), /home/<user> (workspace, profile, settings), /search (public catalog), and /local (optional host directory).",
         "JSON nodes (mode j:ro / j:rw) act simultaneously as files (cat, json, patch, yaml, toon, gron) and traversable directories (cd, ls, grep).",
         "Command substitution $(...) and `...` defaults to newline splitting so entity names and usernames with spaces stay intact unquoted; tilde supports quoted names via ~'User Name'.",
-        "Environment variables persist via `export -s KEY=VAL` to ~/settings (falling back to ~/.bashrc). Scripts in $PATH (default /bin:/local/bin) run directly by name or path."
+        "Environment variables persist via `export -s KEY=VAL` to ~/settings (falling back to ~/.bashrc). Set `SNX_FORMAT=json|yaml|toon|gron` (check with `printenv SNX_FORMAT`) to control default unpiped stdout views while keeping pipes/redirects canonical JSON."
       ],
       examples: [
         "man ls",
@@ -23899,7 +23899,7 @@ WARNING: This link could potentially be dangerous`)) {
         "cd $(ownerof item_42)",
         "cd ~'Ada Lovelace'/projects",
         "cat -y /bin/json",
-        "export -s EDITOR=nano"
+        "export -s SNX_FORMAT=yaml"
       ]
     },
     pwd: {
@@ -23947,10 +23947,11 @@ WARNING: This link could potentially be dangerous`)) {
     },
     cat: {
       name: "cat",
-      summary: "concatenate and print files (with optional YAML or TOON projection)",
-      synopsis: "cat [-nyt] [file...]",
+      summary: "concatenate and print files (with optional JSON/YAML/TOON projection)",
+      synopsis: "cat [-njyt] [file...]",
       options: [
         { flags: "-n, --number", description: "number all output lines" },
+        { flags: "-j, --json", description: "force canonical JSON output (overriding SNX_FORMAT)" },
         { flags: "-y, --yaml", description: "convert JSON files to YAML when printing" },
         { flags: "-t, --toon", description: "convert JSON files to compact TOON when printing" }
       ]
@@ -23959,12 +23960,14 @@ WARNING: This link could potentially be dangerous`)) {
       name: "json",
       summary: "format, query, project, filter, or atomically update JSON nodes/files",
       synopsis: [
-        "json [-r | --raw] [-c | --compact] [-t | --toon] [.path | query] [file...]",
+        "json [-r | --raw] [-c | --compact] [-j | -y | -t] [.path | query] [file...]",
         "json [-i | --in-place] [-s .path=val ...] [file...]"
       ],
       options: [
         { flags: "-r, --raw", description: "output strings without quotes" },
         { flags: "-c, --compact", description: "compact single-line JSON output" },
+        { flags: "-j, --json", description: "force JSON output (overriding SNX_FORMAT)" },
+        { flags: "-y, --yaml", description: "render query result as YAML" },
         { flags: "-t, --toon", description: "render query result in compact TOON format" },
         { flags: "-i, --in-place", description: "write updated JSON back to file atomically" },
         { flags: "-s, --set <.path=val>", description: "assign a JSON path before printing or saving" }
@@ -24308,6 +24311,7 @@ WARNING: This link could potentially be dangerous`)) {
       ],
       examples: [
         "export PATH=/bin:/local/bin",
+        "export -s SNX_FORMAT=yaml",
         "export -s PATH=/bin:/local/bin FOO=bar",
         "export -f json ~/projects/demo /local/backup.json"
       ]
@@ -24321,6 +24325,15 @@ WARNING: This link could potentially be dangerous`)) {
       name: "env",
       summary: "print environment variables",
       synopsis: "env"
+    },
+    printenv: {
+      name: "printenv",
+      summary: "print all or selected environment variable values",
+      synopsis: "printenv [VAR...]",
+      examples: [
+        "printenv SNX_FORMAT",
+        "printenv HOME USER"
+      ]
     },
     history: {
       name: "history",
@@ -24512,6 +24525,7 @@ WARNING: This link could potentially be dangerous`)) {
     "alias la='ls -la'",
     "alias lv='ls -v'",
     "export PAGER=less",
+    "# export SNX_FORMAT=json  # Default unpiped view: json | yaml | toon | gron",
     ""
   ].join("\n");
   var DEFAULT_ETC_MOTD = [
@@ -24524,6 +24538,7 @@ WARNING: This link could potentially be dangerous`)) {
     "# Examples:",
     "#   alias l='ls -laT'",
     "#   alias lsv='ls -vH'",
+    "#   export SNX_FORMAT=yaml  # json | yaml | toon | gron (unpiped stdout)",
     ""
   ].join("\n");
   var textEncoder22 = new TextEncoder();
@@ -24932,6 +24947,17 @@ WARNING: This link could potentially be dangerous`)) {
       },
       ctx.signal
     );
+  }
+  function normalizeSnxFormat(raw) {
+    const norm = (raw ?? "").trim().toLowerCase();
+    if (norm === "yaml" || norm === "yml") return "yaml";
+    if (norm === "toon") return "toon";
+    if (norm === "gron") return "gron";
+    return "json";
+  }
+  function resolveSessionOutputFormat(ctx) {
+    if (ctx.isPiped) return "json";
+    return normalizeSnxFormat(ctx.session.env.SNX_FORMAT);
   }
   function isJsonStream(value) {
     return Boolean(
@@ -25425,6 +25451,8 @@ WARNING: This link could potentially be dangerous`)) {
       const parsed = parsePosixFlags(args, {
         "raw|r": false,
         "compact|c": false,
+        "json|j": false,
+        "yaml|y": false,
         "toon|t": false,
         "in-place|i": false,
         set: {
@@ -25442,11 +25470,17 @@ WARNING: This link could potentially be dangerous`)) {
       }
       const rawMode = Boolean(parsed.flags.raw);
       const compact = Boolean(parsed.flags.compact);
+      const asJson = Boolean(parsed.flags.json);
+      const asYaml = Boolean(parsed.flags.yaml);
       const toonMode = Boolean(parsed.flags.toon);
       const inPlace = Boolean(parsed.flags["in-place"]);
       const setExprs = Array.isArray(parsed.flags.set) ? parsed.flags.set : parsed.flags.set ? [String(parsed.flags.set)] : [];
-      if (toonMode && (inPlace || setExprs.length > 0)) {
-        ctx.writeErr("json: cannot combine -t/--toon with -i/--in-place or -s/--set\n");
+      if ([asJson, asYaml, toonMode].filter(Boolean).length > 1) {
+        ctx.writeErr("json: cannot combine multiple output format flags (-j, -y, -t)\n");
+        return 2;
+      }
+      if ((asYaml || toonMode) && (inPlace || setExprs.length > 0)) {
+        ctx.writeErr("json: cannot combine -y/--yaml or -t/--toon with -i/--in-place or -s/--set\n");
         return 2;
       }
       let pathQuery = ".";
@@ -25473,7 +25507,7 @@ WARNING: This link could potentially be dangerous`)) {
           const raw = await ctx.session.vfs.readFile(resolvedPath, "utf-8", ctx.signal);
           text = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
         }
-        let root = JSON.parse(text);
+        let root = !inPlace && setExprs.length === 0 && !tryParseJsonStructure(text).ok ? getYamlEngine().load(text) : JSON.parse(text);
         if (setExprs.length > 0) {
           for (const expr of setExprs) {
             root = applyJsonSetExpression(root, expr);
@@ -25487,8 +25521,16 @@ WARNING: This link could potentially be dangerous`)) {
           return;
         }
         const result = evaluateJsonQuery(root, pathQuery);
-        if (toonMode) {
-          ctx.writeOut(formatToon(isJsonStream(result) ? result.items : result));
+        const effectiveFmt = asJson || rawMode || compact ? "json" : asYaml ? "yaml" : toonMode ? "toon" : resolveSessionOutputFormat(ctx);
+        if (effectiveFmt !== "json") {
+          const outVal = isJsonStream(result) ? result.items : result;
+          if (effectiveFmt === "toon") {
+            ctx.writeOut(formatToon(outVal));
+          } else if (effectiveFmt === "yaml") {
+            ctx.writeOut(getYamlEngine().dump(outVal, { lineWidth: 100, noRefs: true }));
+          } else {
+            ctx.writeOut(formatGron(outVal, { bare: true }));
+          }
           return;
         }
         if (isJsonStream(result)) {
@@ -25598,14 +25640,14 @@ WARNING: This link could potentially be dangerous`)) {
       }
       let patchObj;
       try {
-        const val = JSON.parse(patchRaw);
+        const val = tryParseJsonStructure(patchRaw).ok ? JSON.parse(patchRaw) : getYamlEngine().load(patchRaw);
         if (!isPlainRecord(val)) {
-          ctx.writeErr("patch: patch payload must be a JSON object\n");
+          ctx.writeErr("patch: patch payload must be a JSON or YAML object\n");
           return 2;
         }
         patchObj = val;
       } catch (err) {
-        ctx.writeErr(`patch: invalid JSON patch: ${err instanceof Error ? err.message : String(err)}
+        ctx.writeErr(`patch: invalid JSON/YAML patch: ${err instanceof Error ? err.message : String(err)}
 `);
         return 2;
       }
@@ -28512,6 +28554,7 @@ WARNING: This link could potentially be dangerous`)) {
     map2.set("cat", async (args, ctx) => {
       const parsed = parsePosixFlags(args, {
         "number|n": false,
+        "json|j": false,
         "yaml|y": false,
         "toon|t": false
       });
@@ -28521,19 +28564,25 @@ WARNING: This link could potentially be dangerous`)) {
         return 2;
       }
       const numberLines = Boolean(parsed.flags.number);
+      const asJson = Boolean(parsed.flags.json);
       const asYaml = Boolean(parsed.flags.yaml);
       const asToon = Boolean(parsed.flags.toon);
-      if (asYaml && asToon) {
-        ctx.writeErr("cat: cannot combine -y/--yaml with -t/--toon\n");
+      if ([asJson, asYaml, asToon].filter(Boolean).length > 1) {
+        ctx.writeErr("cat: cannot combine multiple format flags (-j, -y, -t)\n");
         return 2;
       }
       let lineCounter = 1;
       const emitText = (text) => {
         let rendered = text;
-        if (asYaml && tryParseJsonStructure(text).ok) {
-          rendered = convertJsonYaml(text, "json", "yaml");
-        } else if (asToon && tryParseJsonStructure(text).ok) {
-          rendered = formatToon(JSON.parse(text));
+        if (tryParseJsonStructure(text).ok) {
+          const fmt = asJson ? "json" : asYaml ? "yaml" : asToon ? "toon" : resolveSessionOutputFormat(ctx);
+          if (fmt === "yaml") {
+            rendered = convertJsonYaml(text, "json", "yaml");
+          } else if (fmt === "toon") {
+            rendered = formatToon(JSON.parse(text));
+          } else if (fmt === "gron") {
+            rendered = formatGron(JSON.parse(text), { bare: true });
+          }
         }
         if (!numberLines) {
           ctx.writeOut(rendered);
@@ -28752,6 +28801,31 @@ WARNING: This link could potentially be dangerous`)) {
         ctx.writeOut(lines.join("\n") + "\n");
       }
       return 0;
+    });
+    map2.set("printenv", async (args, ctx) => {
+      const parsed = parsePosixFlags(args, {});
+      if (parsed.errors.length > 0) {
+        ctx.writeErr(`printenv: ${parsed.errors.join("; ")}
+`);
+        return 2;
+      }
+      if (parsed.operands.length === 0) {
+        const lines = Object.keys(ctx.session.env).sort().map((k) => `${k}=${ctx.session.env[k]}`);
+        if (lines.length > 0) {
+          ctx.writeOut(lines.join("\n") + "\n");
+        }
+        return 0;
+      }
+      let missing = false;
+      for (const name of parsed.operands) {
+        if (Object.prototype.hasOwnProperty.call(ctx.session.env, name)) {
+          ctx.writeOut(`${ctx.session.env[name]}
+`);
+        } else {
+          missing = true;
+        }
+      }
+      return missing ? 1 : 0;
     });
     map2.set("export", async (args, ctx) => {
       if (args.length === 0) {
@@ -29394,10 +29468,17 @@ WARNING: This link could potentially be dangerous`)) {
     map2.set("cp", (args, ctx) => executeCopyCommand("cp", args, ctx));
     map2.set("scp", (args, ctx) => executeCopyCommand("scp", args, ctx));
     const editHandler = async (args, ctx) => {
-      const parsed = parsePosixFlags(args, { "yaml|y": false });
+      const parsed = parsePosixFlags(args, {
+        "yaml|y": false,
+        "json|j": false
+      });
       if (parsed.errors.length > 0) {
         ctx.writeErr(`edit: ${parsed.errors.join("; ")}
 `);
+        return 2;
+      }
+      if (parsed.flags.yaml && parsed.flags.json) {
+        ctx.writeErr("edit: cannot combine -y/--yaml with -j/--json\n");
         return 2;
       }
       if (parsed.operands.length !== 1) {
@@ -29436,7 +29517,8 @@ WARNING: This link could potentially be dangerous`)) {
         } catch {
         }
       }
-      const wantsYaml = Boolean(parsed.flags.yaml) && isJsonNode;
+      const envPrefersYaml = (ctx.session.env.SNX_FORMAT ?? "").trim().toLowerCase() === "yaml";
+      const wantsYaml = !parsed.flags.json && (Boolean(parsed.flags.yaml) || envPrefersYaml) && isJsonNode;
       let editorInitial = initial;
       if (wantsYaml && initial.trim() !== "") {
         try {
@@ -29817,10 +29899,16 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
     const createPagerHandler = (cmdName) => async (args, ctx) => {
       const parsed = parsePosixFlags(args, {
         "yaml|y": false,
+        "json|j": false,
         "ignore-case|i": false
       });
       if (parsed.errors.length > 0) {
         ctx.writeErr(`${cmdName}: ${parsed.errors.join("; ")}
+`);
+        return 2;
+      }
+      if (parsed.flags.yaml && parsed.flags.json) {
+        ctx.writeErr(`${cmdName}: cannot combine -y/--yaml with -j/--json
 `);
         return 2;
       }
@@ -29842,7 +29930,8 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         }
       }
       const canToggleYaml = tryParseJsonStructure(fullText).ok;
-      let viewMode = canToggleYaml && Boolean(parsed.flags.yaml) ? "yaml" : "json";
+      const envPrefersYaml = (ctx.session.env.SNX_FORMAT ?? "").trim().toLowerCase() === "yaml";
+      let viewMode = canToggleYaml && !parsed.flags.json && (Boolean(parsed.flags.yaml) || envPrefersYaml) ? "yaml" : "json";
       const renderModeText = () => {
         if (!canToggleYaml || viewMode === "json") return fullText;
         try {
@@ -30165,8 +30254,8 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         "  man [-yj] <cmd|topic>    Show manual page (-y YAML, -j JSON; try `man schemanix`)",
         "",
         "Inspect, Pipeline & Live Watch:",
-        "  cat [-nyt] [file...]     Print file contents or stdin (-y YAML, -t TOON)",
-        "  json [-rcist] [q] [f...] Query, project (-t TOON), or atomically update JSON (-i -s)",
+        "  cat [-njyt] [file...]    Print file contents or stdin (-j JSON, -y YAML, -t TOON)",
+        "  json [-rcjyist] [q] [f]  Query, project (-j/-y/-t), or atomically update JSON (-i -s)",
         "  patch [-fn] [f...] [obj] Deep-merge JSON updates in one writeFile",
         "  yaml [-j] [file...]      Convert JSON <-> YAML (-j outputs JSON)",
         "  toon [-Td] [file...]     Render JSON/YAML in LLM token-compact TOON format",
@@ -30346,6 +30435,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         PWD: this.cwd,
         OLDPWD: this.cwd,
         PATH: "/bin:/local/bin",
+        SNX_FORMAT: "json",
         USER: options.user ?? "schemanix",
         ...options.env ?? {}
       };

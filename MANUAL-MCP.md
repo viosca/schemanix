@@ -125,7 +125,7 @@ MCP clients can `@`-mention or read any VFS node directly:
 
 ### Prompts
 
-* **`schemanix-quickstart`**: Agent cheatsheet for progressive disclosure (`sections/`, `head`, `grep`, `json`, `toon`, `gron -b | grep`), `j:*` dual file+dir nodes, `stdin` piping, and `/local` cross-site transfers.
+* **`schemanix-quickstart`**: Agent cheatsheet for progressive disclosure (`sections/`, `head`, `grep`, `json`, `toon`, `gron -b | grep`, `SNX_FORMAT` / `printenv`), `j:*` dual file+dir nodes, `stdin` piping, and `/local` cross-site transfers.
 * **`driver-guide`**, **`mediawiki-guide`**, **`aid-guide`**: Dynamically generated from each driver's `scopeDescriptions`, `statColumns`, `flagBadges`, and `manualTopics`.
 
 ---

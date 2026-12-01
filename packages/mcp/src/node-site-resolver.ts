@@ -1,3 +1,4 @@
+import { normalizeSnxFormat, type SnxOutputFormat } from "@schemanix/shell";
 import {
   NodeLocalFsDriver,
   getCliDriverRegistrations,
@@ -18,6 +19,7 @@ import {
 export interface NodeMcpPoolConfig {
   site?: string;
   driver?: string;
+  format?: SnxOutputFormat;
   lockSite?: boolean;
   readOnly?: boolean;
   allowPublicEdit?: boolean;
@@ -118,10 +120,14 @@ export function createNodeMcpSessionPool(config: NodeMcpPoolConfig = {}): McpSes
     localMode = "memory";
   }
 
+  const env = config.env ?? process.env;
+  const rawFormat = config.format ?? env.SNX_FORMAT;
+
   return new McpSessionPool({
     resolveSite: createCliMcpSiteResolver(config),
     defaultSite,
     defaultDriver: config.driver,
+    defaultFormat: rawFormat ? normalizeSnxFormat(rawFormat) : undefined,
     lockSite: config.lockSite,
     readOnly: config.readOnly,
     allowPublicEdit: config.allowPublicEdit,

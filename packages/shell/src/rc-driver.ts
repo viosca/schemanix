@@ -19,6 +19,7 @@ export const DEFAULT_ETC_BASHRC = [
   "alias la='ls -la'",
   "alias lv='ls -v'",
   "export PAGER=less",
+  "# export SNX_FORMAT=json  # Default unpiped view: json | yaml | toon | gron",
   ""
 ].join("\n");
 
@@ -33,6 +34,7 @@ export const DEFAULT_USER_BASHRC = [
   "# Examples:",
   "#   alias l='ls -laT'",
   "#   alias lsv='ls -vH'",
+  "#   export SNX_FORMAT=yaml  # json | yaml | toon | gron (unpiped stdout)",
   ""
 ].join("\n");
 

@@ -39,7 +39,7 @@ export function formatDriverManualTopic(topic: DriverManualTopicSpec): string {
 export function buildDriverGuideText(entry: McpPooledSessionEntry, task?: string): string {
   const lines: string[] = [
     `# Schemanix Driver Guide — ${entry.driver.name} (site: ${entry.siteKey}, driver: ${entry.driverId})`,
-    `Session state: cwd=${entry.session.cwd} | home=${entry.session.env.HOME || "/"} | mode=${entry.driver.capabilities.readOnly ? "read-only" : "read-write (Rule-7 guarded)"}`
+    `Session state: cwd=${entry.session.cwd} | home=${entry.session.env.HOME || "/"} | format=${entry.session.env.SNX_FORMAT || "json"} | mode=${entry.driver.capabilities.readOnly ? "read-only" : "read-write (Rule-7 guarded)"}`
   ];
 
   const scopes = entry.driver.scopeDescriptions;
@@ -98,11 +98,12 @@ export function buildQuickstartPromptText(
 ): string {
   const lines: string[] = [
     "# Schemanix VFS & POSIX Shell Quickstart",
-    `Server mode: ${pool.lockSite ? `locked to '${pool.defaultSite}'` : `multi-site (default: '${pool.defaultSite}')`} | writes: ${pool.readOnly ? "read-only" : pool.allowPublicEdit ? "public edits unlocked" : "Rule-7 safe defaults"} | /local: ${pool.localMode}`,
+    `Server mode: ${pool.lockSite ? `locked to '${pool.defaultSite}'` : `multi-site (default: '${pool.defaultSite}')`} | format: ${pool.defaultFormat} | writes: ${pool.readOnly ? "read-only" : pool.allowPublicEdit ? "public edits unlocked" : "Rule-7 safe defaults"} | /local: ${pool.localMode}`,
     [
       "## Progressive Disclosure & Navigation",
-      "- Start with `ls -l /` or `snx_sites` to see root scopes.",
+      "- Start with `ls -l /` or `snx_sites` to see root scopes and active `SNX_FORMAT`.",
       "- Prefer targeted reads (`ls <dir>`, `head`, `tail`, `grep`, `json '<query>' <path>`, `toon <path>` / `json -t` for compact tabular arrays, `gron -b <path> | grep <pat>` for path-preserving search, or individual `sections/`) instead of dumping huge files.",
+      "- Default unpiped output view is controlled by `SNX_FORMAT` (`json|yaml|toon|gron`; inspect via `printenv SNX_FORMAT`, persist via `export -s SNX_FORMAT=toon`, or override per-command with `-j`/`-y`/`-t`). Pipes/redirects stay canonical JSON.",
       "- Nodes tagged `j:ro` or `j:rw` work both as JSON files (`cat`, `json`, `yaml`, `toon`, `gron`, `patch`) and as traversable directories (`cd`, `ls`, `cat <field>`)."
     ].join("\n"),
     [

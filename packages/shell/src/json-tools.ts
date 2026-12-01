@@ -1,6 +1,6 @@
 import { resolvePath } from "@schemanix/core";
 import { parsePosixFlags } from "./index.js";
-import type { ShellCommandHandler } from "./session.js";
+import type { ShellCommandContext, ShellCommandHandler } from "./session.js";
 import {
   BATCH_COPY_CONCURRENCY,
   batchTextDecoder,
@@ -8,6 +8,28 @@ import {
   runWithWorkerPool,
   tryParseJsonStructure
 } from "./utils.js";
+
+export type SnxOutputFormat = "json" | "yaml" | "toon" | "gron";
+
+/**
+ * Normalizes an `SNX_FORMAT` value into a supported Schemanix view format (`json` fallback).
+ */
+export function normalizeSnxFormat(raw?: string): SnxOutputFormat {
+  const norm = (raw ?? "").trim().toLowerCase();
+  if (norm === "yaml" || norm === "yml") return "yaml";
+  if (norm === "toon") return "toon";
+  if (norm === "gron") return "gron";
+  return "json";
+}
+
+/**
+ * Resolves the effective output view format for `cat` / `json`, keeping piped/redirected
+ * streams strictly canonical `json` while honoring `SNX_FORMAT` for unpiped stdout.
+ */
+export function resolveSessionOutputFormat(ctx: ShellCommandContext): SnxOutputFormat {
+  if (ctx.isPiped) return "json";
+  return normalizeSnxFormat(ctx.session.env.SNX_FORMAT);
+}
 
 type PathToken =
   | { kind: "key"; value: string }
@@ -611,6 +633,8 @@ export function createJsonHandler(): ShellCommandHandler {
     const parsed = parsePosixFlags(args, {
       "raw|r": false,
       "compact|c": false,
+      "json|j": false,
+      "yaml|y": false,
       "toon|t": false,
       "in-place|i": false,
       set: {
@@ -628,6 +652,8 @@ export function createJsonHandler(): ShellCommandHandler {
 
     const rawMode = Boolean(parsed.flags.raw);
     const compact = Boolean(parsed.flags.compact);
+    const asJson = Boolean(parsed.flags.json);
+    const asYaml = Boolean(parsed.flags.yaml);
     const toonMode = Boolean(parsed.flags.toon);
     const inPlace = Boolean(parsed.flags["in-place"]);
     const setExprs = Array.isArray(parsed.flags.set)
@@ -636,8 +662,12 @@ export function createJsonHandler(): ShellCommandHandler {
         ? [String(parsed.flags.set)]
         : [];
 
-    if (toonMode && (inPlace || setExprs.length > 0)) {
-      ctx.writeErr("json: cannot combine -t/--toon with -i/--in-place or -s/--set\n");
+    if ([asJson, asYaml, toonMode].filter(Boolean).length > 1) {
+      ctx.writeErr("json: cannot combine multiple output format flags (-j, -y, -t)\n");
+      return 2;
+    }
+    if ((asYaml || toonMode) && (inPlace || setExprs.length > 0)) {
+      ctx.writeErr("json: cannot combine -y/--yaml or -t/--toon with -i/--in-place or -s/--set\n");
       return 2;
     }
 
@@ -670,7 +700,10 @@ export function createJsonHandler(): ShellCommandHandler {
         text = typeof raw === "string" ? raw : batchTextDecoder.decode(raw);
       }
 
-      let root = JSON.parse(text);
+      let root =
+        !inPlace && setExprs.length === 0 && !tryParseJsonStructure(text).ok
+          ? getYamlEngine().load(text)
+          : JSON.parse(text);
       if (setExprs.length > 0) {
         for (const expr of setExprs) {
           root = applyJsonSetExpression(root, expr);
@@ -685,8 +718,24 @@ export function createJsonHandler(): ShellCommandHandler {
       }
 
       const result = evaluateJsonQuery(root, pathQuery);
-      if (toonMode) {
-        ctx.writeOut(formatToon(isJsonStream(result) ? result.items : result));
+      const effectiveFmt: SnxOutputFormat =
+        asJson || rawMode || compact
+          ? "json"
+          : asYaml
+            ? "yaml"
+            : toonMode
+              ? "toon"
+              : resolveSessionOutputFormat(ctx);
+
+      if (effectiveFmt !== "json") {
+        const outVal = isJsonStream(result) ? result.items : result;
+        if (effectiveFmt === "toon") {
+          ctx.writeOut(formatToon(outVal));
+        } else if (effectiveFmt === "yaml") {
+          ctx.writeOut(getYamlEngine().dump(outVal, { lineWidth: 100, noRefs: true }));
+        } else {
+          ctx.writeOut(formatGron(outVal, { bare: true }));
+        }
         return;
       }
       if (isJsonStream(result)) {
@@ -803,14 +852,16 @@ export function createPatchHandler(): ShellCommandHandler {
 
     let patchObj: Record<string, unknown>;
     try {
-      const val = JSON.parse(patchRaw);
+      const val = tryParseJsonStructure(patchRaw).ok
+        ? JSON.parse(patchRaw)
+        : getYamlEngine().load(patchRaw);
       if (!isPlainRecord(val)) {
-        ctx.writeErr("patch: patch payload must be a JSON object\n");
+        ctx.writeErr("patch: patch payload must be a JSON or YAML object\n");
         return 2;
       }
       patchObj = val;
     } catch (err) {
-      ctx.writeErr(`patch: invalid JSON patch: ${err instanceof Error ? err.message : String(err)}\n`);
+      ctx.writeErr(`patch: invalid JSON/YAML patch: ${err instanceof Error ? err.message : String(err)}\n`);
       return 2;
     }
 
