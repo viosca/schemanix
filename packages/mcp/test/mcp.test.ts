@@ -613,6 +613,13 @@ describe("@schemanix/mcp Milestone 1.3", () => {
       expect((escRes.content[0] as { text: string }).text).toContain("EROFS");
       expect(edits).toHaveLength(0);
 
+      // Operator --allow-publish flag & SNX_AID_ALLOW_PUBLISH lock
+      const sitesJson = await lockedConn.client.callTool({ name: "snx_sites", arguments: {} });
+      const parsedSites = JSON.parse((sitesJson.content[0] as { text: string }).text);
+      expect(parsedSites.allowPublish).toBe(false);
+      expect(parseMcpCliArgs(["--allow-publish"]).config.allowPublish).toBe(true);
+      expect(parseMcpCliArgs([]).config.allowPublish).toBe(false);
+
       // Timeout cancellation over MCP tool call
       const watchRes = await lockedConn.client.callTool({
         name: "snx_exec",

@@ -233,7 +233,7 @@ function createTestSession(options: {
   };
 
   const vfs = new SchemanixVFS();
-  vfs.mount("/", new AidDriver({ transport }));
+  vfs.mount("/", new AidDriver({ transport, activeAdventureShortId: "ADV1" }));
   return new ShellSession({
     vfs,
     user: "viosca",
@@ -1181,7 +1181,7 @@ describe("@schemanix/shell", () => {
     );
 
     const vfs = new SchemanixVFS({ disableRateLimiting: true });
-    vfs.mount("/", new AidDriver({ transport }));
+    vfs.mount("/", new AidDriver({ transport, activeAdventureShortId: "ADV1" }));
     vfs.mount("/local", localDriver);
     const session = new ShellSession({
       vfs,
@@ -1741,7 +1741,7 @@ describe("@schemanix/shell", () => {
     };
 
     const vfs = new SchemanixVFS({ disableRateLimiting: true });
-    vfs.mount("/", new AidDriver({ transport }));
+    vfs.mount("/", new AidDriver({ transport, activeAdventureShortId: "ADV1" }));
     const session = new ShellSession({
       vfs,
       user: "viosca",

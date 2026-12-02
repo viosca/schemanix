@@ -286,3 +286,33 @@ Each resolver accepts a VFS path, symlink, or bare entity ID (`shortId`) from an
 | `idof [path\|id]` | `shortId` / `entityId` | `ID=$(idof 'You, the Dark Lord')` |
 | `originof [path\|id]` | Source template scenario path for an adventure (walks upward if called inside a child directory like `storyCards`) | `diff storyCards $(originof)/storyCards` |
 | `cd -o [path\|id]` | Shortcut to `cd` straight to `/home/<owner>` | `cd -o pzzlwxJzsz-N` |
+
+---
+
+## 8. Designing, Testing & Publishing Scenarios in the VFS
+
+With `@schemanix/driver-aid`, you can script an entire scenario authoring and testing lifecycle directly from the shell (or `snx_exec`):
+
+```sh
+# 1. Create a new unpublished draft scenario & inspect draft vs. live snapshots
+mkdir ~/scenarios/My_Test_Lab
+diff -r ~/scenarios/Fantasy_Core/scripts ~/scenarios/Fantasy_Core/published/scripts
+
+# 2. Check Script Manager slots (detect runtime .error or stale attached versions) & refresh stale caches
+json 'select(.latestVersion > .version)' ~/scenarios/My_Test_Lab/attachedScripts
+echo refresh-stale > ~/scenarios/My_Test_Lab/attachedScripts
+
+# 3. Spawn an isolated test adventure & capture its explicit path (never touches open tabs)
+echo draft > ~/scenarios/My_Test_Lab/play
+ADV=$(json -r .path ~/scenarios/My_Test_Lab/play)
+cd "$ADV"
+echo "/ec -v" > act/do
+json -r .text act/last
+json 'select(.error != null)' scripts
+ls storyCards/by-type/SysConfig
+```
+
+* **`act/{do,say,story,continue}`**: Submits a turn, polls until complete (`Ctrl+C` calls `cancelActionRequest`), and refreshes `act/last`, `actionWindow`, `storyCards`, and `scripts`.
+* **`play` (`j:rw`) & `~/adventures/active`**: `echo draft > ~/scenarios/<slug>/play` spawns an adventure and exposes `{ id, shortId, title, scenarioShortId, path }` on both `play` and `~/adventures/new` without rebinding `~/adventures/active`; `~/adventures/active` only exists when explicitly bound (`/adventure/<id>` browser URL, `snx -a <shortId>`, or `$SNX_AID_ACTIVE`).
+* **`scripts` & `attachedScripts` (`j:rw`)**: Toggle `.enabled` (`echo false > scripts/2/enabled`), reorder/attach/detach via JSON arrays (`["shortId1", "shortId2"]`), or write `refresh` / `refresh-stale` to re-snapshot updated scripts.
+* **`--allow-publish`**: `~/scenarios/<slug>/publish` is locked (`EROFS`) by default; pass `--allow-publish` (to `snx` / `schemanix-mcp`) to run moderation + silent `"unlisted"` updates (transitioning to `"public"` requires explicit `confirmPublic: true`).

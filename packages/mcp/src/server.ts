@@ -34,9 +34,9 @@ function buildExecToolDescription(
     : `multi-site (default: '${pool.defaultSite}')`;
   const writeMode = pool.readOnly
     ? "strict read-only (EROFS on all writes)"
-    : pool.allowPublicEdit
-      ? "read-write (public edits unlocked by operator)"
-      : "Rule-7 safe defaults (drafts & ~/sandbox writable; public namespaces locked)";
+    : pool.allowPublicEdit || pool.allowPublish
+      ? `read-write (${[pool.allowPublicEdit ? "public wiki edits unlocked" : "", pool.allowPublish ? "AID publish unlocked" : ""].filter(Boolean).join(", ")})`
+      : "Rule-7 safe defaults (drafts & ~/sandbox writable; public namespaces & publish locked)";
   const localInfo =
     pool.localMode === "disabled"
       ? "disabled"
@@ -73,9 +73,9 @@ export function buildServerInstructions(
     : `multi-site (default site: '${pool.defaultSite}')`;
   const writeMode = pool.readOnly
     ? "read-only (EROFS on all writes)"
-    : pool.allowPublicEdit
-      ? "read-write (public edits unlocked)"
-      : "Rule-7 safe defaults (sandboxes/drafts writable; public edits guarded)";
+    : pool.allowPublicEdit || pool.allowPublish
+      ? `read-write (${[pool.allowPublicEdit ? "public wiki edits unlocked" : "", pool.allowPublish ? "AID publish unlocked" : ""].filter(Boolean).join(", ")})`
+      : "Rule-7 safe defaults (sandboxes/drafts writable; public edits & publish guarded)";
   const localInfo =
     pool.localMode === "disabled"
       ? "disabled"

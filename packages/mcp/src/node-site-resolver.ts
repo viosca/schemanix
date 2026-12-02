@@ -23,6 +23,7 @@ export interface NodeMcpPoolConfig {
   lockSite?: boolean;
   readOnly?: boolean;
   allowPublicEdit?: boolean;
+  allowPublish?: boolean;
   localDir?: string;
   noLocal?: boolean;
   localMaxBytes?: number;
@@ -76,6 +77,9 @@ export function createCliMcpSiteResolver(config: NodeMcpPoolConfig = {}): McpSit
     if (!config.allowPublicEdit) {
       delete envCopy.SNX_MW_ALLOW_PUBLIC_EDIT;
     }
+    if (!config.allowPublish) {
+      delete envCopy.SNX_AID_ALLOW_PUBLISH;
+    }
 
     const { registration, driver } = resolveCliDriver({
       driver: req.driver,
@@ -85,6 +89,7 @@ export function createCliMcpSiteResolver(config: NodeMcpPoolConfig = {}): McpSit
       activeAdventureShortId: config.activeAdventureShortId,
       page: config.page,
       allowPublicEdit: Boolean(config.allowPublicEdit && req.allowPublicEdit),
+      allowPublish: Boolean(config.allowPublish && req.allowPublish),
       env: envCopy
     });
 
@@ -131,6 +136,7 @@ export function createNodeMcpSessionPool(config: NodeMcpPoolConfig = {}): McpSes
     lockSite: config.lockSite,
     readOnly: config.readOnly,
     allowPublicEdit: config.allowPublicEdit,
+    allowPublish: config.allowPublish,
     localDriver,
     localMode,
     localMaxBytes: config.localMaxBytes,

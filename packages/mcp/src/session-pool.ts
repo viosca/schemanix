@@ -34,6 +34,7 @@ export type McpSiteResolver = (req: {
   site: string;
   driver?: string;
   allowPublicEdit: boolean;
+  allowPublish?: boolean;
 }) => McpResolvedSite | Promise<McpResolvedSite>;
 
 export interface McpSessionPoolOptions {
@@ -44,6 +45,7 @@ export interface McpSessionPoolOptions {
   lockSite?: boolean;
   readOnly?: boolean;
   allowPublicEdit?: boolean;
+  allowPublish?: boolean;
   localDriver?: SchemanixDriver | null;
   localMode?: "memory" | "host" | "disabled";
   localMaxBytes?: number;
@@ -100,6 +102,7 @@ export interface McpSitesSummary {
   lockSite: boolean;
   readOnly: boolean;
   allowPublicEdit: boolean;
+  allowPublish: boolean;
   local: {
     mode: "memory" | "host" | "disabled";
     usedBytes?: number;
@@ -137,8 +140,8 @@ export function normalizeMcpSiteKey(rawSite: string | undefined, fallbackSite: s
 }
 
 /**
- * Delegating wrapper that blocks shell-level privilege escalation via `SNX_MW_ALLOW_PUBLIC_EDIT`
- * while still forwarding benign variables like `SNX_EDIT_SUMMARY`.
+ * Delegating wrapper that blocks shell-level privilege escalation via protected env keys
+ * (`SNX_MW_ALLOW_PUBLIC_EDIT`, `SNX_AID_ALLOW_PUBLISH`) while forwarding benign variables.
  */
 class PrivilegeLockedDriverWrapper implements SchemanixDriver {
   readonly inner: SchemanixDriver;
@@ -149,9 +152,11 @@ class PrivilegeLockedDriverWrapper implements SchemanixDriver {
   readonly flagBadges?: ReadonlyArray<DriverFlagBadgeSpec>;
   readonly manualTopics?: ReadonlyArray<DriverManualTopicSpec>;
   readonly scopeDescriptions?: Readonly<Record<string, string>>;
+  private readonly blockedEnvKeys: ReadonlySet<string>;
 
-  constructor(inner: SchemanixDriver) {
+  constructor(inner: SchemanixDriver, blockedEnvKeys: ReadonlySet<string>) {
     this.inner = inner;
+    this.blockedEnvKeys = blockedEnvKeys;
     this.id = inner.id;
     this.name = inner.name;
     this.capabilities = inner.capabilities;
@@ -163,7 +168,7 @@ class PrivilegeLockedDriverWrapper implements SchemanixDriver {
 
   bindEnv(getEnv: (key: string) => string | undefined): void {
     this.inner.bindEnv?.((key: string) =>
-      key === "SNX_MW_ALLOW_PUBLIC_EDIT" ? undefined : getEnv(key)
+      this.blockedEnvKeys.has(key) ? undefined : getEnv(key)
     );
   }
 
@@ -245,11 +250,14 @@ class PrivilegeLockedDriverWrapper implements SchemanixDriver {
  */
 export function lockDriverPrivileges(
   driver: SchemanixDriver,
-  options: { allowPublicEdit: boolean; readOnly: boolean }
+  options: { allowPublicEdit: boolean; allowPublish?: boolean; readOnly: boolean }
 ): SchemanixDriver {
   let out: SchemanixDriver = driver;
-  if (!options.allowPublicEdit && typeof driver.bindEnv === "function") {
-    out = new PrivilegeLockedDriverWrapper(out);
+  const blockedKeys = new Set<string>();
+  if (!options.allowPublicEdit) blockedKeys.add("SNX_MW_ALLOW_PUBLIC_EDIT");
+  if (!options.allowPublish) blockedKeys.add("SNX_AID_ALLOW_PUBLISH");
+  if (blockedKeys.size > 0 && typeof driver.bindEnv === "function") {
+    out = new PrivilegeLockedDriverWrapper(out, blockedKeys);
   }
   if (options.readOnly && !out.capabilities.readOnly) {
     out = new ReadOnlyDriverWrapper(out);
@@ -314,6 +322,7 @@ export class McpSessionPool {
   readonly lockSite: boolean;
   readonly readOnly: boolean;
   readonly allowPublicEdit: boolean;
+  readonly allowPublish: boolean;
   readonly localDriver: SchemanixDriver | null;
   readonly localMode: "memory" | "host" | "disabled";
   readonly maxSessions: number;
@@ -334,6 +343,7 @@ export class McpSessionPool {
     this.lockSite = Boolean(options.lockSite);
     this.readOnly = Boolean(options.readOnly);
     this.allowPublicEdit = Boolean(options.allowPublicEdit);
+    this.allowPublish = Boolean(options.allowPublish);
 
     if (options.localDriver === null) {
       this.localDriver = null;
@@ -406,11 +416,13 @@ export class McpSessionPool {
     const resolved = await this.resolveSite({
       site: siteKey,
       driver: siteKey === this.defaultSite ? this.defaultDriver : undefined,
-      allowPublicEdit: this.allowPublicEdit
+      allowPublicEdit: this.allowPublicEdit,
+      allowPublish: this.allowPublish
     });
 
     const lockedDriver = lockDriverPrivileges(resolved.driver, {
       allowPublicEdit: this.allowPublicEdit,
+      allowPublish: this.allowPublish,
       readOnly: this.readOnly
     });
 
@@ -600,6 +612,7 @@ export class McpSessionPool {
       lockSite: this.lockSite,
       readOnly: this.readOnly,
       allowPublicEdit: this.allowPublicEdit,
+      allowPublish: this.allowPublish,
       local: {
         mode: this.localMode,
         ...(memLocal ? { usedBytes: memLocal.usedBytes, maxBytes: memLocal.maxBytes } : {})

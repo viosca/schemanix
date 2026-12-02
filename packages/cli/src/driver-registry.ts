@@ -16,6 +16,7 @@ export interface CliDriverFactoryContext {
   /** Active page/title binding for drivers that support it (e.g. `/pages/active`). */
   page?: string;
   allowPublicEdit?: boolean;
+  allowPublish?: boolean;
   env: NodeJS.ProcessEnv;
 }
 
@@ -37,6 +38,7 @@ export interface ResolveCliDriverOptions {
   activeAdventureShortId?: string;
   page?: string;
   allowPublicEdit?: boolean;
+  allowPublish?: boolean;
   env?: NodeJS.ProcessEnv;
   configPath?: string;
 }
@@ -164,9 +166,13 @@ export function resolveCliDriver(options: ResolveCliDriverOptions = {}): {
     endpoint: options.endpoint || undefined,
     token: options.token || undefined,
     activeAdventureShortId:
-      options.activeAdventureShortId || env.AID_DEFAULT_ADVENTURE_ID || undefined,
+      options.activeAdventureShortId ||
+      env.SNX_AID_ACTIVE?.trim() ||
+      env.AID_DEFAULT_ADVENTURE_ID?.trim() ||
+      undefined,
     page: options.page?.trim() || env.SNX_PAGE?.trim() || undefined,
     allowPublicEdit: options.allowPublicEdit,
+    allowPublish: options.allowPublish,
     env
   });
 
@@ -180,14 +186,18 @@ registerCliDriver({
   description: "AI Dungeon GraphQL schema driver",
   matchesSite: (site) => /^(aid|aidungeon|ai-dungeon)$/i.test(site.trim()) || /aidungeon\.com/i.test(site),
   createDriver: (ctx) => {
+    const allowPublish =
+      ctx.allowPublish ?? /^(1|true|yes)$/i.test(ctx.env.SNX_AID_ALLOW_PUBLISH?.trim() ?? "");
     const client = createAidClient({
       endpoint: ctx.endpoint,
-      token: ctx.token
+      token: ctx.token,
+      allowPublish
     });
     return new AidDriver({
       transport: client,
       endpoint: client.endpoint,
-      activeAdventureShortId: ctx.activeAdventureShortId
+      activeAdventureShortId: ctx.activeAdventureShortId,
+      allowPublish
     });
   }
 });

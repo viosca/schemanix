@@ -35,7 +35,7 @@ import {
 export interface AidMutationEvent {
   contentType: "adventure" | "scenario";
   shortId: string;
-  kind: "card" | "context" | "state" | "prompt" | "script" | "container";
+  kind: "card" | "context" | "state" | "prompt" | "script" | "container" | "action" | "publish";
   operation: "write" | "rename" | "unlink";
   path: string;
 }
@@ -49,6 +49,10 @@ export interface AidDriverOptions {
   allowPublish?: boolean;
   cacheTtlMs?: number;
   searchLimit?: number;
+  actionPollIntervalMs?: number;
+  actionTimeoutMs?: number;
+  moderationPollIntervalMs?: number;
+  moderationTimeoutMs?: number;
   now?: () => number;
 }
 
@@ -79,6 +83,8 @@ export interface AidSearchItem {
   deletedAt?: string | null;
   published?: boolean | null;
   unlisted?: boolean | null;
+  isScript?: boolean | null;
+  hasUnpublishedChanges?: boolean | null;
   isOwner?: boolean | null;
   usesScripts?: boolean | null;
   thirdPerson?: boolean | null;
@@ -142,8 +148,14 @@ export interface AidAdventureScript {
   id: string;
   shortId: string;
   title?: string | null;
+  author?: string | null;
+  version?: number | null;
+  latestVersion?: number | null;
   enabled?: boolean | null;
+  localEnabled?: boolean | null;
   builtIn?: boolean | null;
+  error?: string | null;
+  status?: string | null;
 }
 
 export interface AidScenarioState {
@@ -170,7 +182,12 @@ export interface AidScenarioDetail {
   description?: string | null;
   published?: boolean | null;
   unlisted?: boolean | null;
+  isScript?: boolean | null;
+  scriptsEnabled?: boolean | null;
+  publishedVersion?: number | null;
+  hasUnpublishedChanges?: boolean | null;
   isPublishedSnapshot?: boolean | null;
+  recentScriptLogs?: string[] | null;
   createdAt?: string | null;
   updatedAt?: string | null;
   deletedAt?: string | null;
@@ -293,7 +310,11 @@ type ScenarioScalarField =
   | "instructions"
   | "storySummary"
   | "storyCardInstructions"
-  | "storyCardStoryInformation";
+  | "storyCardStoryInformation"
+  | "scriptsEnabled"
+  | "isScript";
+
+type AdventureActionType = "do" | "say" | "story" | "continue";
 
 type ParsedTarget =
   | {
@@ -319,6 +340,22 @@ type ParsedTarget =
       field: AdventureScalarField;
     }
   | {
+      kind: "adventureAction";
+      contentType: "adventure";
+      shortId: string;
+      actionType: AdventureActionType;
+    }
+  | {
+      kind: "adventureScripts";
+      contentType: "adventure";
+      shortId: string;
+    }
+  | {
+      kind: "adventureNew";
+      contentType: "adventure";
+      shortId: "new";
+    }
+  | {
       kind: "scenarioScalar";
       contentType: "scenario";
       shortId: string;
@@ -336,6 +373,21 @@ type ParsedTarget =
       shortId: string;
     }
   | {
+      kind: "attachedScripts";
+      contentType: "scenario";
+      shortId: string;
+    }
+  | {
+      kind: "scenarioPlay";
+      contentType: "scenario";
+      shortId: string;
+    }
+  | {
+      kind: "scenarioPublish";
+      contentType: "scenario";
+      shortId: string;
+    }
+  | {
       kind: "state";
       contentType: "adventure";
       shortId: string;
@@ -344,6 +396,8 @@ type ParsedTarget =
   | {
       kind: "settings";
     };
+
+const ADVENTURE_ACTION_SINKS = new Set<AdventureActionType>(["do", "say", "story", "continue"]);
 
 const ADVENTURE_SCALAR_FIELDS = new Set<AdventureScalarField>([
   "title",
@@ -366,7 +420,9 @@ const SCENARIO_SCALAR_FIELDS = new Set<ScenarioScalarField>([
   "instructions",
   "storySummary",
   "storyCardInstructions",
-  "storyCardStoryInformation"
+  "storyCardStoryInformation",
+  "scriptsEnabled",
+  "isScript"
 ]);
 
 const WRITABLE_CARD_FIELDS = new Set([
@@ -412,7 +468,7 @@ function parseDate(value?: string | null): Date {
 }
 
 function toJsonText(value: unknown): string {
-  return JSON.stringify(value ?? {}, null, 2) + "\n";
+  return JSON.stringify(value === undefined ? {} : value, null, 2) + "\n";
 }
 
 function extractInstructionsText(raw: unknown, fallback?: string | null): string {
@@ -516,6 +572,67 @@ function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
   });
 }
 
+function generateUuidV4(): string {
+  const c = (globalThis as { crypto?: { randomUUID?: () => string; getRandomValues?: (a: Uint8Array) => Uint8Array } }).crypto;
+  if (c && typeof c.randomUUID === "function") {
+    return c.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (c && typeof c.getRandomValues === "function") {
+    c.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0"));
+  return `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex.slice(6, 8).join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10, 16).join("")}`;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(VFSError.eintr("", "EINTR: operation aborted"));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(VFSError.eintr("", "EINTR: operation aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function serializeScriptSlot(slot: AidAdventureScript): Record<string, unknown> {
+  return {
+    id: slot.id,
+    shortId: slot.shortId,
+    title: slot.title ?? "",
+    author: slot.author ?? null,
+    version: slot.version ?? null,
+    latestVersion: slot.latestVersion ?? null,
+    enabled: Boolean(slot.enabled),
+    localEnabled: slot.localEnabled ?? null,
+    builtIn: Boolean(slot.builtIn),
+    status: slot.status ?? null,
+    error: slot.error ?? null
+  };
+}
+
+interface DesiredScriptSlot {
+  shortId: string;
+  enabled?: boolean;
+  builtIn?: boolean;
+  refresh?: boolean;
+}
+
+const RESERVED_CONTAINER_NAMES = new Set(["active", "new", "trash", "by-tag", "published"]);
+
 /**
  * AI Dungeon GraphQL Schema Driver for Schemanix (Read + Full StoryCard/Context/Script CRUD).
  */
@@ -526,7 +643,7 @@ export class AidDriver implements SchemanixDriver {
     readOnly: false,
     supportsRename: true,
     supportsSymlinks: true,
-    supportsMkdir: false,
+    supportsMkdir: true,
     maxRequestsPerSecond: 5
   };
   readonly statColumns: ReadonlyArray<DriverStatColumnSpec> = [
@@ -545,6 +662,10 @@ export class AidDriver implements SchemanixDriver {
     }
   ];
   readonly flagBadges: ReadonlyArray<DriverFlagBadgeSpec> = [
+    { metadataKey: "published", badge: "pub", aliases: ["pub", "published"] },
+    { metadataKey: "unlisted", badge: "unl", aliases: ["unl", "unlisted"] },
+    { metadataKey: "isScript", badge: "lib", aliases: ["lib", "script", "isscript"] },
+    { metadataKey: "hasUnpublishedChanges", badge: "dirty", aliases: ["dirty", "unpublished"] },
     { metadataKey: "usesScripts", badge: "+scr", aliases: ["scripts", "usesscripts"] },
     { metadataKey: "thirdPerson", badge: "3p", aliases: ["3p", "thirdperson"] },
     { metadataKey: "pinned", badge: "pin", aliases: ["pin", "pinned"] },
@@ -555,20 +676,21 @@ export class AidDriver implements SchemanixDriver {
       name: "aid",
       summary: "AI Dungeon GraphQL Schema Driver VFS layout and workflows",
       synopsis: [
-        "cd ~/adventures/active",
-        "ls -lH -O plays,actions,votes,flags ~/scenarios",
-        "cd /search/scenarios/popular"
+        "echo draft > ~/scenarios/My_Scenario/play && cd \"$(json -r .path ~/scenarios/My_Scenario/play)\"",
+        "echo '/ec --scan' > act/do && json -r .text act/last",
+        "diff -r ~/scenarios/My_Scenario/scripts ~/scenarios/My_Scenario/published/scripts"
       ],
       notes: [
-        "Authenticated user creations live under /home/<user>/adventures and /home/<user>/scenarios, with ~/adventures/active symlinked to the active or continue adventure.",
-        "Story Cards are projected under storyCards/ as j:rw JSON records with pinned/ and by-type/<Type>/ symlink views.",
-        "Public publishing is blocked by default; edits target safe draft state unless explicitly allowed."
+        "Authenticated user creations live under /home/<user>/adventures and /home/<user>/scenarios. ~/adventures/active is only exposed when explicitly bound (the open /adventure/<shortId> browser tab in @schemanix/web, snx -a <shortId>, or $SNX_AID_ACTIVE), never falling back to continueAdventure.",
+        "Inside adventures, act/{do,say,story,continue} execute live turns and wait for completion (Ctrl+C cancels), act/last returns the latest actionWindow entry, and scripts (j:rw) manages slots & surfaces runtime .error.",
+        "Inside owned scenarios, mkdir ~/scenarios/<Title> creates a draft, attachedScripts (j:rw) attaches/reorders/refreshes Script Manager slots, published/ exposes the live snapshot for diff -r, play (j:rw) spawns an adventure & exposes { id, shortId, title, scenarioShortId, path } without mutating active, and publish is EROFS unless --allow-publish is passed."
       ],
       examples: [
-        "ls -lH -O plays,votes,flags ~/scenarios",
-        "ls -1 -w 'plays>=1k' -w scripts /search/scenarios/popular",
-        "json -r .keys ~/adventures/active/storyCards/Molly",
-        "cd $(originof ~/adventures/active)"
+        "mkdir ~/scenarios/Test_Lab",
+        "echo draft > ~/scenarios/Test_Lab/play && cd \"$(json -r .path ~/scenarios/Test_Lab/play)\"",
+        "echo '/ec -v' > act/do && json -r .text act/last",
+        "echo refresh-stale > ~/scenarios/Test_Lab/attachedScripts",
+        "diff -r ~/scenarios/Test_Lab/scripts ~/scenarios/Test_Lab/published/scripts"
       ]
     }
   ];
@@ -577,8 +699,14 @@ export class AidDriver implements SchemanixDriver {
   private activeAdventureShortId?: string;
   private readonly getActiveAdventureShortIdFn?: () => string | null | undefined;
   private readonly onMutation?: (event: AidMutationEvent) => void;
+  private readonly allowPublishOpt: boolean;
+  private envGetter?: (key: string) => string | undefined;
   private readonly cacheTtlMs: number;
   private readonly searchLimit: number;
+  private readonly actionPollIntervalMs: number;
+  private readonly actionTimeoutMs: number;
+  private readonly moderationPollIntervalMs: number;
+  private readonly moderationTimeoutMs: number;
   private readonly now: () => number;
 
   private userCache?: TimedEntry<AidUserRecord | null>;
@@ -586,6 +714,25 @@ export class AidDriver implements SchemanixDriver {
   private scenariosCache?: TimedEntry<AidSearchItem[]>;
   private adventuresTrashCache?: TimedEntry<AidSearchItem[]>;
   private scenariosTrashCache?: TimedEntry<AidSearchItem[]>;
+  private readonly localCreatedAdventures = new Map<string, AidSearchItem>();
+  private readonly localCreatedScenarios = new Map<string, AidSearchItem>();
+  private lastCreatedAdventure?: {
+    id: string;
+    shortId: string;
+    title: string;
+    scenarioShortId?: string;
+    path?: string;
+  };
+  private readonly lastPlayedByScenario = new Map<
+    string,
+    {
+      id: string;
+      shortId: string;
+      title: string;
+      scenarioShortId: string;
+      path: string;
+    }
+  >();
   private readonly publicUserCache = new Map<string, TimedEntry<AidUserRecord | null>>();
   private readonly creatorCatalogCache = new Map<string, TimedEntry<AidSearchItem[]>>();
   private readonly searchLaneCache = new Map<string, TimedEntry<AidSearchItem[]>>();
@@ -593,6 +740,7 @@ export class AidDriver implements SchemanixDriver {
   private readonly adventureScriptsCache = new Map<string, TimedEntry<AidAdventureScript[]>>();
   private readonly scenarioDetailCache = new Map<string, TimedEntry<AidScenarioDetail | null>>();
   private readonly scenarioPublishedCache = new Map<string, TimedEntry<AidScenarioDetail | null>>();
+  private readonly scenarioScriptsCache = new Map<string, TimedEntry<AidAdventureScript[]>>();
   private readonly inflightAdventures = new Map<string, Promise<AidAdventureDetail | null>>();
   private readonly inflightScenarios = new Map<string, Promise<AidScenarioDetail | null>>();
   private readonly containerEpochs = new Map<string, number>();
@@ -608,17 +756,32 @@ export class AidDriver implements SchemanixDriver {
   private readonly visitedSearchQueries = new Set<string>();
 
   constructor(options: AidDriverOptions) {
+    this.allowPublishOpt = Boolean(options.allowPublish);
     this.sdk = new AIDGraphQLClient({
       transport: options.transport,
       endpoint: options.endpoint,
-      allowPublish: options.allowPublish
+      allowPublish: this.allowPublishOpt
     });
     this.activeAdventureShortId = options.activeAdventureShortId;
     this.getActiveAdventureShortIdFn = options.getActiveAdventureShortId;
     this.onMutation = options.onMutation;
     this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? 30_000);
     this.searchLimit = Math.max(1, options.searchLimit ?? 100);
+    this.actionPollIntervalMs = Math.max(0, options.actionPollIntervalMs ?? 1000);
+    this.actionTimeoutMs = Math.max(100, options.actionTimeoutMs ?? 90_000);
+    this.moderationPollIntervalMs = Math.max(0, options.moderationPollIntervalMs ?? 1500);
+    this.moderationTimeoutMs = Math.max(100, options.moderationTimeoutMs ?? 60_000);
     this.now = options.now ?? (() => Date.now());
+  }
+
+  bindEnv(getEnv: (key: string) => string | undefined): void {
+    this.envGetter = getEnv;
+  }
+
+  private isPublishAllowed(): boolean {
+    if (this.allowPublishOpt) return true;
+    const envVal = this.envGetter?.("SNX_AID_ALLOW_PUBLISH")?.trim() ?? "";
+    return /^(1|true|yes)$/i.test(envVal);
   }
 
   setActiveAdventureShortId(shortId: string | undefined): void {
@@ -626,7 +789,14 @@ export class AidDriver implements SchemanixDriver {
   }
 
   getActiveAdventureShortId(): string | undefined {
-    return this.getActiveAdventureShortIdFn?.() || this.activeAdventureShortId || undefined;
+    const fromFn = this.getActiveAdventureShortIdFn?.()?.trim();
+    if (fromFn) return fromFn;
+    const fromOpt = this.activeAdventureShortId?.trim();
+    if (fromOpt) return fromOpt;
+    const fromEnv =
+      this.envGetter?.("SNX_AID_ACTIVE")?.trim() ||
+      this.envGetter?.("AID_DEFAULT_ADVENTURE_ID")?.trim();
+    return fromEnv || undefined;
   }
 
   /**
@@ -693,8 +863,7 @@ export class AidDriver implements SchemanixDriver {
 
         const sub = segments[3];
         if (!isScenario && sub === "active") {
-          const activeSid =
-            this.getActiveAdventureShortId() ?? this.userCache?.value?.continueAdventure?.shortId;
+          const activeSid = this.getActiveAdventureShortId();
           if (activeSid) {
             this.invalidateAdventure(activeSid);
           }
@@ -805,6 +974,7 @@ export class AidDriver implements SchemanixDriver {
     this.inflightScenarios.delete(`${shortId}:pub`);
     this.scenarioDetailCache.delete(shortId);
     this.scenarioPublishedCache.delete(shortId);
+    this.scenarioScriptsCache.delete(shortId);
   }
 
   private applyCachedCardUpdate(
@@ -915,7 +1085,7 @@ export class AidDriver implements SchemanixDriver {
       items?: AidSearchItem[] | null;
     } | null;
 
-    const items = (searchRes?.items ?? []).filter((item): item is AidSearchItem => {
+    const fetchedItems = (searchRes?.items ?? []).filter((item): item is AidSearchItem => {
       if (!item?.shortId) return false;
       if (
         contentType === "scenario" &&
@@ -928,13 +1098,25 @@ export class AidDriver implements SchemanixDriver {
       return true;
     });
 
-    const timed = this.makeTimed(items);
+    const localMap =
+      contentType === "adventure" ? this.localCreatedAdventures : this.localCreatedScenarios;
+    const seenIds = new Set(fetchedItems.map((it) => it.shortId));
+    const merged: AidSearchItem[] = [];
+    for (const extra of localMap.values()) {
+      if (!seenIds.has(extra.shortId)) {
+        merged.push(extra);
+        seenIds.add(extra.shortId);
+      }
+    }
+    merged.push(...fetchedItems);
+
+    const timed = this.makeTimed(merged);
     if (contentType === "adventure") {
       this.adventuresCache = timed;
     } else {
       this.scenariosCache = timed;
     }
-    return items;
+    return merged;
   }
 
   private async listTrashCatalog(
@@ -1086,6 +1268,18 @@ export class AidDriver implements SchemanixDriver {
     return scripts;
   }
 
+  private async getScenarioScripts(
+    scenarioShortId: string,
+    signal?: AbortSignal
+  ): Promise<AidAdventureScript[]> {
+    const hit = this.getCached(this.scenarioScriptsCache.get(scenarioShortId));
+    if (hit !== undefined) return hit;
+
+    const scripts = (await this.sdk.getScenarioScripts(scenarioShortId, signal)) as AidAdventureScript[];
+    this.scenarioScriptsCache.set(scenarioShortId, this.makeTimed(scripts));
+    return scripts;
+  }
+
   private async getScenario(
     shortId: string,
     viewPublished = false,
@@ -1130,18 +1324,8 @@ export class AidDriver implements SchemanixDriver {
     }
   }
 
-  private async resolveActiveShortId(signal?: AbortSignal): Promise<string | null> {
-    const active = this.getActiveAdventureShortId();
-    if (active) return active;
-    const items = await this.listCatalog("adventure", signal);
-    const liveItems = items.filter((item) => !item.deletedAt);
-    try {
-      const user = await this.getUser(signal);
-      if (user?.continueAdventure?.shortId) return user.continueAdventure.shortId;
-    } catch {
-      // Fallback cleanly to catalog if user query is unavailable
-    }
-    return liveItems[0]?.shortId ?? null;
+  private async resolveActiveShortId(_signal?: AbortSignal): Promise<string | null> {
+    return this.getActiveAdventureShortId() ?? null;
   }
 
   private async resolveActiveAdventureDir(
@@ -1218,6 +1402,8 @@ export class AidDriver implements SchemanixDriver {
           canonicalPath,
           published: Boolean(item.published),
           unlisted: Boolean(item.unlisted),
+          isScript: item.isScript ?? undefined,
+          hasUnpublishedChanges: item.hasUnpublishedChanges ?? undefined,
           rating: item.contentRating ?? undefined,
           usesScripts: item.usesScripts ?? undefined,
           thirdPerson: item.thirdPerson ?? undefined,
@@ -1591,15 +1777,97 @@ export class AidDriver implements SchemanixDriver {
             modeTag: scalarMode,
             owner
           })),
+          { name: "act", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
           { name: "gameState", type: "file", size: byteLength(gameStateText), mtime, modeTag: jsonMode, owner },
           { name: "storyCards", type: "directory", size: 0, mtime, modeTag: jsonMode, owner },
-          { name: "scripts", type: "file", size: 0, mtime, modeTag: "j:ro", owner },
+          { name: "scripts", type: "file", size: 0, mtime, modeTag: jsonMode, owner },
           { name: "actionWindow", type: "file", size: byteLength(actionWindowText), mtime, modeTag: "j:ro", owner }
         ]
       };
     }
 
     const section = subSegments[0];
+    if (section === "act") {
+      if (subSegments.length === 1) {
+        const lastActionJson = toJsonText((adv.actionWindow ?? []).at(-1) ?? null);
+        return {
+          kind: "dir",
+          mtime,
+          modeTag: "d:dir",
+          owner,
+          entries: [
+            {
+              name: "continue",
+              type: "file",
+              size: 0,
+              mtime,
+              modeTag: scalarMode,
+              owner,
+              metadata: { extension: "txt", kind: "control" }
+            },
+            {
+              name: "do",
+              type: "file",
+              size: 0,
+              mtime,
+              modeTag: scalarMode,
+              owner,
+              metadata: { extension: "txt", kind: "control" }
+            },
+            {
+              name: "last",
+              type: "file",
+              size: byteLength(lastActionJson),
+              mtime,
+              modeTag: "j:ro",
+              owner
+            },
+            {
+              name: "say",
+              type: "file",
+              size: 0,
+              mtime,
+              modeTag: scalarMode,
+              owner,
+              metadata: { extension: "txt", kind: "control" }
+            },
+            {
+              name: "story",
+              type: "file",
+              size: 0,
+              mtime,
+              modeTag: scalarMode,
+              owner,
+              metadata: { extension: "txt", kind: "control" }
+            }
+          ]
+        };
+      }
+      if (subSegments.length === 2) {
+        const leaf = subSegments[1];
+        if (leaf === "last") {
+          return {
+            kind: "file",
+            content: toJsonText((adv.actionWindow ?? []).at(-1) ?? null),
+            mtime,
+            modeTag: "j:ro",
+            owner
+          };
+        }
+        if (ADVENTURE_ACTION_SINKS.has(leaf as AdventureActionType)) {
+          return {
+            kind: "file",
+            content: "",
+            mtime,
+            modeTag: scalarMode,
+            owner,
+            metadata: { extension: "txt", kind: "control" }
+          };
+        }
+      }
+      throw VFSError.enoent(fullPath);
+    }
+
     if (section === "storyCards") {
       return this.resolveCardsNode(advCards, subSegments.slice(1), fullPath, mtime, readOnly, owner);
     }
@@ -1621,7 +1889,13 @@ export class AidDriver implements SchemanixDriver {
 
     if (section === "scripts" && subSegments.length === 1) {
       const scripts = await this.getAdventureScripts(adv.shortId, signal);
-      return { kind: "file", content: toJsonText(scripts), mtime, modeTag: "j:ro", owner };
+      return {
+        kind: "file",
+        content: toJsonText(scripts.map(serializeScriptSlot)),
+        mtime,
+        modeTag: jsonMode,
+        owner
+      };
     }
 
     throw VFSError.enoent(fullPath);
@@ -1665,7 +1939,9 @@ export class AidDriver implements SchemanixDriver {
     );
     metaProps.metadata = {
       ...metaProps.metadata,
-      canonicalPath: scnCanonicalPath
+      canonicalPath: scnCanonicalPath,
+      isScript: scn.isScript ?? undefined,
+      hasUnpublishedChanges: scn.hasUnpublishedChanges ?? undefined
     };
 
     const instructionsText = extractInstructionsText(state.instructions);
@@ -1678,7 +1954,9 @@ export class AidDriver implements SchemanixDriver {
       instructions: instructionsText,
       storySummary: state.storySummary ?? "",
       storyCardInstructions: state.storyCardInstructions ?? "",
-      storyCardStoryInformation: state.storyCardStoryInformation ?? ""
+      storyCardStoryInformation: state.storyCardStoryInformation ?? "",
+      scriptsEnabled: String(scn.scriptsEnabled ?? true),
+      isScript: String(Boolean(scn.isScript))
     };
 
     const scriptsObj = {
@@ -1688,6 +1966,19 @@ export class AidDriver implements SchemanixDriver {
       onOutput: state.scripts?.onOutput ?? ""
     };
     const scnCards = state.storyCards ?? [];
+    const scriptLogsText = toJsonText(Array.isArray(scn.recentScriptLogs) ? scn.recentScriptLogs : []);
+    const publishMode = !readOnly && !viewPublished && this.isPublishAllowed() ? "j:rw" : "j:ro";
+    const publishInfoText = toJsonText({
+      shortId: scn.shortId,
+      published: Boolean(scn.published),
+      unlisted: Boolean(scn.unlisted),
+      visibility: scn.published ? (scn.unlisted ? "unlisted" : "public") : "private",
+      isScript: Boolean(scn.isScript),
+      scriptsEnabled: scn.scriptsEnabled ?? true,
+      publishedVersion: scn.publishedVersion ?? null,
+      hasUnpublishedChanges: Boolean(scn.hasUnpublishedChanges),
+      allowPublish: this.isPublishAllowed()
+    });
 
     if (subSegments.length === 0) {
       const scenarioJson = toJsonText({
@@ -1697,6 +1988,10 @@ export class AidDriver implements SchemanixDriver {
         description: scn.description ?? "",
         published: Boolean(scn.published),
         unlisted: Boolean(scn.unlisted),
+        isScript: Boolean(scn.isScript),
+        scriptsEnabled: scn.scriptsEnabled ?? true,
+        publishedVersion: scn.publishedVersion ?? null,
+        hasUnpublishedChanges: Boolean(scn.hasUnpublishedChanges),
         prompt: scalarFiles.prompt,
         plotEssentials: scalarFiles.plotEssentials,
         authorsNote: scalarFiles.authorsNote,
@@ -1711,28 +2006,124 @@ export class AidDriver implements SchemanixDriver {
         tags: scn.tags ?? []
       });
 
+      const playJson = toJsonText(this.lastPlayedByScenario.get(scn.shortId) ?? null);
+
+      const dirEntries: VFSDirEntry[] = [
+        ...Object.entries(scalarFiles).map(([name, text]) => ({
+          name,
+          type: "file" as const,
+          size: byteLength(text),
+          mtime,
+          modeTag: scalarMode,
+          owner
+        })),
+        { name: "attachedScripts", type: "file", size: 0, mtime, modeTag: jsonMode, owner },
+        { name: "scriptLogs", type: "file", size: byteLength(scriptLogsText), mtime, modeTag: "j:ro", owner },
+        { name: "storyCards", type: "directory", size: 0, mtime, modeTag: jsonMode, owner },
+        { name: "scripts", type: "directory", size: 0, mtime, modeTag: jsonMode, owner }
+      ];
+
+      if (!viewPublished) {
+        dirEntries.push({
+          name: "publish",
+          type: "file",
+          size: byteLength(publishInfoText),
+          mtime,
+          modeTag: publishMode,
+          owner
+        });
+        if (!readOnly && !scn.deletedAt) {
+          dirEntries.push({
+            name: "play",
+            type: "file",
+            size: byteLength(playJson),
+            mtime,
+            modeTag: jsonMode,
+            owner,
+            metadata: { kind: "control" }
+          });
+        }
+        if (scn.published) {
+          dirEntries.push({
+            name: "published",
+            type: "directory",
+            size: 0,
+            mtime,
+            modeTag: "j:ro",
+            owner
+          });
+        }
+      }
+
       return {
         kind: "dir",
         mtime,
         entityId: scn.shortId,
         jsonContent: scenarioJson,
         ...metaProps,
-        entries: [
-          ...Object.entries(scalarFiles).map(([name, text]) => ({
-            name,
-            type: "file" as const,
-            size: byteLength(text),
-            mtime,
-            modeTag: scalarMode,
-            owner
-          })),
-          { name: "storyCards", type: "directory", size: 0, mtime, modeTag: jsonMode, owner },
-          { name: "scripts", type: "directory", size: 0, mtime, modeTag: jsonMode, owner }
-        ]
+        entries: dirEntries
       };
     }
 
     const section = subSegments[0];
+    if (section === "published" && !viewPublished && scn.published) {
+      return this.resolveScenarioSubtreeByShortId(
+        shortId,
+        subSegments.slice(1),
+        fullPath,
+        true,
+        true,
+        catalogItem,
+        signal,
+        fallbackOwner
+      );
+    }
+
+    if (section === "attachedScripts" && subSegments.length === 1) {
+      const scripts = await this.getScenarioScripts(scn.shortId, signal).catch(() => []);
+      return {
+        kind: "file",
+        content: toJsonText(scripts.map(serializeScriptSlot)),
+        mtime,
+        modeTag: jsonMode,
+        owner
+      };
+    }
+
+    if (section === "scriptLogs" && subSegments.length === 1) {
+      return {
+        kind: "file",
+        content: scriptLogsText,
+        mtime,
+        modeTag: "j:ro",
+        owner
+      };
+    }
+
+    if (section === "publish" && !viewPublished && subSegments.length === 1) {
+      return {
+        kind: "file",
+        content: publishInfoText,
+        mtime,
+        modeTag: publishMode,
+        owner
+      };
+    }
+
+    if (section === "play" && !viewPublished && !readOnly && !scn.deletedAt) {
+      if (subSegments.length === 1) {
+        return {
+          kind: "file",
+          content: toJsonText(this.lastPlayedByScenario.get(scn.shortId) ?? null),
+          mtime,
+          modeTag: jsonMode,
+          owner,
+          metadata: { kind: "control" }
+        };
+      }
+      throw VFSError.enotdir(fullPath);
+    }
+
     if (section in scalarFiles) {
       if (subSegments.length === 1) {
         return { kind: "file", content: scalarFiles[section], mtime, modeTag: scalarMode, owner };
@@ -1915,6 +2306,16 @@ export class AidDriver implements SchemanixDriver {
               if (activeTarget) {
                 entries.push({ name: "active", type: "symlink", target: activeTarget, modeTag: "link", owner: currentUsername });
               }
+              const newJson = toJsonText(this.lastCreatedAdventure ?? null);
+              entries.push({
+                name: "new",
+                type: "file",
+                size: byteLength(newJson),
+                mtime: new Date(0),
+                modeTag: "j:rw",
+                owner: currentUsername,
+                metadata: { kind: "control" }
+              });
             }
             entries.push({ name: "by-tag", type: "directory", size: 0, modeTag: "d:dir", owner: currentUsername });
             entries.push({ name: "trash", type: "directory", size: 0, modeTag: "d:dir", owner: currentUsername });
@@ -1932,6 +2333,20 @@ export class AidDriver implements SchemanixDriver {
             const rest = segments.slice(4);
             const redirected = rest.length > 0 ? joinPath(activeTarget, ...rest) : activeTarget;
             return this.resolveNode(redirected, followFinalSymlink, signal, depth + 1);
+          }
+
+          if (!isScenario && sub === "new") {
+            if (segments.length === 4) {
+              return {
+                kind: "file",
+                content: toJsonText(this.lastCreatedAdventure ?? null),
+                mtime: new Date(0),
+                modeTag: "j:rw",
+                owner: currentUsername,
+                metadata: { kind: "control" }
+              };
+            }
+            throw VFSError.enotdir(norm);
           }
 
           if (sub === "trash") {
@@ -2375,6 +2790,11 @@ export class AidDriver implements SchemanixDriver {
       const resolved = await this.resolveActiveShortId(signal);
       if (!resolved) throw VFSError.enoent(rawPath);
       shortId = resolved;
+    } else if (contentType === "adventure" && rawSegment === "new") {
+      if (rest.length === 0) {
+        return { kind: "adventureNew", contentType: "adventure", shortId: "new" };
+      }
+      throw VFSError.enotdir(rawPath);
     } else if (rawSegment === "trash") {
       if (segments.length < 5) {
         throw VFSError.enotsup("mutate trash root", rawPath);
@@ -2400,7 +2820,11 @@ export class AidDriver implements SchemanixDriver {
 
     const section = rest[0];
 
-    if (contentType === "adventure" && (section === "actionWindow" || section === "scripts")) {
+    if (contentType === "adventure" && section === "actionWindow") {
+      throw VFSError.erofs(rawPath);
+    }
+
+    if (contentType === "scenario" && (section === "published" || section === "scriptLogs")) {
       throw VFSError.erofs(rawPath);
     }
 
@@ -2449,6 +2873,27 @@ export class AidDriver implements SchemanixDriver {
     }
 
     if (contentType === "adventure") {
+      if (section === "act") {
+        if (rest.length === 2 && rest[1] === "last") {
+          throw VFSError.erofs(rawPath);
+        }
+        if (rest.length === 2 && ADVENTURE_ACTION_SINKS.has(rest[1] as AdventureActionType)) {
+          return {
+            kind: "adventureAction",
+            contentType: "adventure",
+            shortId,
+            actionType: rest[1] as AdventureActionType
+          };
+        }
+        throw VFSError.enotsup("write", rawPath);
+      }
+      if (section === "scripts" && rest.length === 1) {
+        return {
+          kind: "adventureScripts",
+          contentType: "adventure",
+          shortId
+        };
+      }
       if (rest.length === 1 && ADVENTURE_SCALAR_FIELDS.has(section as AdventureScalarField)) {
         return {
           kind: "adventureScalar",
@@ -2474,6 +2919,30 @@ export class AidDriver implements SchemanixDriver {
         contentType: "scenario",
         shortId,
         field: section as ScenarioScalarField
+      };
+    }
+
+    if (section === "attachedScripts" && rest.length === 1) {
+      return {
+        kind: "attachedScripts",
+        contentType: "scenario",
+        shortId
+      };
+    }
+
+    if (section === "play" && rest.length === 1) {
+      return {
+        kind: "scenarioPlay",
+        contentType: "scenario",
+        shortId
+      };
+    }
+
+    if (section === "publish" && rest.length === 1) {
+      return {
+        kind: "scenarioPublish",
+        contentType: "scenario",
+        shortId
       };
     }
 
@@ -2963,10 +3432,40 @@ export class AidDriver implements SchemanixDriver {
         return;
       }
 
+      if (target.kind === "adventureNew") {
+        await this.executeNewAdventureWrite(text, path, signal);
+        return;
+      }
+
+      if (target.kind === "adventureAction") {
+        await this.executeAdventureActionWrite(target.shortId, target.actionType, text, path, signal);
+        return;
+      }
+
+      if (target.kind === "adventureScripts") {
+        await this.reconcileScriptSlots("adventure", target.shortId, text, path, signal);
+        return;
+      }
+
       throw VFSError.enotsup("writeFile", path);
     }
 
     // Scenario draft mutations (always viewPublished: false)
+    if (target.kind === "attachedScripts") {
+      await this.reconcileScriptSlots("scenario", target.shortId, text, path, signal);
+      return;
+    }
+
+    if (target.kind === "scenarioPlay") {
+      await this.executeScenarioPlayWrite(target.shortId, text, path, signal);
+      return;
+    }
+
+    if (target.kind === "scenarioPublish") {
+      await this.executeScenarioPublishWrite(target.shortId, text, path, signal);
+      return;
+    }
+
     if (target.kind === "scenarioScalar") {
       switch (target.field) {
         case "title":
@@ -3008,6 +3507,21 @@ export class AidDriver implements SchemanixDriver {
           this.invalidateScenario(target.shortId);
           this.emitMutation("scenario", target.shortId, "context", "write", path);
           return;
+        case "scriptsEnabled":
+        case "isScript": {
+          const boolVal = parseBooleanText(text, path);
+          await this.sdk.updateScenario(
+            {
+              shortId: target.shortId,
+              [target.field]: boolVal
+            },
+            signal
+          );
+          this.invalidateScenario(target.shortId);
+          this.invalidateCatalog("scenario");
+          this.emitMutation("scenario", target.shortId, "script", "write", path);
+          return;
+        }
         case "storySummary":
         case "storyCardInstructions":
         case "storyCardStoryInformation":
@@ -3251,9 +3765,11 @@ export class AidDriver implements SchemanixDriver {
     if (target.kind === "container" && !target.inTrash) {
       if (target.contentType === "adventure") {
         await this.sdk.deleteAdventure(target.shortId, signal);
+        this.localCreatedAdventures.delete(target.shortId);
         this.invalidateAdventure(target.shortId);
       } else {
         await this.sdk.deleteScenario(target.shortId, signal);
+        this.localCreatedScenarios.delete(target.shortId);
         this.invalidateScenario(target.shortId);
       }
       this.invalidateCatalog(target.contentType);
@@ -3273,8 +3789,583 @@ export class AidDriver implements SchemanixDriver {
     throw VFSError.enotsup("rmdir", path);
   }
 
-  async mkdir(path: string): Promise<void> {
-    throw VFSError.enotsup("mkdir", path);
+  async mkdir(rawPath: string, signal?: AbortSignal): Promise<void> {
+    const norm = normalizePath(rawPath);
+    const segments = splitPath(norm);
+
+    if (segments[0] === "search") {
+      throw VFSError.erofs(rawPath);
+    }
+    if (segments.length >= 2 && segments[0] === "home") {
+      const currentUsername = await this.getCurrentUsername(signal);
+      if (segments[1].toLowerCase() !== currentUsername.toLowerCase()) {
+        throw VFSError.erofs(rawPath);
+      }
+      if (segments[2] === "scenarios" && segments.length === 4) {
+        const rawSeg = segments[3];
+        if (!rawSeg || RESERVED_CONTAINER_NAMES.has(rawSeg)) {
+          throw VFSError.eexist(rawPath);
+        }
+        const liveItems = (await this.listCatalog("scenario", signal)).filter((it) => !it.deletedAt);
+        const mapped = buildContainerDirMap(liveItems);
+        const rawTitle = unsanitizeSegment(rawSeg).trim();
+        if (
+          mapped.some((entry) => entry.dirName === rawSeg || entry.item.shortId === rawSeg) ||
+          liveItems.some((item) => (item.title ?? "").trim() === rawTitle && rawTitle !== "")
+        ) {
+          throw VFSError.eexist(rawPath);
+        }
+        const title = rawTitle || rawSeg;
+        const created = await this.sdk.createScenario({ title, scriptsEnabled: true }, signal);
+        const scn = created?.scenario as AidScenarioDetail | undefined;
+        if (!scn?.shortId) {
+          throw VFSError.einval(rawPath, "EINVAL: Failed to create scenario");
+        }
+        this.localCreatedScenarios.set(scn.shortId, {
+          id: scn.id,
+          shortId: scn.shortId,
+          title: scn.title ?? title,
+          description: scn.description ?? "",
+          contentType: "scenario",
+          createdAt: scn.createdAt ?? new Date(this.now()).toISOString(),
+          updatedAt: scn.updatedAt ?? new Date(this.now()).toISOString(),
+          deletedAt: null,
+          published: Boolean(scn.published),
+          unlisted: Boolean(scn.unlisted),
+          isScript: Boolean(scn.isScript),
+          usesScripts: true,
+          user: { username: currentUsername }
+        });
+        this.invalidateCatalog("scenario");
+        this.invalidateScenario(scn.shortId);
+        this.emitMutation("scenario", scn.shortId, "container", "write", rawPath);
+        return;
+      }
+    }
+
+    throw VFSError.enotsup("mkdir", rawPath);
+  }
+
+  private async executeAdventureActionWrite(
+    shortId: string,
+    actionType: AdventureActionType,
+    rawText: string,
+    path: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const cleanText = rawText.replace(/\r?\n$/, "");
+    if (actionType !== "continue" && cleanText.trim() === "") {
+      return;
+    }
+    const adv = await this.getAdventure(shortId, signal);
+    if (!adv) throw VFSError.enoent(path);
+    if (adv.deletedAt) throw VFSError.erofs(path);
+
+    const key = generateUuidV4();
+    const reqRes = await this.sdk.actionRequest(
+      {
+        adventureId: adv.id,
+        type: actionType,
+        text: cleanText,
+        key
+      },
+      signal
+    );
+    if (reqRes && reqRes.success === false) {
+      throw VFSError.einval(path, `EINVAL: ActionRequest failed: ${reqRes.message || "unknown error"}`);
+    }
+
+    const deadline = this.now() + this.actionTimeoutMs;
+    while (true) {
+      if (signal?.aborted) {
+        await this.sdk.cancelActionRequest({ adventureId: adv.id, key }).catch(() => undefined);
+        throw VFSError.eintr(path, "EINTR: turn cancelled");
+      }
+      let chk: { success?: boolean; message?: string | null; isProcessing?: boolean };
+      try {
+        chk = await this.sdk.checkActionRequest({ adventureId: adv.id, key }, signal);
+      } catch (err) {
+        if (signal?.aborted) {
+          await this.sdk.cancelActionRequest({ adventureId: adv.id, key }).catch(() => undefined);
+        }
+        throw err;
+      }
+      if (chk && chk.success === false) {
+        throw VFSError.einval(path, `EINVAL: Action failed: ${chk.message || "unknown error"}`);
+      }
+      if (!chk?.isProcessing) {
+        break;
+      }
+      if (this.now() >= deadline) {
+        await this.sdk.cancelActionRequest({ adventureId: adv.id, key }).catch(() => undefined);
+        throw VFSError.eintr(path, `EINTR: Timed out waiting for turn completion after ${this.actionTimeoutMs}ms`);
+      }
+      try {
+        await sleepWithAbort(this.actionPollIntervalMs, signal);
+      } catch (err) {
+        await this.sdk.cancelActionRequest({ adventureId: adv.id, key }).catch(() => undefined);
+        throw err;
+      }
+    }
+
+    this.invalidateAdventure(shortId);
+    this.invalidateCatalog("adventure");
+    this.emitMutation("adventure", shortId, "action", "write", path);
+  }
+
+  private async reconcileScriptSlots(
+    contentType: "adventure" | "scenario",
+    targetShortId: string,
+    rawText: string,
+    path: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+      return;
+    }
+
+    const fetchSlots = async (): Promise<AidAdventureScript[]> => {
+      if (contentType === "adventure") {
+        this.adventureScriptsCache.delete(targetShortId);
+        return this.getAdventureScripts(targetShortId, signal);
+      }
+      this.scenarioScriptsCache.delete(targetShortId);
+      return this.getScenarioScripts(targetShortId, signal);
+    };
+    const attach = (scriptId: string) =>
+      contentType === "adventure"
+        ? this.sdk.attachAdventureScript(targetShortId, scriptId, signal)
+        : this.sdk.attachScenarioScript(targetShortId, scriptId, signal);
+    const detach = (scriptId: string) =>
+      contentType === "adventure"
+        ? this.sdk.detachAdventureScript(targetShortId, scriptId, signal)
+        : this.sdk.detachScenarioScript(targetShortId, scriptId, signal);
+    const reorder = (scriptId: string, direction: number) =>
+      contentType === "adventure"
+        ? this.sdk.reorderAdventureScript(targetShortId, scriptId, direction, signal)
+        : this.sdk.reorderScenarioScript(targetShortId, scriptId, direction, signal);
+    const setEnabled = (scriptId: string, enabled: boolean) =>
+      contentType === "adventure"
+        ? this.sdk.setAdventureScriptEnabled(targetShortId, scriptId, enabled, signal)
+        : this.sdk.setScenarioScriptEnabled(targetShortId, scriptId, enabled, signal);
+
+    const existing = await fetchSlots();
+    let desired: DesiredScriptSlot[];
+
+    if (/^refresh(?:-stale)?$/i.test(trimmed)) {
+      const onlyStale = /^refresh-stale$/i.test(trimmed);
+      desired = existing.map((slot) => ({
+        shortId: slot.shortId,
+        enabled: Boolean(slot.enabled),
+        builtIn: Boolean(slot.builtIn),
+        refresh:
+          !slot.builtIn &&
+          (!onlyStale ||
+            (typeof slot.latestVersion === "number" &&
+              typeof slot.version === "number" &&
+              slot.latestVersion > slot.version))
+      }));
+    } else {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        throw VFSError.einval(
+          path,
+          `EINVAL: Expected JSON array or 'refresh' command: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      if (!Array.isArray(parsed)) {
+        throw VFSError.einval(path, "EINVAL: Script list must be a JSON array or 'refresh'");
+      }
+      const seen = new Set<string>();
+      desired = [];
+      for (const entry of parsed) {
+        if (typeof entry === "string") {
+          const sid = entry.trim();
+          if (!sid) throw VFSError.einval(path, "EINVAL: Script shortId string cannot be empty");
+          if (!seen.has(sid)) {
+            seen.add(sid);
+            desired.push({ shortId: sid });
+          }
+        } else if (isPlainRecord(entry) && typeof entry.shortId === "string" && entry.shortId.trim()) {
+          const sid = entry.shortId.trim();
+          if (!seen.has(sid)) {
+            seen.add(sid);
+            desired.push({
+              shortId: sid,
+              enabled: typeof entry.enabled === "boolean" ? entry.enabled : undefined,
+              builtIn: typeof entry.builtIn === "boolean" ? entry.builtIn : undefined,
+              refresh: entry.refresh === true
+            });
+          }
+        } else {
+          throw VFSError.einval(path, "EINVAL: Each script slot must be a shortId string or { shortId } object");
+        }
+      }
+    }
+
+    const desiredSet = new Set(desired.map((d) => d.shortId));
+    const existingById = new Map(existing.map((s) => [s.shortId, s]));
+
+    // 1. Detach removed non-builtIn slots + explicitly requested refreshes
+    for (const slot of existing) {
+      if (slot.builtIn) continue;
+      const d = desired.find((item) => item.shortId === slot.shortId);
+      if (!desiredSet.has(slot.shortId) || d?.refresh) {
+        await detach(slot.shortId);
+      }
+    }
+
+    // 2. Attach newly added or refreshed scripts
+    for (const d of desired) {
+      const prev = existingById.get(d.shortId);
+      if (!prev || (d.refresh && !prev.builtIn)) {
+        await attach(d.shortId);
+      }
+    }
+
+    // 3. Reorder slots sequentially to match desired[0..N-1]
+    let current = await fetchSlots();
+    const orderIds = current.map((s) => s.shortId);
+    for (let targetIdx = 0; targetIdx < desired.length; targetIdx++) {
+      const sid = desired[targetIdx].shortId;
+      let curIdx = orderIds.indexOf(sid);
+      if (curIdx === -1) continue;
+      while (curIdx > targetIdx) {
+        await reorder(sid, -1);
+        const tmp = orderIds[curIdx - 1];
+        orderIds[curIdx - 1] = orderIds[curIdx];
+        orderIds[curIdx] = tmp;
+        curIdx--;
+      }
+    }
+
+    // 4. Synchronize enabled state
+    current = await fetchSlots();
+    const finalById = new Map(current.map((s) => [s.shortId, s]));
+    for (const d of desired) {
+      if (typeof d.enabled !== "boolean") continue;
+      const curSlot = finalById.get(d.shortId);
+      if (curSlot && Boolean(curSlot.enabled) !== d.enabled) {
+        await setEnabled(d.shortId, d.enabled);
+      }
+    }
+
+    if (contentType === "adventure") {
+      this.invalidateAdventure(targetShortId);
+    } else {
+      this.invalidateScenario(targetShortId);
+    }
+    this.emitMutation(contentType, targetShortId, "script", "write", path);
+  }
+
+  private async instantiateAdventureFromScenario(
+    scenarioShortId: string,
+    opts: {
+      viewPublished?: boolean;
+      prompt?: string;
+      memory?: string;
+      authorsNote?: string;
+    },
+    path: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const viewPublished = Boolean(opts.viewPublished);
+    const playArgs: Record<string, unknown> = { viewPublished };
+    if (opts.prompt !== undefined) playArgs.prompt = opts.prompt;
+    if (opts.memory !== undefined) playArgs.memory = opts.memory;
+    if (opts.authorsNote !== undefined) playArgs.authorsNote = opts.authorsNote;
+
+    const playRes = await this.sdk.playAdventure(scenarioShortId, playArgs);
+    const createdAdv = playRes?.adventure as AidAdventureDetail | undefined;
+    if (playRes?.success === false || !createdAdv?.shortId) {
+      throw VFSError.einval(path, `EINVAL: Failed to start adventure from '${scenarioShortId}': ${playRes?.message || "unknown error"}`);
+    }
+
+    const currentUsername = await this.getCurrentUsername(signal);
+    const dirName = sanitizeSegment(createdAdv.title, createdAdv.shortId);
+    this.localCreatedAdventures.set(createdAdv.shortId, {
+      id: createdAdv.id,
+      shortId: createdAdv.shortId,
+      title: createdAdv.title ?? scenarioShortId,
+      description: createdAdv.description ?? "",
+      contentType: "adventure",
+      createdAt: createdAdv.createdAt ?? new Date(this.now()).toISOString(),
+      editedAt: createdAdv.editedAt ?? new Date(this.now()).toISOString(),
+      deletedAt: null,
+      actionCount: createdAdv.actionCount ?? 0,
+      user: { username: currentUsername }
+    });
+    const spawnedRecord = {
+      id: createdAdv.id,
+      shortId: createdAdv.shortId,
+      title: createdAdv.title ?? scenarioShortId,
+      scenarioShortId,
+      path: `/home/${currentUsername}/adventures/${dirName}`
+    };
+    this.lastCreatedAdventure = spawnedRecord;
+    this.lastPlayedByScenario.set(scenarioShortId, spawnedRecord);
+    this.invalidateCatalog("adventure");
+    this.invalidateAdventure(createdAdv.shortId);
+    this.emitMutation("adventure", createdAdv.shortId, "container", "write", path);
+  }
+
+  private async executeScenarioPlayWrite(
+    scenarioShortId: string,
+    rawText: string,
+    path: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const trimmed = rawText.trim();
+    let opts: { viewPublished?: boolean; prompt?: string; memory?: string; authorsNote?: string } = {
+      viewPublished: false
+    };
+    if (trimmed === "" || /^draft$/i.test(trimmed)) {
+      opts = { viewPublished: false };
+    } else if (/^published$/i.test(trimmed)) {
+      opts = { viewPublished: true };
+    } else if (trimmed.startsWith("{")) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        throw VFSError.einval(path, `EINVAL: Invalid JSON for play: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!isPlainRecord(parsed)) {
+        throw VFSError.einval(path, "EINVAL: play payload must be 'draft', 'published', or a JSON object");
+      }
+      opts = {
+        viewPublished: typeof parsed.viewPublished === "boolean" ? parsed.viewPublished : false,
+        prompt: typeof parsed.prompt === "string" ? parsed.prompt : undefined,
+        memory: typeof parsed.memory === "string" ? parsed.memory : undefined,
+        authorsNote: typeof parsed.authorsNote === "string" ? parsed.authorsNote : undefined
+      };
+    } else {
+      throw VFSError.einval(path, "EINVAL: Expected 'draft', 'published', or JSON object");
+    }
+
+    await this.instantiateAdventureFromScenario(scenarioShortId, opts, path, signal);
+  }
+
+  private async executeNewAdventureWrite(
+    rawText: string,
+    path: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+      return;
+    }
+
+    let rawScenarioRef = trimmed;
+    let opts: { viewPublished?: boolean; prompt?: string; memory?: string; authorsNote?: string } = {};
+
+    if (trimmed.startsWith("{")) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        throw VFSError.einval(path, `EINVAL: Invalid JSON for new adventure: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!isPlainRecord(parsed) || typeof parsed.scenarioShortId !== "string" || !parsed.scenarioShortId.trim()) {
+        throw VFSError.einval(path, "EINVAL: Expected { scenarioShortId } object");
+      }
+      rawScenarioRef = parsed.scenarioShortId.trim();
+      opts = {
+        viewPublished: typeof parsed.viewPublished === "boolean" ? parsed.viewPublished : undefined,
+        prompt: typeof parsed.prompt === "string" ? parsed.prompt : undefined,
+        memory: typeof parsed.memory === "string" ? parsed.memory : undefined,
+        authorsNote: typeof parsed.authorsNote === "string" ? parsed.authorsNote : undefined
+      };
+    }
+
+    let scenarioShortId = rawScenarioRef;
+    let defaultViewPublished = false;
+    if (rawScenarioRef.includes("/")) {
+      const node = await this.resolveNode(rawScenarioRef, true, signal);
+      if (node.entityId) {
+        scenarioShortId = node.entityId;
+      } else {
+        const segs = splitPath(normalizePath(rawScenarioRef));
+        scenarioShortId = extractShortIdFromSegment(segs[segs.length - 1] || rawScenarioRef);
+      }
+      if (rawScenarioRef.startsWith("/search/") || rawScenarioRef.includes("/published")) {
+        defaultViewPublished = true;
+      }
+    } else {
+      const catalog = await this.listCatalog("scenario", signal).catch(() => []);
+      scenarioShortId = this.resolveShortIdFromItems(catalog, rawScenarioRef);
+    }
+
+    await this.instantiateAdventureFromScenario(
+      scenarioShortId,
+      {
+        ...opts,
+        viewPublished: opts.viewPublished !== undefined ? opts.viewPublished : defaultViewPublished
+      },
+      path,
+      signal
+    );
+  }
+
+  private async executeScenarioPublishWrite(
+    shortId: string,
+    rawText: string,
+    path: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (!this.isPublishAllowed()) {
+      throw VFSError.erofs(path);
+    }
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+      return;
+    }
+
+    let visibility: "unlisted" | "private" | "public" | undefined;
+    let unpublish = false;
+    let updateTier = "SILENT";
+    let title: string | undefined;
+    let body: string | undefined;
+    let asScript: boolean | undefined;
+    let moderate = true;
+    let confirmPublic = false;
+
+    if (/^unlisted$/i.test(trimmed)) {
+      visibility = "unlisted";
+    } else if (/^(?:unpublish|private)$/i.test(trimmed)) {
+      visibility = "private";
+      unpublish = true;
+    } else if (trimmed.startsWith("{")) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        throw VFSError.einval(path, `EINVAL: Invalid JSON for publish: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!isPlainRecord(parsed)) {
+        throw VFSError.einval(path, "EINVAL: publish payload must be 'unlisted', 'unpublish', or a JSON object");
+      }
+      if (parsed.unpublish === true) {
+        unpublish = true;
+        visibility = "private";
+      } else if (typeof parsed.visibility === "string") {
+        const v = parsed.visibility.trim().toLowerCase();
+        if (v !== "unlisted" && v !== "private" && v !== "public") {
+          throw VFSError.einval(path, `EINVAL: Invalid visibility '${v}'. Expected 'unlisted', 'private', or 'public'`);
+        }
+        visibility = v;
+        if (v === "private") unpublish = true;
+      }
+      if (typeof parsed.updateTier === "string" && parsed.updateTier.trim()) {
+        updateTier = parsed.updateTier.trim().toUpperCase();
+      }
+      if (typeof parsed.title === "string") title = parsed.title;
+      if (typeof parsed.body === "string") body = parsed.body;
+      if (typeof parsed.asScript === "boolean") asScript = parsed.asScript;
+      if (typeof parsed.moderate === "boolean") moderate = parsed.moderate;
+      if (parsed.confirmPublic === true) confirmPublic = true;
+    } else {
+      throw VFSError.einval(path, "EINVAL: Expected 'unlisted', 'unpublish', or JSON publish options");
+    }
+
+    const scn = await this.getScenario(shortId, false, signal);
+    if (!scn) throw VFSError.enoent(path);
+
+    const targetVisibility = visibility ?? "unlisted";
+    const resolvedAsScript = asScript !== undefined ? asScript : Boolean(scn.isScript);
+
+    if (unpublish || targetVisibility === "private") {
+      await this.sdk.scenarioVisibility(
+        { shortId, visibility: "private", unpublish: true, asScript: resolvedAsScript },
+        { signal, force: true }
+      );
+      this.invalidateScenario(shortId);
+      this.invalidateCatalog("scenario");
+      this.emitMutation("scenario", shortId, "publish", "write", path);
+      return;
+    }
+
+    if (targetVisibility === "public" && !confirmPublic) {
+      throw VFSError.einval(
+        path,
+        "EINVAL: Transitioning a scenario to 'public' visibility requires explicit { \"confirmPublic\": true }"
+      );
+    }
+
+    if (targetVisibility === "unlisted") {
+      try {
+        await this.sdk.scenarioVisibility(
+          { shortId, visibility: "unlisted", unpublish: false, asScript: resolvedAsScript },
+          { signal, force: true }
+        );
+      } catch {
+        // Some drafts require publishing once before scenarioVisibility succeeds
+      }
+    }
+
+    if (moderate) {
+      const modKey = generateUuidV4();
+      await this.sdk.aiModerateScenario({ shortId, key: modKey, forceFullCheck: true }, signal);
+      await this.sdk.confirmAiModeration({ shortId, key: modKey, forceFullCheck: true }, signal);
+      const deadline = this.now() + this.moderationTimeoutMs;
+      while (true) {
+        if (signal?.aborted) {
+          throw VFSError.eintr(path, "EINTR: moderation wait aborted");
+        }
+        try {
+          const chk = await this.sdk.aiModerateScenario(
+            { shortId, key: generateUuidV4() },
+            signal
+          );
+          if (!chk?.isProcessing && chk?.final_rating) {
+            break;
+          }
+        } catch {
+          // Transient poll errors are tolerated until timeout
+        }
+        if (this.now() >= deadline) {
+          break;
+        }
+        await sleepWithAbort(this.moderationPollIntervalMs, signal);
+      }
+    }
+
+    const pubRes = await this.sdk.publishScenario(
+      shortId,
+      {
+        updateTier,
+        title: title ?? scn.title ?? "Untitled",
+        body: body ?? ""
+      },
+      { force: true, signal }
+    );
+    if (pubRes && pubRes.success === false) {
+      throw VFSError.einval(path, `EINVAL: publishScenario failed: ${pubRes.message || "unknown error"}`);
+    }
+
+    await this.sdk.scenarioVisibility(
+      { shortId, visibility: targetVisibility, unpublish: false, asScript: resolvedAsScript },
+      { signal, force: true }
+    );
+
+    if (targetVisibility === "unlisted") {
+      this.invalidateScenario(shortId);
+      const verify = await this.getScenario(shortId, false, signal);
+      if (verify?.published && verify.unlisted !== true) {
+        await this.sdk.scenarioVisibility(
+          { shortId, visibility: "private", unpublish: true, asScript: resolvedAsScript },
+          { signal, force: true }
+        ).catch(() => undefined);
+        throw VFSError.einval(path, `EINVAL: Safety abort — '${shortId}' failed unlisted visibility check after publish`);
+      }
+    }
+
+    this.invalidateScenario(shortId);
+    this.invalidateCatalog("scenario");
+    this.emitMutation("scenario", shortId, "publish", "write", path);
   }
 
   async symlink(_target: string, linkPath: string): Promise<void> {

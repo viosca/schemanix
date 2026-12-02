@@ -479,6 +479,15 @@ describe("@schemanix/driver-aid", () => {
     );
     expect(profile.username).toBe("Random_Variable");
 
+    const advDirsBeforeBind = await vfs.readdir("/home/Random_Variable/adventures");
+    expect(advDirsBeforeBind.map((d) => d.name)).not.toContain("active");
+    await expect(vfs.readlink("/home/Random_Variable/adventures/active")).rejects.toMatchObject({
+      code: "ENOENT"
+    });
+
+    driver.setActiveAdventureShortId("PPAY-feOMK7X");
+    vfs.invalidatePath("/home/Random_Variable/adventures");
+
     const advDirs = await vfs.readdir("/home/Random_Variable/adventures");
     expect(advDirs.map((d) => d.name)).toContain("active");
     expect(advDirs.map((d) => d.name)).toContain("She Chose You?!");
@@ -551,7 +560,7 @@ describe("@schemanix/driver-aid", () => {
 
   it("supports StoryCard JSON/field CRUD, atomic rename/unpin/delete, context edits, and scenario script updates", async () => {
     const { transport, adventures, scenarios } = createStatefulMockTransport();
-    const driver = new AidDriver({ transport });
+    const driver = new AidDriver({ transport, activeAdventureShortId: "PPAY-feOMK7X" });
     const vfs = new SchemanixVFS();
     vfs.mount("/", driver);
 
@@ -673,7 +682,7 @@ describe("@schemanix/driver-aid", () => {
       isPinned: false
     });
 
-    const driver = new AidDriver({ transport });
+    const driver = new AidDriver({ transport, activeAdventureShortId: "PPAY-feOMK7X" });
     const vfs = new SchemanixVFS({ disableRateLimiting: true });
     vfs.mount("/", driver);
 
@@ -819,11 +828,14 @@ describe("@schemanix/driver-aid", () => {
     driver.setActiveAdventureShortId("EXPLICIT-ID");
     dynamicId = "";
     expect(driver.getActiveAdventureShortId()).toBe("EXPLICIT-ID");
+    driver.setActiveAdventureShortId(undefined);
+    driver.bindEnv((k) => (k === "SNX_AID_ACTIVE" ? "ENV-ID" : undefined));
+    expect(driver.getActiveAdventureShortId()).toBe("ENV-ID");
   });
 
   it("invalidates only the target adventure/scenario on AidDriver.invalidatePath", async () => {
     const { transport, calls, adventures } = createStatefulMockTransport();
-    const driver = new AidDriver({ transport });
+    const driver = new AidDriver({ transport, activeAdventureShortId: "PPAY-feOMK7X" });
     const vfs = new SchemanixVFS({ disableRateLimiting: true });
     vfs.mount("/", driver);
 
@@ -909,7 +921,474 @@ describe("@schemanix/driver-aid", () => {
       "/home/Lionhearted Ricky/scenarios/You, the Dark Lord"
     );
 
-    const activeAdvStat = await vfs.stat("/home/Random_Variable/adventures/active");
+    const activeAdvStat = await vfs.stat("/home/Random_Variable/adventures/She Chose You?!");
     expect(activeAdvStat.metadata?.originId).toBe("SCN-core1");
+  });
+
+  it("creates draft scenarios via mkdir ~/scenarios/<Title>, executes turns via act/, and supports AbortSignal cancel", async () => {
+    const calls: Array<{ operationName: string; variables: Record<string, unknown> }> = [];
+    const createdScenarios = new Map<string, any>();
+    const advState: any = {
+      id: "adv-1",
+      shortId: "ADV-1",
+      title: "Live Lab",
+      createdAt: "2026-12-01T00:00:00Z",
+      editedAt: "2026-12-01T00:00:00Z",
+      deletedAt: null,
+      storyCards: [],
+      actionWindow: [{ id: "a0", type: "story", text: "Opening line." }]
+    };
+    const pendingPolls = new Map<string, number>();
+
+    const transport: GraphQLTransport = {
+      async request<T>(operationName: string, _query: string, variables: Record<string, unknown> = {}) {
+        calls.push({ operationName, variables });
+        if (operationName === "UserContextGetUser") {
+          return { user: { id: "u1", username: "Random_Variable", continueAdventure: { shortId: "ADV-1", title: "Live Lab" } } } as T;
+        }
+        if (operationName === "SearchMyContent") {
+          const input = (variables.input ?? {}) as Record<string, unknown>;
+          return {
+            search: {
+              items: input.contentType === "adventure" ? [advState] : []
+            }
+          } as T;
+        }
+        if (operationName === "NewMenuCreateScenario") {
+          const inp = (variables.input ?? {}) as Record<string, unknown>;
+          const scn = {
+            id: "scn-new-1",
+            shortId: "SCN-NEW1",
+            title: inp.title,
+            description: "",
+            published: false,
+            unlisted: false,
+            scriptsEnabled: true,
+            isScript: false,
+            createdAt: "2026-12-01T01:00:00Z",
+            updatedAt: "2026-12-01T01:00:00Z",
+            user: { id: "u1", username: "Random_Variable" },
+            state: { prompt: "", plotEssentials: "", authorsNote: "", storyCards: [], scripts: {} }
+          };
+          createdScenarios.set("SCN-NEW1", scn);
+          return { createScenario: { success: true, message: "OK", scenario: scn } } as T;
+        }
+        if (operationName === "UpdateScenario") {
+          const inp = (variables.input ?? {}) as Record<string, unknown>;
+          return { updateScenario: { success: true, scenario: createdScenarios.get(String(inp.shortId)) } } as T;
+        }
+        if (operationName === "GetScenarioDetails") {
+          return { scenario: createdScenarios.get(String(variables.shortId)) ?? null } as T;
+        }
+        if (operationName === "GetGameplayAdventure") {
+          return { adventure: advState } as T;
+        }
+        if (operationName === "ActionRequest") {
+          const inp = (variables.input ?? {}) as Record<string, any>;
+          pendingPolls.set(inp.key, 0);
+          (advState as any)._lastPendingType = inp.type;
+          (advState as any)._lastPendingText = inp.text;
+          return { actionRequest: { success: true, message: "queued" } } as T;
+        }
+        if (operationName === "CheckActionRequest") {
+          const inp = (variables.input ?? {}) as Record<string, any>;
+          const count = (pendingPolls.get(inp.key) ?? 0) + 1;
+          pendingPolls.set(inp.key, count);
+          if ((advState as any)._hangPoll) {
+            return { checkActionRequest: { success: true, isProcessing: true } } as T;
+          }
+          if (count === 1) {
+            return { checkActionRequest: { success: true, isProcessing: true } } as T;
+          }
+          advState.actionWindow.push({
+            id: `a${advState.actionWindow.length}`,
+            type: (advState as any)._lastPendingType,
+            text: `OUT:${(advState as any)._lastPendingText}`
+          });
+          return { checkActionRequest: { success: true, isProcessing: false } } as T;
+        }
+        if (operationName === "CancelActionRequest") {
+          return { cancelActionRequest: { code: "SUCCESS", success: true, message: "cancelled" } } as T;
+        }
+        throw new Error(`Unexpected op: ${operationName}`);
+      }
+    };
+
+    const driver = new AidDriver({
+      transport,
+      actionPollIntervalMs: 1,
+      actionTimeoutMs: 500
+    });
+    expect(driver.capabilities.supportsMkdir).toBe(true);
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    // mkdir creates draft scenario & surfaces immediately despite SearchMyContent returning []
+    await vfs.mkdir("/home/Random_Variable/scenarios/My New Scenario");
+    const scns = await vfs.readdir("/home/Random_Variable/scenarios");
+    expect(scns.some((e) => e.name === "My New Scenario" && e.entityId === "SCN-NEW1")).toBe(true);
+    await expect(vfs.mkdir("/home/Random_Variable/scenarios/My New Scenario")).rejects.toMatchObject({ code: "EEXIST" });
+    await expect(vfs.mkdir("/search/Bad")).rejects.toMatchObject({ code: "EROFS" });
+    await expect(vfs.mkdir("/home/Random_Variable/adventures/Bad")).rejects.toMatchObject({ code: "ENOTSUP" });
+
+    // act/{do,say,story,continue,last}
+    const actDir = await vfs.readdir("/home/Random_Variable/adventures/Live Lab/act");
+    expect(actDir.map((e) => e.name).sort()).toEqual(["continue", "do", "last", "say", "story"]);
+
+    // 0-byte WebDAV probe on act/do is ignored without calling ActionRequest
+    await vfs.writeFile("/home/Random_Variable/adventures/Live Lab/act/do", "");
+    expect(calls.filter((c) => c.operationName === "ActionRequest")).toHaveLength(0);
+
+    // Sending /ec -v waits for completion and invalidates act/last immediately
+    await vfs.writeFile("/home/Random_Variable/adventures/Live Lab/act/do", "/ec -v\n");
+    const lastJson = JSON.parse(
+      (await vfs.readFile("/home/Random_Variable/adventures/Live Lab/act/last", "utf-8")) as string
+    );
+    expect(lastJson.text).toBe("OUT:/ec -v");
+
+    // Empty continue is allowed
+    await vfs.writeFile("/home/Random_Variable/adventures/Live Lab/act/continue", "\n");
+    const lastCont = JSON.parse(
+      (await vfs.readFile("/home/Random_Variable/adventures/Live Lab/act/last", "utf-8")) as string
+    );
+    expect(lastCont.type).toBe("continue");
+
+    // act/last is read-only
+    await expect(
+      vfs.writeFile("/home/Random_Variable/adventures/Live Lab/act/last", "{}")
+    ).rejects.toMatchObject({ code: "EROFS" });
+
+    // AbortSignal cancels in-flight turn cleanly
+    (advState as any)._hangPoll = true;
+    const ac = new AbortController();
+    const p = vfs.writeFile("/home/Random_Variable/adventures/Live Lab/act/say", "Hello?", ac.signal);
+    setTimeout(() => ac.abort(), 10);
+    await expect(p).rejects.toMatchObject({ code: "EINTR" });
+    expect(calls.some((c) => c.operationName === "CancelActionRequest")).toBe(true);
+  });
+
+  it("manages adventure scripts & scenario attachedScripts via j:rw, diffable published/, play, and --allow-publish", async () => {
+    const calls: Array<{ operationName: string; variables: Record<string, unknown> }> = [];
+    const scenarios = new Map<string, any>([
+      [
+        "SCN-TEST",
+        {
+          id: "scn-test",
+          shortId: "SCN-TEST",
+          title: "Testbed",
+          description: "Draft desc",
+          published: true,
+          unlisted: true,
+          isScript: false,
+          scriptsEnabled: true,
+          publishedVersion: 2,
+          hasUnpublishedChanges: true,
+          recentScriptLogs: ["tick: ok"],
+          user: { id: "u1", username: "Random_Variable" },
+          state: {
+            prompt: "Draft prompt.",
+            plotEssentials: "Draft memory.",
+            authorsNote: "",
+            instructions: { type: "scenario", scenario: "Rules" },
+            storyCards: [],
+            scripts: {
+              sharedLibrary: "// v2 draft",
+              onInput: "in();",
+              onModelContext: "ctx();",
+              onOutput: "out();"
+            }
+          }
+        }
+      ],
+      [
+        "SCN-TEST__PUB",
+        {
+          id: "scn-test",
+          shortId: "SCN-TEST",
+          title: "Testbed",
+          description: "Live desc",
+          published: true,
+          unlisted: true,
+          isScript: false,
+          scriptsEnabled: true,
+          publishedVersion: 2,
+          hasUnpublishedChanges: false,
+          user: { id: "u1", username: "Random_Variable" },
+          state: {
+            prompt: "Live prompt.",
+            plotEssentials: "Live memory.",
+            authorsNote: "",
+            instructions: { type: "scenario", scenario: "Rules" },
+            storyCards: [],
+            scripts: {
+              sharedLibrary: "// v1 live",
+              onInput: "in();",
+              onModelContext: "ctx();",
+              onOutput: "out();"
+            }
+          }
+        }
+      ]
+    ]);
+    const adventures = new Map<string, any>([
+      [
+        "ADV-1",
+        {
+          id: "adv-1",
+          shortId: "ADV-1",
+          scenarioId: "scn-test",
+          title: "Existing Adventure",
+          createdAt: "2026-12-01T00:00:00Z",
+          editedAt: "2026-12-01T00:00:00Z",
+          deletedAt: null,
+          storyCards: [],
+          actionWindow: []
+        }
+      ]
+    ]);
+    let scnSlots: any[] = [
+      { id: "1", shortId: "SCR-AM", title: "AID-Modules", author: "RV", version: 1, latestVersion: 2, enabled: true, builtIn: false, error: null, status: "published" },
+      { id: "2", shortId: "SCR-EC", title: "Entity-Cards", author: "RV", version: 2, latestVersion: 2, enabled: true, builtIn: false, error: null, status: "published" }
+    ];
+    let advSlots: any[] = [
+      { id: "1", shortId: "SCR-AM", title: "AID-Modules", author: "RV", version: 2, latestVersion: 2, enabled: true, builtIn: false, error: null, status: "published" },
+      { id: "2", shortId: "SCR-EC", title: "Entity-Cards", author: "RV", version: 2, latestVersion: 2, enabled: true, builtIn: false, error: "TypeError: boom", status: "published" }
+    ];
+    let modStage = 0;
+
+    const reorderInPlace = (arr: any[], shortId: string, dir: number) => {
+      const idx = arr.findIndex((s) => s.shortId === shortId);
+      const next = idx + dir;
+      if (idx !== -1 && next >= 0 && next < arr.length) {
+        const tmp = arr[next];
+        arr[next] = arr[idx];
+        arr[idx] = tmp;
+      }
+    };
+
+    const transport: GraphQLTransport = {
+      async request<T>(operationName: string, _query: string, variables: Record<string, unknown> = {}) {
+        calls.push({ operationName, variables });
+        if (operationName === "UserContextGetUser") {
+          return { user: { id: "u1", username: "Random_Variable", continueAdventure: { shortId: "ADV-1", title: "Existing Adventure" } } } as T;
+        }
+        if (operationName === "SearchMyContent") {
+          const inp = (variables.input ?? {}) as Record<string, any>;
+          return {
+            search: {
+              items:
+                inp.contentType === "adventure"
+                  ? [adventures.get("ADV-1")]
+                  : [scenarios.get("SCN-TEST")]
+            }
+          } as T;
+        }
+        if (operationName === "GetScenarioDetails") {
+          const key = variables.viewPublished ? "SCN-TEST__PUB" : "SCN-TEST";
+          return { scenario: scenarios.get(key) ?? null } as T;
+        }
+        if (operationName === "GetGameplayAdventure") {
+          return { adventure: adventures.get(String(variables.shortId)) ?? null } as T;
+        }
+        if (operationName === "GetScenarioScripts") {
+          return { scenarioScripts: scnSlots.map((s) => ({ ...s })) } as T;
+        }
+        if (operationName === "GetAdventureScripts") {
+          return { adventureScripts: advSlots.map((s) => ({ ...s })) } as T;
+        }
+        if (operationName === "SetAdventureScriptEnabled") {
+          const slot = advSlots.find((s) => s.shortId === variables.scriptShortId);
+          if (slot) slot.enabled = Boolean(variables.enabled);
+          return { setAdventureScriptEnabled: { success: true, message: "OK" } } as T;
+        }
+        if (operationName === "AttachAdventureScript") {
+          advSlots.push({ id: "9", shortId: variables.scriptShortId, title: String(variables.scriptShortId), version: 1, latestVersion: 1, enabled: true, builtIn: false, error: null });
+          return { attachAdventureScript: { code: "OK", success: true, message: "OK" } } as T;
+        }
+        if (operationName === "DetachAdventureScript") {
+          advSlots = advSlots.filter((s) => s.shortId !== variables.scriptShortId);
+          return { detachAdventureScript: { code: "OK", success: true, message: "OK" } } as T;
+        }
+        if (operationName === "ReorderAdventureScript") {
+          reorderInPlace(advSlots, String(variables.scriptShortId), Number(variables.direction));
+          return { reorderAdventureScript: { code: "OK", success: true, message: "OK" } } as T;
+        }
+        if (operationName === "DetachScenarioScript") {
+          scnSlots = scnSlots.filter((s) => s.shortId !== variables.scriptShortId);
+          return { detachScenarioScript: { code: "OK", success: true, message: "OK" } } as T;
+        }
+        if (operationName === "AttachScenarioScript") {
+          const sid = String(variables.scriptShortId);
+          scnSlots.push({ id: sid, shortId: sid, title: sid, version: 2, latestVersion: 2, enabled: true, builtIn: false, error: null });
+          return { attachScenarioScript: { code: "OK", success: true, message: "OK" } } as T;
+        }
+        if (operationName === "ReorderScenarioScript") {
+          reorderInPlace(scnSlots, String(variables.scriptShortId), Number(variables.direction));
+          return { reorderScenarioScript: { code: "OK", success: true, message: "OK" } } as T;
+        }
+        if (operationName === "SetScenarioScriptEnabled") {
+          const slot = scnSlots.find((s) => s.shortId === variables.scriptShortId);
+          if (slot) slot.enabled = Boolean(variables.enabled);
+          return { setScenarioScriptEnabled: { code: "OK", success: true, message: "OK" } } as T;
+        }
+        if (operationName === "UpdateScenario") {
+          const inp = (variables.input ?? {}) as Record<string, any>;
+          const scn = scenarios.get(inp.shortId);
+          if (typeof inp.isScript === "boolean") scn.isScript = inp.isScript;
+          if (typeof inp.scriptsEnabled === "boolean") scn.scriptsEnabled = inp.scriptsEnabled;
+          return { updateScenario: { success: true, scenario: scn } } as T;
+        }
+        if (operationName === "SimpleStartAddAdventure") {
+          const spawned = {
+            id: "adv-spawned",
+            shortId: "ADV-SPAWNED",
+            scenarioId: "scn-test",
+            title: "Spawned Adventure",
+            createdAt: "2026-12-01T02:00:00Z",
+            editedAt: "2026-12-01T02:00:00Z",
+            deletedAt: null,
+            storyCards: [],
+            actionWindow: []
+          };
+          adventures.set("ADV-SPAWNED", spawned);
+          return { playAdventure: { success: true, message: "OK", adventure: spawned } } as T;
+        }
+        if (operationName === "AiModerateScenario") {
+          modStage++;
+          return {
+            aiModerateScenario:
+              modStage === 1
+                ? { success: true, isProcessing: true, final_rating: null }
+                : { success: true, isProcessing: false, final_rating: "Teen" }
+          } as T;
+        }
+        if (operationName === "ConfirmAiModeration") {
+          return { confirmAiModeration: { success: true, message: "OK" } } as T;
+        }
+        if (operationName === "PublishScenario") {
+          const scn = scenarios.get("SCN-TEST");
+          scn.published = true;
+          scn.publishedVersion = 3;
+          scn.hasUnpublishedChanges = false;
+          return { publishScenario: { success: true, message: "OK" } } as T;
+        }
+        if (operationName === "ScenarioVisibility") {
+          const scn = scenarios.get("SCN-TEST");
+          scn.unlisted = variables.visibility === "unlisted";
+          if (variables.unpublish) scn.published = false;
+          return { scenarioVisibility: { code: "OK", success: true, scenario: scn } } as T;
+        }
+        throw new Error(`Unexpected op: ${operationName}`);
+      }
+    };
+
+    const lockedDriver = new AidDriver({
+      transport,
+      allowPublish: false,
+      moderationPollIntervalMs: 1
+    });
+    const lockedVfs = new SchemanixVFS({ disableRateLimiting: true });
+    lockedVfs.mount("/", lockedDriver);
+
+    // 1. Check .error and j:rw leaf write on adventure scripts
+    const advScripts = JSON.parse(
+      (await lockedVfs.readFile("/home/Random_Variable/adventures/Existing Adventure/scripts", "utf-8")) as string
+    );
+    expect(advScripts[1].error).toBe("TypeError: boom");
+    await lockedVfs.writeFile("/home/Random_Variable/adventures/Existing Adventure/scripts/1/enabled", "false");
+    expect(advSlots[1].enabled).toBe(false);
+
+    // Array reorder & attach on adventure scripts
+    await lockedVfs.writeFile(
+      "/home/Random_Variable/adventures/Existing Adventure/scripts",
+      JSON.stringify(["SCR-EC", "SCR-IE", "SCR-AM"])
+    );
+    expect(advSlots.map((s) => s.shortId)).toEqual(["SCR-EC", "SCR-IE", "SCR-AM"]);
+
+    // 2. Check attachedScripts refresh-stale on scenario pulls latestVersion=2 & restores order
+    await lockedVfs.writeFile("/home/Random_Variable/scenarios/Testbed/attachedScripts", "refresh-stale\n");
+    expect(scnSlots.map((s) => `${s.shortId}@v${s.version}`)).toEqual(["SCR-AM@v2", "SCR-EC@v2"]);
+
+    // Scenario script booleans + recent logs
+    await lockedVfs.writeFile("/home/Random_Variable/scenarios/Testbed/isScript", "true");
+    expect(scenarios.get("SCN-TEST").isScript).toBe(true);
+    const logs = JSON.parse(
+      (await lockedVfs.readFile("/home/Random_Variable/scenarios/Testbed/scriptLogs", "utf-8")) as string
+    );
+    expect(logs).toEqual(["tick: ok"]);
+
+    // 3. Read-only published/ subtree shows live snapshot & rejects writes
+    const draftLib = await lockedVfs.readFile("/home/Random_Variable/scenarios/Testbed/scripts/sharedLibrary", "utf-8");
+    const liveLib = await lockedVfs.readFile("/home/Random_Variable/scenarios/Testbed/published/scripts/sharedLibrary", "utf-8");
+    expect(draftLib).toBe("// v2 draft");
+    expect(liveLib).toBe("// v1 live");
+    await expect(
+      lockedVfs.writeFile("/home/Random_Variable/scenarios/Testbed/published/prompt", "nope")
+    ).rejects.toMatchObject({ code: "EROFS" });
+    await expect(
+      lockedVfs.stat("/home/Random_Variable/scenarios/Testbed/published/published")
+    ).rejects.toMatchObject({ code: "ENOENT" });
+
+    // 4. play & ~/adventures/new instantiate adventure without mutating ~/adventures/active
+    expect(
+      JSON.parse((await lockedVfs.readFile("/home/Random_Variable/scenarios/Testbed/play", "utf-8")) as string)
+    ).toBeNull();
+    await expect(
+      lockedVfs.readlink("/home/Random_Variable/adventures/active")
+    ).rejects.toMatchObject({ code: "ENOENT" });
+
+    await lockedVfs.writeFile("/home/Random_Variable/scenarios/Testbed/play", "draft\n");
+    await expect(
+      lockedVfs.readlink("/home/Random_Variable/adventures/active")
+    ).rejects.toMatchObject({ code: "ENOENT" });
+
+    const playedRecord = JSON.parse(
+      (await lockedVfs.readFile("/home/Random_Variable/scenarios/Testbed/play", "utf-8")) as string
+    );
+    expect(playedRecord).toEqual({
+      id: "adv-spawned",
+      shortId: "ADV-SPAWNED",
+      title: "Spawned Adventure",
+      scenarioShortId: "SCN-TEST",
+      path: "/home/Random_Variable/adventures/Spawned Adventure"
+    });
+    expect(
+      await lockedVfs.readFile("/home/Random_Variable/scenarios/Testbed/play/path", "utf-8")
+    ).toBe("/home/Random_Variable/adventures/Spawned Adventure");
+
+    const spawnedRecord = JSON.parse(
+      (await lockedVfs.readFile("/home/Random_Variable/adventures/new", "utf-8")) as string
+    );
+    expect(spawnedRecord.shortId).toBe("ADV-SPAWNED");
+
+    // 5. publish is EROFS unless allowPublish is enabled
+    await expect(
+      lockedVfs.writeFile("/home/Random_Variable/scenarios/Testbed/publish", "unlisted")
+    ).rejects.toMatchObject({ code: "EROFS" });
+
+    const pubDriver = new AidDriver({
+      transport,
+      allowPublish: true,
+      moderationPollIntervalMs: 1
+    });
+    const pubVfs = new SchemanixVFS({ disableRateLimiting: true });
+    pubVfs.mount("/", pubDriver);
+
+    // Public requires confirmPublic: true
+    await expect(
+      pubVfs.writeFile(
+        "/home/Random_Variable/scenarios/Testbed/publish",
+        JSON.stringify({ visibility: "public" })
+      )
+    ).rejects.toMatchObject({ code: "EINVAL" });
+
+    // Unlisted publish runs moderation + PublishScenario + ScenarioVisibility
+    await pubVfs.writeFile("/home/Random_Variable/scenarios/Testbed/publish", "unlisted\n");
+    const pubInfo = JSON.parse(
+      (await pubVfs.readFile("/home/Random_Variable/scenarios/Testbed/publish", "utf-8")) as string
+    );
+    expect(pubInfo.publishedVersion).toBe(3);
+    expect(pubInfo.unlisted).toBe(true);
+    expect(calls.some((c) => c.operationName === "PublishScenario")).toBe(true);
   });
 });

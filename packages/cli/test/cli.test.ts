@@ -486,7 +486,44 @@ describe("@schemanix/cli", () => {
       site: "wikipedia",
       env: { MW_USERNAME: "User@Bot", MW_PASSWORD: "pw" }
     });
+    expect(botResolved.driver).toBeInstanceOf(MediaWikiDriver);
     expect((botResolved.driver as MediaWikiDriver).client.mayHaveAuthSession).toBe(true);
     expect((botResolved.driver as MediaWikiDriver).client.hasBotCredentials).toBe(true);
+  });
+
+  it("documents and plumbs --allow-publish for the AID driver", async () => {
+    const mainHelp = await runCli(["--help"], {
+      writeOut: () => undefined,
+      writeErr: () => undefined
+    });
+    expect(mainHelp.stdout).toContain("--allow-publish");
+
+    const serveHelp = await runCli(["serve", "--help"], {
+      writeOut: () => undefined,
+      writeErr: () => undefined
+    });
+    expect(serveHelp.stdout).toContain("--allow-publish");
+
+    const mountHelp = await runCli(["mount", "--help"], {
+      writeOut: () => undefined,
+      writeErr: () => undefined
+    });
+    expect(mountHelp.stdout).toContain("--allow-publish");
+
+    const envUnlocked = resolveCliDriver({
+      driver: "aid",
+      token: "dummy",
+      env: { SNX_AID_ALLOW_PUBLISH: "1" }
+    });
+    expect(envUnlocked.registration.id).toBe("aid");
+    expect((envUnlocked.driver as any).sdk.allowPublish).toBe(true);
+
+    const explicitLocked = resolveCliDriver({
+      driver: "aid",
+      token: "dummy",
+      allowPublish: false,
+      env: { SNX_AID_ALLOW_PUBLISH: "1" }
+    });
+    expect((explicitLocked.driver as any).sdk.allowPublish).toBe(false);
   });
 });

@@ -370,6 +370,12 @@ describe("@schemanix/web", () => {
     fakeWindow!.history.pushState({}, "", "/adventure/ADV_B/play");
     expect(await app.vfs.readlink("/home/viosca/adventures/active")).toBe("/home/viosca/adventures/Beta");
 
+    // Navigating away from an adventure removes /home/viosca/adventures/active
+    fakeWindow!.history.pushState({}, "", "/my-stuff");
+    await expect(app.vfs.readlink("/home/viosca/adventures/active")).rejects.toMatchObject({
+      code: "ENOENT"
+    });
+
     // Test interactive `more` pager keystroke in XtermReadlineController (including 'y' JSON/YAML toggle)
     const pagerPromise = app.readline.readPagerKey("-- More (50%) --");
     await app.readline.handleInput("y");

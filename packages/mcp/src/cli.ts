@@ -38,6 +38,7 @@ export function getMcpHelpText(): string {
     "      --lock-site             Restrict server to the default site only (EACCES on others)",
     "  -r, --read-only             Hard-lock all writes across all drivers and /local (EROFS)",
     "      --allow-public-edit     Unlock MediaWiki public namespace edits (operator-only lock)",
+    "      --allow-publish         Unlock AI Dungeon scenario publish controls (operator-only lock)",
     "  -l, --local <dir>           Mount host directory at /local (default: isolated RAM scratchpad)",
     "      --no-local              Disable /local mount completely",
     "      --local-max-bytes <n>   Max bytes for in-memory /local scratchpad (default: 33554432)",
@@ -71,6 +72,7 @@ export function parseMcpCliArgs(
     "lock-site": false,
     "read-only|r": false,
     "allow-public-edit": false,
+    "allow-publish": false,
     "local|l=s": "",
     "no-local": false,
     "local-max-bytes=i": 33_554_432,
@@ -147,6 +149,7 @@ export function parseMcpCliArgs(
       lockSite: Boolean(parsed.flags["lock-site"]),
       readOnly: Boolean(parsed.flags["read-only"]),
       allowPublicEdit: Boolean(parsed.flags["allow-public-edit"]),
+      allowPublish: Boolean(parsed.flags["allow-publish"]),
       localDir: localDir || undefined,
       noLocal,
       localMaxBytes: parsed.isPresent("local-max-bytes")
