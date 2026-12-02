@@ -1077,6 +1077,7 @@ describe("@schemanix/driver-aid", () => {
           shortId: "SCN-TEST",
           title: "Testbed",
           description: "Draft desc",
+          advancedDescription: "# Draft Markdown",
           published: true,
           unlisted: true,
           isScript: false,
@@ -1107,6 +1108,7 @@ describe("@schemanix/driver-aid", () => {
           shortId: "SCN-TEST",
           title: "Testbed",
           description: "Live desc",
+          advancedDescription: "# Live Markdown",
           published: true,
           unlisted: true,
           isScript: false,
@@ -1234,6 +1236,7 @@ describe("@schemanix/driver-aid", () => {
         if (operationName === "UpdateScenario") {
           const inp = (variables.input ?? {}) as Record<string, any>;
           const scn = scenarios.get(inp.shortId);
+          if (typeof inp.advancedDescription === "string") scn.advancedDescription = inp.advancedDescription;
           if (typeof inp.isScript === "boolean") scn.isScript = inp.isScript;
           if (typeof inp.scriptsEnabled === "boolean") scn.scriptsEnabled = inp.scriptsEnabled;
           return { updateScenario: { success: true, scenario: scn } } as T;
@@ -1268,6 +1271,7 @@ describe("@schemanix/driver-aid", () => {
         if (operationName === "PublishScenario") {
           const scn = scenarios.get("SCN-TEST");
           scn.published = true;
+          scn.unlisted = false;
           scn.publishedVersion = 3;
           scn.hasUnpublishedChanges = false;
           return { publishScenario: { success: true, message: "OK" } } as T;
@@ -1322,6 +1326,14 @@ describe("@schemanix/driver-aid", () => {
     const liveLib = await lockedVfs.readFile("/home/Random_Variable/scenarios/Testbed/published/scripts/sharedLibrary", "utf-8");
     expect(draftLib).toBe("// v2 draft");
     expect(liveLib).toBe("// v1 live");
+    expect(
+      await lockedVfs.readFile("/home/Random_Variable/scenarios/Testbed/advancedDescription", "utf-8")
+    ).toBe("# Draft Markdown");
+    expect(
+      await lockedVfs.readFile("/home/Random_Variable/scenarios/Testbed/published/advancedDescription", "utf-8")
+    ).toBe("# Live Markdown");
+    await lockedVfs.writeFile("/home/Random_Variable/scenarios/Testbed/advancedDescription", "# Updated Markdown");
+    expect(scenarios.get("SCN-TEST").advancedDescription).toBe("# Updated Markdown");
     await expect(
       lockedVfs.writeFile("/home/Random_Variable/scenarios/Testbed/published/prompt", "nope")
     ).rejects.toMatchObject({ code: "EROFS" });

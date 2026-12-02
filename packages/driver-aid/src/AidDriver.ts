@@ -180,6 +180,7 @@ export interface AidScenarioDetail {
   shortId: string;
   title?: string | null;
   description?: string | null;
+  advancedDescription?: string | null;
   published?: boolean | null;
   unlisted?: boolean | null;
   isScript?: boolean | null;
@@ -304,6 +305,7 @@ type AdventureScalarField =
 type ScenarioScalarField =
   | "title"
   | "description"
+  | "advancedDescription"
   | "prompt"
   | "plotEssentials"
   | "authorsNote"
@@ -414,6 +416,7 @@ const ADVENTURE_SCALAR_FIELDS = new Set<AdventureScalarField>([
 const SCENARIO_SCALAR_FIELDS = new Set<ScenarioScalarField>([
   "title",
   "description",
+  "advancedDescription",
   "prompt",
   "plotEssentials",
   "authorsNote",
@@ -1948,6 +1951,7 @@ export class AidDriver implements SchemanixDriver {
     const scalarFiles: Record<string, string> = {
       title: scn.title ?? "",
       description: scn.description ?? "",
+      advancedDescription: scn.advancedDescription ?? "",
       prompt: state.prompt ?? "",
       plotEssentials: state.plotEssentials ?? "",
       authorsNote: state.authorsNote ?? "",
@@ -1986,6 +1990,7 @@ export class AidDriver implements SchemanixDriver {
         shortId: scn.shortId,
         title: scn.title ?? "",
         description: scn.description ?? "",
+        advancedDescription: scn.advancedDescription ?? "",
         published: Boolean(scn.published),
         unlisted: Boolean(scn.unlisted),
         isScript: Boolean(scn.isScript),
@@ -3480,6 +3485,11 @@ export class AidDriver implements SchemanixDriver {
           this.invalidateCatalog("scenario");
           this.emitMutation("scenario", target.shortId, "context", "write", path);
           return;
+        case "advancedDescription":
+          await this.sdk.updateScenario({ shortId: target.shortId, advancedDescription: text }, signal);
+          this.invalidateScenario(target.shortId);
+          this.emitMutation("scenario", target.shortId, "context", "write", path);
+          return;
         case "prompt":
           await this.sdk.updateScenario({ shortId: target.shortId, prompt: text }, signal);
           this.invalidateScenario(target.shortId);
@@ -4349,7 +4359,11 @@ export class AidDriver implements SchemanixDriver {
     }
 
     const currentVis = scn.published ? (scn.unlisted ? "unlisted" : "public") : "private";
-    if (currentVis !== targetVisibility || Boolean(scn.isScript) !== resolvedAsScript) {
+    if (
+      targetVisibility === "unlisted" ||
+      currentVis !== targetVisibility ||
+      Boolean(scn.isScript) !== resolvedAsScript
+    ) {
       await this.sdk.scenarioVisibility(
         { shortId, visibility: targetVisibility, unpublish: false, asScript: resolvedAsScript },
         { signal, force: true }

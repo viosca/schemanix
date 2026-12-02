@@ -194,11 +194,12 @@
 `;
       var GET_SCENARIO_QUERY = `
   query GetScenarioDetails($shortId: String, $viewPublished: Boolean) {
-    scenario(shortId: $shortId) {
+    scenario(shortId: $shortId, viewPublished: $viewPublished) {
       id
       shortId
       title
       description
+      advancedDescription
       published
       unlisted
       isScript
@@ -415,6 +416,7 @@
         shortId
         title
         description
+        advancedDescription
         state(viewPublished: false) {
           prompt
           plotEssentials
@@ -14083,6 +14085,7 @@ WARNING: This link could potentially be dangerous`)) {
   var SCENARIO_SCALAR_FIELDS = /* @__PURE__ */ new Set([
     "title",
     "description",
+    "advancedDescription",
     "prompt",
     "plotEssentials",
     "authorsNote",
@@ -15353,6 +15356,7 @@ WARNING: This link could potentially be dangerous`)) {
       const scalarFiles = {
         title: scn.title ?? "",
         description: scn.description ?? "",
+        advancedDescription: scn.advancedDescription ?? "",
         prompt: state.prompt ?? "",
         plotEssentials: state.plotEssentials ?? "",
         authorsNote: state.authorsNote ?? "",
@@ -15389,6 +15393,7 @@ WARNING: This link could potentially be dangerous`)) {
           shortId: scn.shortId,
           title: scn.title ?? "",
           description: scn.description ?? "",
+          advancedDescription: scn.advancedDescription ?? "",
           published: Boolean(scn.published),
           unlisted: Boolean(scn.unlisted),
           isScript: Boolean(scn.isScript),
@@ -16689,6 +16694,11 @@ WARNING: This link could potentially be dangerous`)) {
             this.invalidateCatalog("scenario");
             this.emitMutation("scenario", target.shortId, "context", "write", path);
             return;
+          case "advancedDescription":
+            await this.sdk.updateScenario({ shortId: target.shortId, advancedDescription: text }, signal);
+            this.invalidateScenario(target.shortId);
+            this.emitMutation("scenario", target.shortId, "context", "write", path);
+            return;
           case "prompt":
             await this.sdk.updateScenario({ shortId: target.shortId, prompt: text }, signal);
             this.invalidateScenario(target.shortId);
@@ -17418,7 +17428,7 @@ WARNING: This link could potentially be dangerous`)) {
         throw VFSError.einval(path, `EINVAL: publishScenario failed: ${pubRes.message || "unknown error"}`);
       }
       const currentVis = scn.published ? scn.unlisted ? "unlisted" : "public" : "private";
-      if (currentVis !== targetVisibility || Boolean(scn.isScript) !== resolvedAsScript) {
+      if (targetVisibility === "unlisted" || currentVis !== targetVisibility || Boolean(scn.isScript) !== resolvedAsScript) {
         await this.sdk.scenarioVisibility(
           { shortId, visibility: targetVisibility, unpublish: false, asScript: resolvedAsScript },
           { signal, force: true }
