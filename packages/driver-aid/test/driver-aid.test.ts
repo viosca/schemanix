@@ -1389,6 +1389,16 @@ describe("@schemanix/driver-aid", () => {
     );
     expect(pubInfo.publishedVersion).toBe(3);
     expect(pubInfo.unlisted).toBe(true);
-    expect(calls.some((c) => c.operationName === "PublishScenario")).toBe(true);
+    const pubCall = calls.find((c) => c.operationName === "PublishScenario");
+    expect(pubCall?.variables.pub).toEqual({
+      updateTier: "SILENT",
+      title: "",
+      body: ""
+    });
+    const modKeys = calls
+      .filter((c) => c.operationName === "AiModerateScenario" || c.operationName === "ConfirmAiModeration")
+      .map((c) => (c.variables.input as Record<string, unknown>)?.key);
+    expect(modKeys.length).toBeGreaterThanOrEqual(3);
+    expect(new Set(modKeys).size).toBe(1);
   });
 });

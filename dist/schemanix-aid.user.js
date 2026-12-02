@@ -17389,7 +17389,7 @@ WARNING: This link could potentially be dangerous`)) {
           }
           try {
             const chk = await this.sdk.aiModerateScenario(
-              { shortId, key: generateUuidV4() },
+              { shortId, key: modKey },
               signal
             );
             if (!chk?.isProcessing && chk?.final_rating) {
@@ -17403,22 +17403,27 @@ WARNING: This link could potentially be dangerous`)) {
           await sleepWithAbort(this.moderationPollIntervalMs, signal);
         }
       }
+      const resolvedBody = body ?? "";
+      const resolvedTitle = title ?? (resolvedBody ? scn.title ?? "Untitled" : "");
       const pubRes = await this.sdk.publishScenario(
         shortId,
         {
           updateTier,
-          title: title ?? scn.title ?? "Untitled",
-          body: body ?? ""
+          title: resolvedTitle,
+          body: resolvedBody
         },
         { force: true, signal }
       );
       if (pubRes && pubRes.success === false) {
         throw VFSError.einval(path, `EINVAL: publishScenario failed: ${pubRes.message || "unknown error"}`);
       }
-      await this.sdk.scenarioVisibility(
-        { shortId, visibility: targetVisibility, unpublish: false, asScript: resolvedAsScript },
-        { signal, force: true }
-      );
+      const currentVis = scn.published ? scn.unlisted ? "unlisted" : "public" : "private";
+      if (currentVis !== targetVisibility || Boolean(scn.isScript) !== resolvedAsScript) {
+        await this.sdk.scenarioVisibility(
+          { shortId, visibility: targetVisibility, unpublish: false, asScript: resolvedAsScript },
+          { signal, force: true }
+        );
+      }
       if (targetVisibility === "unlisted") {
         this.invalidateScenario(shortId);
         const verify = await this.getScenario(shortId, false, signal);
