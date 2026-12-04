@@ -7,7 +7,7 @@
     "types": []
   },
   "references": [
-    { "path": "../core" }
+    { "path": "../../packages/core" }
   ],
   "include": ["src"]
 }

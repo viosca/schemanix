@@ -12,7 +12,7 @@ To maintain absolute portability, modularity, and runtime resilience across both
 * **Physical Enforcement (Monorepo Isolation)**:
   * ❌ *Forbidden in Core & Shell*: References to `adventure`, `storyCard`, `repo`, `issue`, `article`, or `Firebase`.
   * ✅ *Allowed in Core & Shell*: Inodes, paths, file descriptors, syscall interfaces, byte streams, POSIX error codes, shell IR nodes, and generic driver mount registries.
-  * 📦 *Domain Placement*: All domain-specific schema logic lives exclusively inside isolated workspace driver packages (e.g., `packages/driver-aid`, `packages/driver-github`), which depend on `@schemanix/core`—never the reverse.
+  * 📦 *Domain Placement*: All domain-specific schema logic lives exclusively inside isolated workspace driver packages under `drivers/` (e.g., `drivers/aid`, `drivers/mediawiki`, `drivers/arxiv`), which depend on `@schemanix/core`—never the reverse.
 
 ---
 

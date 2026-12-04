@@ -9,8 +9,8 @@
   "references": [
     { "path": "../core" },
     { "path": "../shell" },
-    { "path": "../driver-aid" },
-    { "path": "../driver-mediawiki" }
+    { "path": "../../drivers/aid" },
+    { "path": "../../drivers/mediawiki" }
   ],
   "include": ["src"]
 }

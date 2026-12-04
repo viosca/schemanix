@@ -9474,7 +9474,7 @@ WARNING: This link could potentially be dangerous`)) {
     return Boolean(modeTag && modeTag.trim().startsWith("j:"));
   }
 
-  // ../driver-mediawiki/dist/index.js
+  // ../../drivers/mediawiki/dist/index.js
   var MEDIAWIKI_DEFAULT_PRESET = "wikipedia";
   var MEDIAWIKI_SITE_PRESETS = {
     wikipedia: "https://en.wikipedia.org/w/api.php",

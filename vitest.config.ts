@@ -11,11 +11,11 @@ export default defineConfig({
       { find: "@schemanix/shell", replacement: path.join(rootDir, "packages/shell/src/index.ts") },
       {
         find: "@schemanix/driver-aid",
-        replacement: path.join(rootDir, "packages/driver-aid/src/index.ts")
+        replacement: path.join(rootDir, "drivers/aid/src/index.ts")
       },
       {
         find: "@schemanix/driver-mediawiki",
-        replacement: path.join(rootDir, "packages/driver-mediawiki/src/index.ts")
+        replacement: path.join(rootDir, "drivers/mediawiki/src/index.ts")
       },
       { find: "@schemanix/cli", replacement: path.join(rootDir, "packages/cli/src/index.ts") },
       { find: "@schemanix/mcp", replacement: path.join(rootDir, "packages/mcp/src/index.ts") },
@@ -31,6 +31,6 @@ export default defineConfig({
     ]
   },
   test: {
-    include: ["packages/*/test/**/*.test.ts"]
+    include: ["packages/*/test/**/*.test.ts", "drivers/*/test/**/*.test.ts"]
   }
 });

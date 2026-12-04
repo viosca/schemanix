@@ -7,19 +7,20 @@
 ## Governance & Prioritization
 
 All planned drivers follow two rules:
-1. **Strict Golden Rules Compliance ([`GOLDEN_RULES.md`](../GOLDEN_RULES.md)):** Zero Node-exclusive imports in the driver package (Rule 4 — portable across Node CLI, MCP, WebDAV, Workers, and Tampermonkey), polite `User-Agent` identification, LRU inode caching, `AbortSignal` support, and conservative token-bucket throttling matching each archive's API etiquette (Rule 6).
+1. **Strict Golden Rules Compliance ([`GOLDEN_RULES.md`](../GOLDEN_RULES.md)):** Schema drivers live cleanly in `drivers/<name>/` (Rule 1), avoid Node-exclusive imports (Rule 4 — portable across Node CLI, MCP, WebDAV, Workers, and Tampermonkey), send polite `User-Agent` headers, and enforce LRU inode caching, `AbortSignal` support, and conservative token-bucket throttling matching each archive's API etiquette (Rule 6).
 2. **Demand-Driven Implementation:** As a solo-maintained open-source project, implementation order is guided by community `👍` upvotes in **[GitHub Discussions → Ideas](https://github.com/viosca/schemanix/discussions/categories/ideas)** and issue sponsorships.
 
 ---
 
 ## Summary Comparison
 
-| Package | Target Source | Auth Required | Primary Token-Saving Mechanism | Key Workflows |
+| Package (`drivers/<name>`) | Target Source | Auth Required | Primary Token-Saving Mechanism | Key Workflows |
 | --- | --- | :---: | :--- | :--- |
 | **`@schemanix/driver-arxiv`** | **arXiv** (`export.arxiv.org`, `ar5iv`) | None *(read)* | Section-level VFS slicing instead of multi-megabyte PDFs | Paper outline, `grep` across Methods, `diff` v1 vs. v2 abstracts |
 | **`@schemanix/driver-archive`** | **Internet Archive** (`archive.org`) | None *(read)* | Lazy per-page OCR slices (`_hocr_pageindex`) instead of full book dumps | Targeted historical book/manual lookups, metadata & collection queries |
 | **`@schemanix/driver-wayback`** | **Wayback Machine** (`web.archive.org`) | None *(read)* | CDX digest deduplication + cleaned `text` vs. raw HTML | `diff -u` across historical website snapshots by timestamp |
 | **`@schemanix/driver-loc`** | **Library of Congress** (`loc.gov`) | None *(read)* | `?fo=json` bibliographic nodes + IIIF/per-page OCR text | Chronicling America newspaper search, structured citations, primary sources |
+| **`@schemanix/driver-public-media`** | **Public Radio & TV** (AAPB, IA TV News, PBS/NPR/PRX) | None *(catalog)* / Optional `AAPB_TOKEN` | Time-sliced transcript segments (`00m-05m`) instead of 60-minute audio/video or huge VTT dumps | Historical broadcast discovery, quote `grep`, station/series lookups |
 
 ---
 
@@ -151,6 +152,40 @@ json -t '.[].{id, title, date}' /search/chronicling-america/transcontinental+rai
 # Read OCR text for a single newspaper page and copy formatted citation into /local staging:
 cat /items/<locItemId>/pages/0001 | grep -i telegraph
 cp /items/<locItemId>/citation /local/research/sources/
+```
+
+---
+
+## 5. `@schemanix/driver-public-media` — Public Radio & Public Television Archives & Transcripts
+
+### Backend APIs & Etiquette
+* **American Archive of Public Broadcasting (AAPB — Library of Congress & GBH, `americanarchive.org`):** Public JSON / PBCore catalog & metadata search spanning historic US public radio and television broadcasts back to the 1940s, plus optional Transcripts Research Access (`AAPB_TOKEN`) for full time-aligned transcripts.
+* **Internet Archive TV News & Public Radio Collections (`archive.org`):** Time-indexed closed-caption (`SRT`/JSON) broadcast transcripts.
+* **Public Program & Transcript Feeds (PBS / NPR / PRX / APM / local stations):** Series/episode catalogs, chapter markers, and public episode transcripts retrieved without downloading 60-minute audio or video files.
+
+### Proposed Virtual Filesystem Layout (`drivers/public-media`)
+```text
+/
+├── programs/
+│   └── <series-slug>/
+│       └── episodes/
+│           └── <date-or-id>/        # j:ro PBCore/episode metadata (station, airDate, guests, duration, mediaType)
+│               ├── summary          # Episode synopsis, credits & broadcast date
+│               ├── transcript       # Full transcript when needed
+│               └── segments/        # Time-sliced 5-minute windows (00m-05m, 05m-10m, ...)
+├── stations/                        # Station callsigns (wgbh/, wnyc/, kqed/, ...)
+├── aapb/                            # Direct GUID resolution (cpb-aacip-...)
+└── search/                          # Program, topic & broadcast transcript queries
+```
+
+### Example Workflows
+```bash
+# Search public media episodes cleanly as a compact TOON table:
+json -t '.[].{id, series, airDate, station, duration}' /search/watergate+hearings
+
+# Grep across a 60-minute broadcast transcript and read only the matching 5-minute segment (~400 tokens vs. 15,000+):
+grep -in "architecture" /programs/fresh-air/episodes/2024-06-12/segments/*
+cat /programs/fresh-air/episodes/2024-06-12/segments/15m-20m
 ```
 
 ---

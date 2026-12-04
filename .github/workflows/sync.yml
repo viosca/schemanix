@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "packages/**"
+      - "drivers/**"
       - "submodules/**"
       - "package.json"
       - "package-lock.json"

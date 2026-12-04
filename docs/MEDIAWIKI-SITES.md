@@ -20,7 +20,7 @@ Schemanix's universal MediaWiki driver (**`@schemanix/driver-mediawiki`**) speak
 
 ## 1. Built-in Presets & Default Userscript `@match` Coverage
 
-### Built-in CLI / MCP Presets ([presets.ts](../packages/driver-mediawiki/src/presets.ts))
+### Built-in CLI / MCP Presets ([presets.ts](../drivers/mediawiki/src/presets.ts))
 
 | Preset (`--site <name>`) | Resolved `api.php` Endpoint |
 | :--- | :--- |

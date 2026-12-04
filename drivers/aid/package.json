@@ -1,7 +1,7 @@
 {
-  "name": "@schemanix/driver-mediawiki",
+  "name": "@schemanix/driver-aid",
   "version": "0.6.2",
-  "description": "Universal MediaWiki / Wikipedia + Wikibase schema driver for Schemanix",
+  "description": "AI Dungeon GraphQL schema driver and Story Card YAML serializer for Schemanix",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -23,7 +23,7 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/viosca/schemanix.git",
-    "directory": "packages/driver-mediawiki"
+    "directory": "drivers/aid"
   },
   "homepage": "https://github.com/viosca/schemanix#readme",
   "bugs": {
@@ -31,14 +31,19 @@
   },
   "keywords": [
     "schemanix",
-    "mediawiki",
-    "wikipedia",
-    "wikidata",
-    "wikibase",
+    "ai-dungeon",
+    "aidungeon",
+    "graphql",
+    "story-cards",
     "vfs"
   ],
   "dependencies": {
-    "@schemanix/core": "^0.6.2"
+    "@schemanix/core": "^0.6.2",
+    "aid-connector": "^0.2.0",
+    "js-yaml": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9"
   },
   "scripts": {
     "build": "tsup"

@@ -6,6 +6,7 @@
   "type": "module",
   "workspaces": [
     "packages/*",
+    "drivers/*",
     "submodules/*"
   ],
   "engines": {
@@ -16,7 +17,7 @@
     "typecheck": "tsc -b --force",
     "test": "vitest run",
     "bench:tokens": "node scripts/benchmark-tokens.mjs",
-    "clean": "node -e \"const fs=require('fs'); for (const p of ['core','shell','driver-aid','driver-mediawiki','cli','mcp','web','schemanix']) fs.rmSync('packages/'+p+'/dist',{recursive:true,force:true});\""
+    "clean": "node -e \"const fs=require('fs'); for (const root of ['packages','drivers']) { if (!fs.existsSync(root)) continue; for (const p of fs.readdirSync(root)) fs.rmSync(root+'/'+p+'/dist',{recursive:true,force:true}); }\""
   },
   "devDependencies": {
     "@types/node": "^22.13.0",

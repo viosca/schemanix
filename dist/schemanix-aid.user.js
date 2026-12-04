@@ -13942,7 +13942,7 @@ WARNING: This link could potentially be dangerous`)) {
     safeDump
   } = yaml;
 
-  // ../driver-aid/dist/index.js
+  // ../../drivers/aid/dist/index.js
   var import_sdk = __toESM(require_sdk(), 1);
   var import_sdk2 = __toESM(require_sdk(), 1);
   var import_sdk3 = __toESM(require_sdk(), 1);

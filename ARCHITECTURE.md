@@ -9,7 +9,7 @@ This document outlines the monorepo package structure, subsystem boundaries, VFS
 
 ## 1. Monorepo Package Topology
 
-Schemanix is organized as a 7-package TypeScript/ESM workspace monorepo so compiler boundaries prevent domain leakage into the kernel or shell:
+Schemanix is organized as an isolated TypeScript/ESM monorepo with OS/runtime workspaces under `packages/` and backend schema drivers under `drivers/` so compiler boundaries prevent domain leakage into the kernel or shell:
 
 ```
 schemanix/
@@ -19,11 +19,13 @@ schemanix/
 ├── packages/
 │   ├── core/                          # @schemanix/core — VFS Kernel, Inode Cache, Mounts, Rate Limiter, Transports
 │   ├── shell/                         # @schemanix/shell — Pluggable Shell IR, AST Adapters, picomatch, ungetopt, Builtins
-│   ├── driver-aid/                    # @schemanix/driver-aid — AI Dungeon GraphQL Schema Driver + js-yaml Serializer
-│   ├── driver-mediawiki/              # @schemanix/driver-mediawiki — Universal MediaWiki Action API + Wikibase Driver
 │   ├── cli/                           # @schemanix/cli — Node.js Terminal REPL, Driver Registry, WebDAV/rclone Mount, LocalFS
 │   ├── mcp/                           # @schemanix/mcp — MCP Stdio Server, Multi-Site Session Pool, snx:// Resources, Prompts
-│   └── web/                           # @schemanix/web — Xterm.js UI, Scoped Modal Host, Key-Trap, Site Bridges, Browser FSA
+│   ├── web/                           # @schemanix/web — Xterm.js UI, Scoped Modal Host, Key-Trap, Site Bridges, Browser FSA
+│   └── schemanix/                     # schemanix — Unscoped CLI + MCP convenience wrapper
+├── drivers/
+│   ├── aid/                           # @schemanix/driver-aid — AI Dungeon GraphQL Schema Driver + js-yaml Serializer
+│   └── mediawiki/                     # @schemanix/driver-mediawiki — Universal MediaWiki Action API + Wikibase Driver
 ├── GOLDEN_RULES.md
 ├── ARCHITECTURE.md
 ├── MANUAL-AID.md
