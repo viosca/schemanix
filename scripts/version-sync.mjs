@@ -1,0 +1,86 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const nextVersion = process.argv[2];
+
+if (!nextVersion || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(nextVersion)) {
+  console.error("Usage: node scripts/version-sync.mjs <semver>");
+  process.exit(1);
+}
+
+const packageDirs = [
+  ".",
+  "packages/core",
+  "packages/shell",
+  "packages/driver-aid",
+  "packages/driver-mediawiki",
+  "packages/cli",
+  "packages/mcp",
+  "packages/web",
+  "packages/schemanix"
+];
+
+const internalNames = new Set([
+  "@schemanix/core",
+  "@schemanix/shell",
+  "@schemanix/driver-aid",
+  "@schemanix/driver-mediawiki",
+  "@schemanix/cli",
+  "@schemanix/mcp",
+  "@schemanix/web",
+  "schemanix"
+]);
+
+for (const relDir of packageDirs) {
+  const pkgPath = path.join(rootDir, relDir, "package.json");
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+  pkg.version = nextVersion;
+  for (const field of ["dependencies", "peerDependencies", "devDependencies"]) {
+    if (!pkg[field]) continue;
+    for (const depName of Object.keys(pkg[field])) {
+      if (internalNames.has(depName)) {
+        pkg[field][depName] = `^${nextVersion}`;
+      }
+    }
+  }
+  fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+  console.log(`Updated ${relDir}/package.json -> ${nextVersion}`);
+}
+
+const constantUpdates = [
+  {
+    file: "packages/cli/src/index.ts",
+    pattern: /(export const CLI_VERSION = )"[^"]+";/,
+    replace: `$1"${nextVersion}";`
+  },
+  {
+    file: "packages/mcp/src/server.ts",
+    pattern: /(export const MCP_SERVER_VERSION = )"[^"]+";/,
+    replace: `$1"${nextVersion}";`
+  },
+  {
+    file: "packages/web/src/index.ts",
+    pattern: /(export const SCHEMANIX_WEB_VERSION = )"[^"]+";/,
+    replace: `$1"${nextVersion}";`
+  },
+  {
+    file: "packages/web/tsup.config.ts",
+    pattern: /(\/\/ @version\s+)[^\r\n]+/g,
+    replace: `$1${nextVersion}`
+  }
+];
+
+for (const entry of constantUpdates) {
+  const fullPath = path.join(rootDir, entry.file);
+  const before = fs.readFileSync(fullPath, "utf8");
+  const after = before.replace(entry.pattern, entry.replace);
+  if (after === before) {
+    console.warn(`No match updated in ${entry.file}`);
+  } else {
+    fs.writeFileSync(fullPath, after, "utf8");
+    console.log(`Updated version constant in ${entry.file} -> ${nextVersion}`);
+  }
+}

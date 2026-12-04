@@ -11,8 +11,34 @@
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/viosca/schemanix.git",
+    "directory": "packages/shell"
+  },
+  "homepage": "https://github.com/viosca/schemanix#readme",
+  "bugs": {
+    "url": "https://github.com/viosca/schemanix/issues"
+  },
+  "keywords": [
+    "schemanix",
+    "posix-shell",
+    "vfs",
+    "virtual-filesystem",
+    "unbash",
+    "ungetopt"
+  ],
   "dependencies": {
-    "@schemanix/core": "*",
+    "@schemanix/core": "^0.6.1",
     "js-yaml": "^4.1.0",
     "picomatch": "^4.0.7",
     "unbash": "^6.0.5",
@@ -25,5 +51,6 @@
   "scripts": {
     "build": "tsup"
   },
+  "author": "Randy Viosca",
   "license": "MIT"
 }

@@ -28,16 +28,7 @@
 
 ## 1. Connecting MCP Clients
 
-### Prerequisite (Local Git Checkout)
-If you are running directly from a local git checkout (`c:\git\schemanix`), install dependencies and build once so `packages/mcp/dist/bin.js` is compiled:
-
-```powershell
-cd c:\git\schemanix
-npm install
-npm run build
-```
-
-*(You can invoke the server via `node C:/git/schemanix/packages/mcp/dist/bin.js`, `schemanix-mcp`, `snx-mcp`, or `npx snx mcp`.)*
+*(You can run `@schemanix/mcp` via `npx -y @schemanix/mcp`, global `schemanix-mcp` / `snx-mcp`, or `npx -y schemanix mcp`.)*
 
 ### Claude Desktop / Antigravity / Cursor / Windsurf
 
@@ -47,8 +38,8 @@ Add `schemanix` to your client's MCP JSON configuration (`claude_desktop_config.
 {
   "mcpServers": {
     "schemanix": {
-      "command": "node",
-      "args": ["C:/git/schemanix/packages/mcp/dist/bin.js"]
+      "command": "npx",
+      "args": ["-y", "@schemanix/mcp"]
     }
   }
 }
@@ -60,16 +51,17 @@ Add `schemanix` to your client's MCP JSON configuration (`claude_desktop_config.
 {
   "mcpServers": {
     "schemanix-aid": {
-      "command": "node",
-      "args": ["C:/git/schemanix/packages/mcp/dist/bin.js"],
+      "command": "npx",
+      "args": ["-y", "@schemanix/mcp"],
       "env": {
         "AID_TOKEN": "your-firebase-token"
       }
     },
     "schemanix-wiki-ro": {
-      "command": "node",
+      "command": "npx",
       "args": [
-        "C:/git/schemanix/packages/mcp/dist/bin.js",
+        "-y",
+        "@schemanix/mcp",
         "--site", "wikipedia",
         "--lock-site",
         "--read-only"
@@ -86,8 +78,8 @@ Add `schemanix` to your client's MCP JSON configuration (`claude_desktop_config.
   "servers": {
     "schemanix": {
       "type": "stdio",
-      "command": "node",
-      "args": ["C:/git/schemanix/packages/mcp/dist/bin.js"]
+      "command": "npx",
+      "args": ["-y", "@schemanix/mcp"]
     }
   }
 }
@@ -96,7 +88,17 @@ Add `schemanix` to your client's MCP JSON configuration (`claude_desktop_config.
 ### Claude Code CLI
 
 ```bash
-claude mcp add schemanix -- node C:/git/schemanix/packages/mcp/dist/bin.js
+claude mcp add schemanix -- npx -y @schemanix/mcp
+```
+
+### Running from a Local Git Checkout
+
+If you are developing directly against a local git checkout (`c:\git\schemanix`), install dependencies and build once so `packages/mcp/dist/bin.js` is compiled, then point `"command"` to `node` and `"args"` to `["C:/git/schemanix/packages/mcp/dist/bin.js"]`:
+
+```powershell
+cd c:\git\schemanix
+npm install
+npm run build
 ```
 
 ---

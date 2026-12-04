@@ -19,17 +19,44 @@
       "import": "./dist/mediawiki-bridge.js"
     }
   },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/viosca/schemanix.git",
+    "directory": "packages/web"
+  },
+  "homepage": "https://github.com/viosca/schemanix#readme",
+  "bugs": {
+    "url": "https://github.com/viosca/schemanix/issues"
+  },
+  "keywords": [
+    "schemanix",
+    "xtermjs",
+    "userscript",
+    "tampermonkey",
+    "browser-terminal",
+    "vfs",
+    "posix-shell"
+  ],
   "dependencies": {
-    "@schemanix/core": "*",
-    "@schemanix/shell": "*",
+    "@schemanix/core": "^0.6.1",
+    "@schemanix/shell": "^0.6.1",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-web-links": "^0.11.0",
     "@xterm/xterm": "^5.5.0"
   },
   "peerDependencies": {
-    "@schemanix/driver-aid": "*",
-    "@schemanix/driver-mediawiki": "*",
-    "aid-connector": "*"
+    "@schemanix/driver-aid": "^0.6.1",
+    "@schemanix/driver-mediawiki": "^0.6.1",
+    "aid-connector": "^0.2.0"
   },
   "peerDependenciesMeta": {
     "@schemanix/driver-aid": {
@@ -43,12 +70,13 @@
     }
   },
   "devDependencies": {
-    "@schemanix/driver-aid": "*",
-    "@schemanix/driver-mediawiki": "*",
-    "aid-connector": "*"
+    "@schemanix/driver-aid": "^0.6.1",
+    "@schemanix/driver-mediawiki": "^0.6.1",
+    "aid-connector": "^0.2.0"
   },
   "scripts": {
     "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsup && node -e \"const fs=require('fs');fs.mkdirSync('../../dist',{recursive:true});fs.copyFileSync('dist/schemanix-aid.user.js','../../dist/schemanix-aid.user.js');fs.copyFileSync('dist/schemanix-mediawiki.user.js','../../dist/schemanix-mediawiki.user.js')\""
   },
+  "author": "Randy Viosca",
   "license": "MIT"
 }

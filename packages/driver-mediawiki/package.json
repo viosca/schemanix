@@ -11,11 +11,38 @@
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/viosca/schemanix.git",
+    "directory": "packages/driver-mediawiki"
+  },
+  "homepage": "https://github.com/viosca/schemanix#readme",
+  "bugs": {
+    "url": "https://github.com/viosca/schemanix/issues"
+  },
+  "keywords": [
+    "schemanix",
+    "mediawiki",
+    "wikipedia",
+    "wikidata",
+    "wikibase",
+    "vfs"
+  ],
   "dependencies": {
-    "@schemanix/core": "*"
+    "@schemanix/core": "^0.6.1"
   },
   "scripts": {
     "build": "tsup"
   },
+  "author": "Randy Viosca",
   "license": "MIT"
 }

@@ -22,6 +22,34 @@
 
 ---
 
+## ⚡ Quick Install (CLI & MCP)
+
+Run Schemanix immediately with Node.js 20+ (zero auth needed for Wikipedia, Wikidata & MediaWiki):
+
+```bash
+# Launch interactive POSIX shell or run a one-shot query:
+npx -y schemanix --site wikipedia
+npx -y schemanix --site wikipedia -c "cat '/pages/Alan Turing/summary'"
+
+# Or install globally (`snx`, `schemanix`, `snx-mcp`, `schemanix-mcp`):
+npm install -g schemanix
+```
+
+Add `@schemanix/mcp` to Claude Desktop, Antigravity, Cursor, VS Code Copilot, Windsurf, or Claude Code (see [MANUAL-MCP.md](MANUAL-MCP.md)):
+
+```json
+{
+  "mcpServers": {
+    "schemanix": {
+      "command": "npx",
+      "args": ["-y", "@schemanix/mcp"]
+    }
+  }
+}
+```
+
+---
+
 ## 🌟 What is Schemanix?
 
 **Schemanix** is a portable virtual operating system layer and POSIX-compliant shell that mounts structured remote backends (GraphQL schemas, REST APIs, and object graphs) as a navigable hierarchical JSON-tree filesystem.

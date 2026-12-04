@@ -1,5 +1,6 @@
 {
   "name": "@schemanix/mcp",
+  "mcpName": "io.github.viosca/schemanix",
   "version": "0.6.1",
   "description": "Model Context Protocol (MCP) server for Schemanix POSIX & JSON-tree VFS",
   "type": "module",
@@ -15,17 +16,49 @@
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/viosca/schemanix.git",
+    "directory": "packages/mcp"
+  },
+  "homepage": "https://github.com/viosca/schemanix#readme",
+  "bugs": {
+    "url": "https://github.com/viosca/schemanix/issues"
+  },
+  "keywords": [
+    "schemanix",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "ai-agents",
+    "vfs",
+    "posix-shell",
+    "wikipedia",
+    "wikidata",
+    "mediawiki",
+    "ai-dungeon"
+  ],
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@schemanix/cli": "*",
-    "@schemanix/core": "*",
-    "@schemanix/driver-aid": "*",
-    "@schemanix/driver-mediawiki": "*",
-    "@schemanix/shell": "*",
+    "@schemanix/cli": "^0.6.1",
+    "@schemanix/core": "^0.6.1",
+    "@schemanix/driver-aid": "^0.6.1",
+    "@schemanix/driver-mediawiki": "^0.6.1",
+    "@schemanix/shell": "^0.6.1",
     "zod": "^3.25.0"
   },
   "scripts": {
     "build": "tsup"
   },
+  "author": "Randy Viosca",
   "license": "MIT"
 }

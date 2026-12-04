@@ -11,9 +11,35 @@
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/viosca/schemanix.git",
+    "directory": "packages/driver-aid"
+  },
+  "homepage": "https://github.com/viosca/schemanix#readme",
+  "bugs": {
+    "url": "https://github.com/viosca/schemanix/issues"
+  },
+  "keywords": [
+    "schemanix",
+    "ai-dungeon",
+    "aidungeon",
+    "graphql",
+    "story-cards",
+    "vfs"
+  ],
   "dependencies": {
-    "@schemanix/core": "*",
-    "aid-connector": "*",
+    "@schemanix/core": "^0.6.1",
+    "aid-connector": "^0.2.0",
     "js-yaml": "^4.1.0"
   },
   "devDependencies": {
@@ -22,5 +48,6 @@
   "scripts": {
     "build": "tsup"
   },
+  "author": "Randy Viosca",
   "license": "MIT"
 }

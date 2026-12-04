@@ -15,15 +15,46 @@
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/viosca/schemanix.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/viosca/schemanix#readme",
+  "bugs": {
+    "url": "https://github.com/viosca/schemanix/issues"
+  },
+  "keywords": [
+    "schemanix",
+    "cli",
+    "posix-shell",
+    "vfs",
+    "virtual-filesystem",
+    "webdav",
+    "ai-dungeon",
+    "mediawiki",
+    "wikipedia",
+    "wikidata"
+  ],
   "dependencies": {
-    "@schemanix/core": "*",
-    "@schemanix/driver-aid": "*",
-    "@schemanix/driver-mediawiki": "*",
-    "@schemanix/shell": "*",
-    "aid-connector": "*"
+    "@schemanix/core": "^0.6.1",
+    "@schemanix/driver-aid": "^0.6.1",
+    "@schemanix/driver-mediawiki": "^0.6.1",
+    "@schemanix/shell": "^0.6.1",
+    "aid-connector": "^0.2.0"
   },
   "scripts": {
     "build": "tsup"
   },
+  "author": "Randy Viosca",
   "license": "MIT"
 }

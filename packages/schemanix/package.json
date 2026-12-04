@@ -1,0 +1,70 @@
+{
+  "name": "schemanix",
+  "version": "0.6.1",
+  "description": "Schema-Native Virtual Operating System, POSIX Shell, CLI, and MCP Server over Graph & REST APIs",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "schemanix": "./dist/bin.js",
+    "snx": "./dist/bin.js",
+    "schemanix-mcp": "./dist/mcp-bin.js",
+    "snx-mcp": "./dist/mcp-bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "import": "./dist/mcp.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/viosca/schemanix.git",
+    "directory": "packages/schemanix"
+  },
+  "homepage": "https://github.com/viosca/schemanix#readme",
+  "bugs": {
+    "url": "https://github.com/viosca/schemanix/issues"
+  },
+  "keywords": [
+    "schemanix",
+    "cli",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "posix-shell",
+    "vfs",
+    "virtual-filesystem",
+    "webdav",
+    "wikipedia",
+    "wikidata",
+    "mediawiki",
+    "ai-dungeon"
+  ],
+  "dependencies": {
+    "@schemanix/cli": "^0.6.1",
+    "@schemanix/core": "^0.6.1",
+    "@schemanix/driver-aid": "^0.6.1",
+    "@schemanix/driver-mediawiki": "^0.6.1",
+    "@schemanix/mcp": "^0.6.1",
+    "@schemanix/shell": "^0.6.1"
+  },
+  "scripts": {
+    "build": "tsup"
+  },
+  "author": "Randy Viosca",
+  "license": "MIT"
+}
