@@ -1,0 +1,25 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.viosca/schemanix",
+  "title": "Schemanix Virtual Filesystem & POSIX Shell",
+  "description": "Token-compact POSIX & JSON-tree VFS over Wikipedia, Wikidata, MediaWiki, and AI Dungeon.",
+  "repository": {
+    "url": "https://github.com/viosca/schemanix",
+    "source": "github",
+    "subfolder": "packages/mcp"
+  },
+  "websiteUrl": "https://github.com/viosca/schemanix#readme",
+  "version": "0.6.2",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@schemanix/mcp",
+      "version": "0.6.2",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

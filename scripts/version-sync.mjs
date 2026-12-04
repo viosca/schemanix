@@ -109,3 +109,18 @@ for (const entry of constantUpdates) {
     console.log(`Updated version constant in ${entry.file} -> ${nextVersion}`);
   }
 }
+
+const serverJsonPath = path.join(rootDir, "server.json");
+if (fs.existsSync(serverJsonPath)) {
+  const serverManifest = JSON.parse(fs.readFileSync(serverJsonPath, "utf8"));
+  serverManifest.version = nextVersion;
+  if (Array.isArray(serverManifest.packages)) {
+    for (const pkgEntry of serverManifest.packages) {
+      if (pkgEntry && typeof pkgEntry === "object" && "version" in pkgEntry) {
+        pkgEntry.version = nextVersion;
+      }
+    }
+  }
+  fs.writeFileSync(serverJsonPath, JSON.stringify(serverManifest, null, 2) + "\n", "utf8");
+  console.log(`Updated server.json -> ${nextVersion}`);
+}
