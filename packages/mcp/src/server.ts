@@ -94,7 +94,7 @@ export function buildServerInstructions(
     "Token-efficient reads: prefer `ls -l`, `toon <path>` or `json -t '<query>' <path>` for compact tables, `gron -b <path> | grep <pat>` for path-preserving search, `head`/`tail`, or `sections/`.",
     "Default unpiped view: `SNX_FORMAT` (`json|yaml|toon|gron`; inspect via `printenv SNX_FORMAT`, persist via `export -s SNX_FORMAT=toon`, override per call with `-j`/`-y`/`-t`). Pipes/redirects stay canonical JSON.",
     "Safe mutations: use `json -i -s .key=val <path>`, `patch`, or `snx_exec.stdin` for multi-line writes; stage cross-site transfers in `/local`.",
-    "Discovery: call `snx_sites` for live session state/scopes, or run `man <topic>` / `<cmd> --help` inside `snx_exec`."
+    "Discovery & feedback: call `snx_sites` for live session state/scopes, run `man <topic>` / `<cmd> --help` in `snx_exec`, or run `feedback -h` to draft a deduplicated UX/token-saving suggestion for human review."
   ];
 
   return lines.join("\n");

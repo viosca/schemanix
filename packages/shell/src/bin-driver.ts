@@ -503,6 +503,31 @@ export const COMMAND_SPECS: Record<string, CommandManualSpec> = {
     name: "mount-local",
     summary: "attach a host folder at /local via browser picker (web)",
     synopsis: "mount-local"
+  },
+  feedback: {
+    name: "feedback",
+    summary: "draft a deduplicated improvement proposal for human review (checks local equivalents first)",
+    synopsis: [
+      "feedback -t <flag|command|driver|perf|ergonomics> -s <summary> [-c <cmd>] [-b <details>] [-a <area>]",
+      "feedback [-n | --dry-run] [-j | --json]"
+    ],
+    options: [
+      { flags: "-t, --type <kind>", description: "category: flag | command | driver | perf | ergonomics" },
+      { flags: "-s, --summary <text>", description: "concise summary (>= 8 characters)" },
+      { flags: "-c, --cmd <command>", description: "attempted command (defaults to last failed command)" },
+      { flags: "-b, --body <text>", description: "rationale or estimated token/turn savings (also reads stdin)" },
+      { flags: "-a, --area <scope>", description: "area or driver id (auto-inferred when omitted)" },
+      { flags: "-n, --dry-run", description: "do not write /local/feedback/<hash>.md" },
+      { flags: "-j, --json", description: "emit structured JSON output" }
+    ],
+    notes: [
+      "Resolves common external CLI requests (e.g. jq, yq, awk, curl, rg, vim) locally before generating any link.",
+      "Never sends network telemetry or auto-posts; redacts tokens/emails and emits search-first GitHub Discussions links with a sig: deduplication fingerprint."
+    ],
+    examples: [
+      "feedback -t flag -c \"stat -c %s /local/data.json\" -s \"Support stat -c format strings\"",
+      "feedback -t ergonomics -s \"Compact diff -q output for scripts\" -b \"Reduces repeated stdout parsing\""
+    ]
   }
 };
 

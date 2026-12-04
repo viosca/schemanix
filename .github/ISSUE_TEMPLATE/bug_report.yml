@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a reproducible crash, wrong exit code, or regression (for feature ideas, use Discussions -> Ideas).
+title: "[Bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Maintainer Note:** Schemanix is maintained by one retired engineer with zero automated triage bots burning AI credits. Please reserve Issues strictly for reproducible bugs—feature suggestions and AI agent ideas belong in **[GitHub Discussions → Ideas](https://github.com/viosca/schemanix/discussions/categories/ideas)** where community `👍` upvotes set priority.
+  - type: dropdown
+    id: package
+    attributes:
+      label: Package / Surface
+      options:
+        - schemanix / @schemanix/cli (snx)
+        - "@schemanix/mcp (MCP Server)"
+        - "@schemanix/shell"
+        - "@schemanix/core"
+        - "@schemanix/driver-mediawiki"
+        - "@schemanix/driver-aid"
+        - "@schemanix/web (Tampermonkey Userscript)"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: "e.g. 0.6.1"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Exact Command / Minimal Reproduction
+      description: Paste the exact command and redact any tokens or secrets before submitting.
+      placeholder: |
+        snx --site wikipedia -c "cat '/pages/Alan Turing/summary'"
+    validations:
+      required: true
+  - type: textarea
+    id: actual_vs_expected
+    attributes:
+      label: Expected vs. Actual Behavior (include exit code & stderr)
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I checked `man <command>` / `help` and searched open Issues & Discussions first.
+          required: true
+        - label: I removed any auth tokens, cookies, or personal emails from the logs above.
+          required: true

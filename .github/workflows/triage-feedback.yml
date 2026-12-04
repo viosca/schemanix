@@ -1,0 +1,125 @@
+name: Zero-Token Feedback Deduplication & Hygiene
+
+on:
+  issues:
+    types: [opened]
+  discussion:
+    types: [created]
+
+permissions:
+  issues: write
+  discussions: write
+
+jobs:
+  deduplicate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deduplicate and tag structured agent feedback
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const sigRegex = /sig:[a-z0-9_-]+\/[a-z0-9_.-]+#[0-9a-f]{8}/i;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            if (context.eventName === "issues") {
+              const issue = context.payload.issue;
+              const body = issue.body || "";
+              const match = body.match(sigRegex);
+              if (!match) return;
+
+              const sig = match[0].toLowerCase();
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: issue.number,
+                labels: ["agent-feedback"]
+              });
+
+              const search = await github.rest.search.issuesAndPullRequests({
+                q: `repo:${owner}/${repo} is:issue is:open "${sig}"`,
+                sort: "created",
+                order: "asc",
+                per_page: 10
+              });
+
+              const original = search.data.items.find((item) => item.number !== issue.number);
+              if (original) {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  body:
+                    `Duplicate fingerprint \`${sig}\` detected — an earlier thread is already open at #${original.number}.\n\n` +
+                    `Please add a **👍 reaction** on #${original.number} so community demand stays consolidated in one place. Closing this duplicate automatically (0 maintainer triage needed).`
+                });
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  labels: ["duplicate"]
+                });
+                await github.rest.issues.update({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  state: "closed",
+                  state_reason: "not_planned"
+                });
+                return;
+              }
+
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issue.number,
+                body:
+                  `Logged structured feedback (\`${sig}\`). Note: Schemanix is maintained solo—non-bug ideas are best posted in ` +
+                  `[Discussions → Ideas](https://github.com/${owner}/${repo}/discussions/categories/ideas) so \`👍\` upvotes sort demand, ` +
+                  `and un-upvoted \`agent-feedback\` issues auto-park after 45 days.`
+              });
+              return;
+            }
+
+            if (context.eventName === "discussion") {
+              const disc = context.payload.discussion;
+              const body = disc.body || "";
+              const match = body.match(sigRegex);
+              if (!match) return;
+
+              const sig = match[0].toLowerCase();
+              const res = await github.graphql(
+                `query($q: String!) {
+                  search(query: $q, type: DISCUSSION, first: 10) {
+                    nodes {
+                      ... on Discussion {
+                        number
+                        url
+                        title
+                        closed
+                      }
+                    }
+                  }
+                }`,
+                { q: `repo:${owner}/${repo} "${sig}"` }
+              );
+
+              const existing = (res.search?.nodes || []).find(
+                (d) => d && !d.closed && d.number !== disc.number
+              );
+              if (existing) {
+                await github.graphql(
+                  `mutation($discussionId: ID!, $body: String!) {
+                    addDiscussionComment(input: { discussionId: $discussionId, body: $body }) {
+                      comment { id }
+                    }
+                  }`,
+                  {
+                    discussionId: disc.node_id,
+                    body:
+                      `Note: Fingerprint \`${sig}\` already appears in #${existing.number} (${existing.url}). ` +
+                      `Consider adding a **👍 upvote** there so demand is tracked in one thread.`
+                  }
+                );
+              }
+            }

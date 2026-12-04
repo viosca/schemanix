@@ -146,7 +146,7 @@ Conventional API-backed MCP servers trigger **two compounding token drains**: (1
 | Surface | Tool Count | Schema + Instructions (UTF-8) | Est. Input Tokens (`bytes/4`) | Over a 10-Turn Session |
 | --- | ---: | ---: | ---: | ---: |
 | Conventional multi-endpoint REST/GraphQL MCP *(illustrative 50 tools @ ~1–1.4 KB each)* | ~50 tools | ~50–70 KB | ~12,500–17,500 / turn | ~125,000–175,000 |
-| **`@schemanix/mcp` v0.6.1** *(measured live via `tools/list` + `InitializeResult`)* | **2 tools** | **3,614 B** (`2,472 B` tools + `1,142 B` instructions) | **~904 / turn** (**−93% to −95%**) | **~9,040** |
+| **`@schemanix/mcp` v0.6.1** *(measured live via `tools/list` + `InitializeResult`)* | **2 tools** | **3,708 B** (`2,472 B` tools + `1,236 B` instructions) | **~927 / turn** (**−93% to −95%**) | **~9,270** |
 
 ### Live Payload & Serialization Reductions
 

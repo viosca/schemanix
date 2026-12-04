@@ -2184,4 +2184,70 @@ describe("@schemanix/shell", () => {
     expect((await s2.execute("printenv SNX_FORMAT")).stdout.trim()).toBe("toon");
     expect((await s2.execute("cat /local/data.json")).stdout).toContain("records[2]{id,name}:");
   });
+
+  it("provides /bin/feedback bouncer (RTFM intercept, Golden Rule gate, redaction, and Discussions links)", async () => {
+    const session = createTestSession();
+    const local = new MemoryHostDriver();
+    session.vfs.mount("/local", local);
+
+    // 1. Unknown-command hint fires for known external CLI tools, while arbitrary unknowns stay plain
+    const jqFail = await session.execute("jq .title /local/data.json");
+    expect(jqFail.exitCode).toBe(127);
+    expect(jqFail.stderr).toContain("Use `json`");
+
+    const plainUnknown = await session.execute("nonexistent_cmd_xyz");
+    expect(plainUnknown.exitCode).toBe(127);
+    expect(plainUnknown.stderr).toBe("nonexistent_cmd_xyz: command not found\n");
+
+    // 2. RTFM local resolution catches built-in equivalents without emitting a GitHub URL
+    const rtfm = await session.execute(
+      `feedback -c "jq .title /local/data.json" -s "Need jq support"`
+    );
+    expect(rtfm.exitCode).toBe(0);
+    expect(rtfm.stdout).toContain("[status: resolved-locally]");
+    expect(rtfm.stdout).not.toContain("https://github.com/");
+
+    // 3. Golden Rules gate declines out-of-scope suggestions
+    const blocked = await session.execute(
+      `feedback -c "ls /" -s "Allow bypassing rate limits for batch jobs"`
+    );
+    expect(blocked.exitCode).toBe(2);
+    expect(blocked.stderr).toContain("GOLDEN_RULES.md");
+
+    // 4. Concrete evidence gate rejects vague suggestions with no prior failure or -c
+    const freshSession = createTestSession();
+    const vague = await freshSession.execute(`feedback -s "Make everything better"`);
+    expect(vague.exitCode).toBe(2);
+    expect(vague.stderr).toContain("concrete evidence required");
+
+    // 5. Failed command in session is captured automatically, redacted, saved to /local/feedback, and links to Discussions
+    const badStat = await session.execute("stat --format=%s /local/file.txt");
+    expect(badStat.exitCode).toBe(1);
+
+    const drafted = await session.execute(
+      `feedback -t flag -s "Support stat -c / --format format strings" -b "Using Bearer secretToken123456 with AID_TOKEN=my_secret_val for randy@example.com saves extra cat calls"`
+    );
+    expect(drafted.exitCode).toBe(0);
+    expect(drafted.stdout).toContain("[status: drafted] sig:shell/stat#");
+    expect(drafted.stdout).toContain("https://github.com/viosca/schemanix/discussions?discussions_q=");
+    expect(drafted.stdout).toContain("https://github.com/viosca/schemanix/discussions/new?category=ideas&");
+    expect(drafted.stdout).toContain("Bearer [REDACTED]");
+    expect(drafted.stdout).toContain("AID_TOKEN=[REDACTED]");
+    expect(drafted.stdout).toContain("[REDACTED_EMAIL]");
+    expect(drafted.stdout).not.toContain("secretToken123456");
+    expect(drafted.stdout).not.toContain("my_secret_val");
+    expect(drafted.stdout).not.toContain("randy@example.com");
+
+    const draftFiles = await local.readdir("/feedback");
+    expect(draftFiles).toHaveLength(1);
+    const savedText = String(await local.readFile(`/feedback/${draftFiles[0].name}`, "utf-8"));
+    expect(savedText).toContain("Observed exit: `1`");
+    expect(savedText).toContain("sig:shell/stat#");
+
+    // 6. man feedback contains zero platform domain leakage
+    const manFb = await session.execute("man feedback");
+    expect(manFb.exitCode).toBe(0);
+    expect(manFb.stdout.toLowerCase()).not.toContain("adventure");
+    expect(manFb.stdout.toLowerCase()).not.toContain("wikipedia");
+  });
 });

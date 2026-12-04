@@ -13,6 +13,7 @@ import {
   getCommandSpec,
   type CommandManualSpec
 } from "./bin-driver.js";
+import { getUnknownCommandHint } from "./feedback-tools.js";
 import { createDefaultBuiltins } from "./builtins.js";
 import { convertJsonYaml } from "./utils.js";
 import {
@@ -117,6 +118,14 @@ export interface TabCompletionResult {
   token: string;
 }
 
+export interface LastFailedCommandRecord {
+  commandLine: string;
+  commandName: string;
+  exitCode: number;
+  stderr: string;
+  cwd: string;
+}
+
 export type ResolvedCommandTarget =
   | { kind: "builtin"; commandName: string; path: string }
   | { kind: "script"; path: string };
@@ -161,6 +170,7 @@ export class ShellSession {
 
   cwd: string;
   lastExitCode = 0;
+  lastFailure: LastFailedCommandRecord | null = null;
 
   constructor(options: ShellSessionOptions) {
     this.vfs = options.vfs;
@@ -658,6 +668,16 @@ export class ShellSession {
           options.onStderr?.(t);
         }
       });
+      if (exitCode !== 0 && targetName !== "feedback") {
+        this.lastFailure = {
+          commandLine: combinedArgs.length > 0 ? `${targetName} ${combinedArgs.join(" ")}` : targetName,
+          commandName: targetName,
+          exitCode,
+          stderr: stderr.slice(0, 240),
+          cwd: this.cwd
+        };
+      }
+
       return { exitCode, stdout, stderr };
     } catch (err) {
       if (options.signal?.aborted) {
@@ -857,7 +877,18 @@ export class ShellSession {
         : null);
     if (!resolvedTarget) {
       restoreCommandEnv();
-      const msg = `${effectiveCmdName || cmd.name}: command not found\n`;
+      const nameForMsg = effectiveCmdName || cmd.name;
+      const hint = getUnknownCommandHint(nameForMsg);
+      const msg = hint
+        ? `${nameForMsg}: command not found (tip: ${hint})\n`
+        : `${nameForMsg}: command not found\n`;
+      this.lastFailure = {
+        commandLine: cmd.args.length > 0 ? `${nameForMsg} ${cmd.args.join(" ")}` : nameForMsg,
+        commandName: nameForMsg,
+        exitCode: 127,
+        stderr: msg.slice(0, 240),
+        cwd: this.cwd
+      };
       onStderr?.(msg);
       return { exitCode: 127, stdout: "", stderr: `${stderr}${msg}` };
     }
@@ -945,6 +976,17 @@ export class ShellSession {
           }
         }
         stdout = "";
+      }
+
+      if (exitCode !== 0 && effectiveCmdName !== "feedback") {
+        this.lastFailure = {
+          commandLine:
+            expandedArgs.length > 0 ? `${effectiveCmdName} ${expandedArgs.join(" ")}` : effectiveCmdName,
+          commandName: effectiveCmdName,
+          exitCode,
+          stderr: stderr.slice(0, 240),
+          cwd: this.cwd
+        };
       }
 
       return { exitCode, stdout, stderr };

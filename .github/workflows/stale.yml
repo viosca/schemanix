@@ -1,0 +1,29 @@
+name: Park Unvoted Agent Feedback
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/stale@v9
+        with:
+          only-issue-labels: "agent-feedback"
+          exempt-issue-labels: "roadmap,sponsored"
+          days-before-issue-stale: 45
+          days-before-issue-close: 14
+          stale-issue-label: "stale"
+          close-issue-reason: "not_planned"
+          stale-issue-message: >
+            Parked automatically after 45 days without activity. Schemanix is maintained solo
+            by a retired engineer, so items are prioritized by community `👍` upvotes and sponsorships
+            (or move feature ideas to GitHub Discussions → Ideas).
+          close-issue-message: >
+            Closing due to low demand/inactivity to keep the tracker manageable. Feel free to
+            upvote or reopen in GitHub Discussions → Ideas if multiple users need this.

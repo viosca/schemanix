@@ -20,6 +20,7 @@ import {
   type CommandManualSpec
 } from "./bin-driver.js";
 import { matchGlob, parsePosixFlags, shellQuoteName } from "./index.js";
+import { createFeedbackHandler } from "./feedback-tools.js";
 import {
   createGronHandler,
   createJsonHandler,
@@ -3236,11 +3237,14 @@ async function executeCopyCommand(
       "",
       "Edit, Aliases & Archives:",
       "  touch / mkdir [-p] / rmdir / ln -s / cp [-rR] / scp [-rR] / mv / rm [-fi] / edit [-y] / nano [-y]",
+      "  feedback [-t -s -c]      Draft a deduplicated improvement idea (RTFM-checked locally)",
       "  alias / unalias / source / export / import / echo / env / history / clear / help"
     ];
     ctx.writeOut(lines.join("\n") + "\n");
     return 0;
   });
+
+  map.set("feedback", createFeedbackHandler());
 
   const runResolverOperands = async (
     cmdName: string,

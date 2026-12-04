@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Feature Ideas & Agent Suggestions (Search & 👍 Upvote First)
+    url: https://github.com/viosca/schemanix/discussions/categories/ideas
+    about: Propose enhancements, new flags, or drivers here (or run `feedback -h` inside Schemanix). Please search and 👍 upvote existing threads instead of opening duplicates.
+  - name: Questions & Usage Help
+    url: https://github.com/viosca/schemanix/discussions/categories/q-a
+    about: Ask usage questions or check `man <command>` before filing a bug report.

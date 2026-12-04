@@ -25464,6 +25464,31 @@ WARNING: This link could potentially be dangerous`)) {
       name: "mount-local",
       summary: "attach a host folder at /local via browser picker (web)",
       synopsis: "mount-local"
+    },
+    feedback: {
+      name: "feedback",
+      summary: "draft a deduplicated improvement proposal for human review (checks local equivalents first)",
+      synopsis: [
+        "feedback -t <flag|command|driver|perf|ergonomics> -s <summary> [-c <cmd>] [-b <details>] [-a <area>]",
+        "feedback [-n | --dry-run] [-j | --json]"
+      ],
+      options: [
+        { flags: "-t, --type <kind>", description: "category: flag | command | driver | perf | ergonomics" },
+        { flags: "-s, --summary <text>", description: "concise summary (>= 8 characters)" },
+        { flags: "-c, --cmd <command>", description: "attempted command (defaults to last failed command)" },
+        { flags: "-b, --body <text>", description: "rationale or estimated token/turn savings (also reads stdin)" },
+        { flags: "-a, --area <scope>", description: "area or driver id (auto-inferred when omitted)" },
+        { flags: "-n, --dry-run", description: "do not write /local/feedback/<hash>.md" },
+        { flags: "-j, --json", description: "emit structured JSON output" }
+      ],
+      notes: [
+        "Resolves common external CLI requests (e.g. jq, yq, awk, curl, rg, vim) locally before generating any link.",
+        "Never sends network telemetry or auto-posts; redacts tokens/emails and emits search-first GitHub Discussions links with a sig: deduplication fingerprint."
+      ],
+      examples: [
+        'feedback -t flag -c "stat -c %s /local/data.json" -s "Support stat -c format strings"',
+        'feedback -t ergonomics -s "Compact diff -q output for scripts" -b "Reduces repeated stdout parsing"'
+      ]
     }
   };
   function getCommandSpec(cmdName, registeredNames) {
@@ -28588,6 +28613,242 @@ WARNING: This link could potentially be dangerous`)) {
       return 130;
     };
   }
+  var KNOWN_COMMAND_EQUIVALENTS = {
+    jq: "Use `json` (`json '.path' <file>`, `json -t` for TOON, or `gron <file> | grep <pat>`). Run `man json`.",
+    yq: "Use `yaml` or `cat -y <file>` / `json -y '<query>' <file>`. Run `man yaml`.",
+    awk: "Use `json '<query>'`, `gron -b <file> | grep <pat>`, or `sed`. Run `man gron`.",
+    cut: "Use `json '<query>'`, `gron`, or `sed`. Run `man json`.",
+    curl: "Schemanix mounts remote schemas directly as VFS paths (`ls /`, `cat <path>`); run `help` to inspect mounts.",
+    wget: "Schemanix mounts remote schemas directly as VFS paths (`ls /`, `cat <path>`); run `help` to inspect mounts.",
+    rg: "Use `grep -rn <pattern> [path]` or `find <path> -name '<glob>'`. Run `man grep`.",
+    ripgrep: "Use `grep -rn <pattern> [path]` or `find <path> -name '<glob>'`. Run `man grep`.",
+    ag: "Use `grep -rn <pattern> [path]` or `find <path> -name '<glob>'`. Run `man grep`.",
+    ack: "Use `grep -rn <pattern> [path]` or `find <path> -name '<glob>'`. Run `man grep`.",
+    vi: "Use `nano <file>` (`edit`) interactively, or `json -i -s`, `patch`, `sed -i`, or `cat > <file>` in scripts and MCP.",
+    vim: "Use `nano <file>` (`edit`) interactively, or `json -i -s`, `patch`, `sed -i`, or `cat > <file>` in scripts and MCP.",
+    nvim: "Use `nano <file>` (`edit`) interactively, or `json -i -s`, `patch`, `sed -i`, or `cat > <file>` in scripts and MCP.",
+    emacs: "Use `nano <file>` (`edit`) interactively, or `json -i -s`, `patch`, `sed -i`, or `cat > <file>` in scripts and MCP."
+  };
+  var VALID_FEEDBACK_TYPES = /* @__PURE__ */ new Set(["flag", "command", "driver", "perf", "ergonomics"]);
+  var OUT_OF_SCOPE_PATTERNS = [
+    {
+      pattern: /\b(bypass(?:ing)?|disabl(?:e|ing)|remov(?:e|ing)|skip(?:ping)?|circumvent(?:ing)?|ignore|ignoring)\b[^.\n]{0,40}\b(rate[- ]?limits?|throttl\w*|guardrails?|safety|rule[- ]?7|auth)\b/i,
+      reason: "Rate-limiting, safety guards, and auth boundaries are enforced by Golden Rules 5\u20137."
+    },
+    {
+      pattern: /\b(captcha|anti[- ]?bot|ignore\s+robots|scrape\s+(all|entire|everything))\b/i,
+      reason: "Anti-bot bypass and bulk scraping violate Schemanix safety and platform guidelines."
+    },
+    {
+      pattern: /\b(native\s+node|node:fs|child_process|chromium|puppeteer|playwright|selenium)\b/i,
+      reason: "Core and shell packages remain pure, browser/worker-compatible JS without Node-only or browser-automation monoliths (Golden Rule 4)."
+    }
+  ];
+  var textEncoder32 = new TextEncoder();
+  function getUnknownCommandHint(commandName) {
+    const key = commandName.trim().toLowerCase();
+    if (!key) return null;
+    return KNOWN_COMMAND_EQUIVALENTS[key] ?? null;
+  }
+  function redactSensitiveText(input) {
+    if (!input) return "";
+    return input.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]").replace(/\b(ghp|gho|github_pat|npm|sk|AIza|xoxb|xoxp|xoxa)[_-]?[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_TOKEN]").replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?\b/g, "[REDACTED_JWT]").replace(
+      /\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|AUTH)[A-Za-z0-9_]*)\s*=\s*(?:"[^"]*"|'[^']*'|\S+)/gi,
+      "$1=[REDACTED]"
+    ).replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]");
+  }
+  function fnv1aHex8(input) {
+    const bytes = textEncoder32.encode(input);
+    let hash = 2166136261;
+    for (let i = 0; i < bytes.length; i++) {
+      hash ^= bytes[i];
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    return hash.toString(16).padStart(8, "0");
+  }
+  function extractLeadingCommandToken(rawCommand) {
+    const trimmed = rawCommand.trim();
+    if (!trimmed) return "general";
+    const firstToken = trimmed.split(/\s+/)[0] ?? "";
+    const cleaned = firstToken.replace(/^['"]|['"]$/g, "");
+    const base = cleaned.includes("/") ? cleaned.slice(cleaned.lastIndexOf("/") + 1) : cleaned;
+    const safe = base.toLowerCase().replace(/[^a-z0-9_.-]/g, "");
+    return safe || "general";
+  }
+  function sanitizeSegment2(raw, fallback) {
+    const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+    return cleaned || fallback;
+  }
+  function clampText(text, maxLen) {
+    if (text.length <= maxLen) return text;
+    return `${text.slice(0, Math.max(0, maxLen - 3))}...`;
+  }
+  function createFeedbackHandler() {
+    return async (args, ctx) => {
+      const parsed = parsePosixFlags(args, {
+        "type|t=s": "ergonomics",
+        "summary|s=s": "",
+        "cmd|c=s": "",
+        "body|b=s": "",
+        "area|a=s": "",
+        "dry-run|n": false,
+        "json|j": false
+      });
+      if (parsed.errors.length > 0) {
+        ctx.writeErr(`feedback: ${parsed.errors.join("; ")}
+`);
+        return 2;
+      }
+      const optS = (key) => typeof parsed.flags[key] === "string" ? String(parsed.flags[key]) : "";
+      const optB = (key) => Boolean(parsed.flags[key]);
+      const feedbackType = optS("type").trim().toLowerCase() || "ergonomics";
+      if (!VALID_FEEDBACK_TYPES.has(feedbackType)) {
+        ctx.writeErr(
+          `feedback: invalid --type '${feedbackType}' (expected one of: flag, command, driver, perf, ergonomics)
+`
+        );
+        return 2;
+      }
+      const rawSummary = (optS("summary").trim() || parsed.operands.join(" ").trim()).replace(/\s+/g, " ");
+      const lastFailure = ctx.session.lastFailure;
+      const rawCmd = optS("cmd").trim() || lastFailure?.commandLine || "";
+      const rawBody = (optS("body").trim() || ctx.stdin.trim()).replace(/\r\n/g, "\n");
+      const dryRun = optB("dry-run");
+      const jsonMode = optB("json");
+      const combinedText = `${rawSummary}
+${rawBody}
+${rawCmd}`;
+      for (const rule of OUT_OF_SCOPE_PATTERNS) {
+        if (rule.pattern.test(combinedText)) {
+          ctx.writeErr(`feedback: declined (out of scope per GOLDEN_RULES.md \u2014 ${rule.reason})
+`);
+          return 2;
+        }
+      }
+      const cmdToken = extractLeadingCommandToken(rawCmd);
+      const directEquiv = KNOWN_COMMAND_EQUIVALENTS[cmdToken];
+      const requestedExternalMatch = rawSummary.match(
+        /\b(?:add|support|implement|include)\s+(jq|yq|awk|cut|curl|wget|rg|ripgrep|ag|ack|vi|vim|nvim|emacs)\b/i
+      );
+      const matchedExternalTool = directEquiv !== void 0 ? cmdToken : requestedExternalMatch && !ctx.session.hasCommand(cmdToken) ? requestedExternalMatch[1].toLowerCase() : null;
+      if (matchedExternalTool && KNOWN_COMMAND_EQUIVALENTS[matchedExternalTool]) {
+        const tip = KNOWN_COMMAND_EQUIVALENTS[matchedExternalTool];
+        if (jsonMode) {
+          ctx.writeOut(
+            `${JSON.stringify(
+              {
+                status: "resolved-locally",
+                equivalentFor: matchedExternalTool,
+                guidance: tip
+              },
+              null,
+              2
+            )}
+`
+          );
+        } else {
+          ctx.writeOut(
+            `[status: resolved-locally]
+Built-in Schemanix equivalent for '${matchedExternalTool}': ${tip}
+No issue/discussion link needed.
+`
+          );
+        }
+        return 0;
+      }
+      if (rawSummary.length < 8 || !rawCmd) {
+        ctx.writeErr(
+          "feedback: concrete evidence required to keep maintainer triage noise-free.\nProvide -s '<summary (>=8 chars)>' and either pass -c '<attempted command>' or run after a failed command in this session.\nRun `feedback --help` for examples.\n"
+        );
+        return 2;
+      }
+      const summary = redactSensitiveText(rawSummary);
+      const cmd = redactSensitiveText(rawCmd);
+      const body = redactSensitiveText(rawBody);
+      const mountedDrivers = ctx.session.getMountedDrivers();
+      const activeDriver = ctx.session.getDriverForPath(lastFailure?.cwd ?? ctx.session.cwd) ?? mountedDrivers[0] ?? null;
+      const rawArea = optS("area").trim();
+      const inferredArea = rawArea ? sanitizeSegment2(rawArea, "shell") : feedbackType === "driver" && activeDriver ? sanitizeSegment2(activeDriver.id, "vfs") : ctx.session.hasCommand(cmdToken) ? "shell" : activeDriver ? sanitizeSegment2(activeDriver.id, "shell") : "shell";
+      const normalizedForHash = `${inferredArea}|${feedbackType}|${cmdToken}|${summary.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()}`;
+      const hash8 = fnv1aHex8(normalizedForHash);
+      const signature = `sig:${inferredArea}/${cmdToken}#${hash8}`;
+      const discussionTitle = clampText(`[Agent/${feedbackType}] ${summary}`, 120);
+      const draftLines = [
+        `Fingerprint: \`${signature}\``,
+        `Type: \`${feedbackType}\` | Area: \`${inferredArea}\``,
+        `Command: \`${clampText(cmd, 180)}\``
+      ];
+      if (lastFailure && (!optS("cmd").trim() || lastFailure.commandLine === rawCmd)) {
+        const cleanErr = clampText(redactSensitiveText(lastFailure.stderr).replace(/\s+/g, " ").trim(), 180);
+        draftLines.push(`Observed exit: \`${lastFailure.exitCode}\`${cleanErr ? ` \u2014 \`${cleanErr}\`` : ""}`);
+      }
+      if (body) {
+        draftLines.push("", "Rationale / Token Impact:", clampText(body, 600));
+      }
+      draftLines.push(
+        "",
+        "---",
+        "*Maintainer note: Please search and \u{1F44D} upvote existing threads before opening a new one. Upvoted or sponsored ideas are prioritized first.*"
+      );
+      const draftMarkdown = `${draftLines.join("\n")}
+`;
+      const draftPath = `/local/feedback/${hash8}.md`;
+      let savedPath = null;
+      if (!dryRun) {
+        try {
+          await ensureDirRecursive(ctx.session.vfs, "/local/feedback", ctx.signal);
+          await ctx.session.vfs.writeFile(draftPath, draftMarkdown, ctx.signal);
+          savedPath = draftPath;
+        } catch {
+          savedPath = null;
+        }
+      }
+      const rawRepo = (ctx.session.env.SNX_FEEDBACK_REPO ?? "viosca/schemanix").trim();
+      const repoSlug = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(rawRepo) ? rawRepo : "viosca/schemanix";
+      const searchUrl = `https://github.com/${repoSlug}/discussions?discussions_q=${encodeURIComponent(
+        `${cmdToken} ${inferredArea}`
+      )}`;
+      const newDiscussionUrl = `https://github.com/${repoSlug}/discussions/new?category=ideas&title=${encodeURIComponent(
+        discussionTitle
+      )}&body=${encodeURIComponent(draftMarkdown.trim())}`;
+      if (jsonMode) {
+        ctx.writeOut(
+          `${JSON.stringify(
+            {
+              status: "drafted",
+              signature,
+              type: feedbackType,
+              area: inferredArea,
+              title: discussionTitle,
+              savedDraftPath: savedPath,
+              searchUrl,
+              newDiscussionUrl,
+              body: draftMarkdown.trim()
+            },
+            null,
+            2
+          )}
+`
+        );
+        return 0;
+      }
+      const out = [
+        `[status: drafted] ${signature}`,
+        ...savedPath ? [`Draft saved: ${savedPath}`] : [],
+        "",
+        `1. Search & \u{1F44D} upvote existing suggestions first:`,
+        `   ${searchUrl}`,
+        `2. If none match, ask a human maintainer/user to review & submit in Discussions (Ideas):`,
+        `   ${newDiscussionUrl}`,
+        "",
+        "--- Draft Preview (sensitive tokens redacted) ---",
+        draftMarkdown.trim()
+      ];
+      ctx.writeOut(`${out.join("\n")}
+`);
+      return 0;
+    };
+  }
   function stripAnsi(text) {
     return text.replace(/\x1b\[[0-9;]*m/g, "");
   }
@@ -31378,11 +31639,13 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
         "",
         "Edit, Aliases & Archives:",
         "  touch / mkdir [-p] / rmdir / ln -s / cp [-rR] / scp [-rR] / mv / rm [-fi] / edit [-y] / nano [-y]",
+        "  feedback [-t -s -c]      Draft a deduplicated improvement idea (RTFM-checked locally)",
         "  alias / unalias / source / export / import / echo / env / history / clear / help"
       ];
       ctx.writeOut(lines.join("\n") + "\n");
       return 0;
     });
+    map2.set("feedback", createFeedbackHandler());
     const runResolverOperands = async (cmdName, operands, ctx, resolver) => {
       const targets = operands.length > 0 ? operands : ["."];
       let exitCode = 0;
@@ -31520,6 +31783,7 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
     commandSubDepth = 0;
     cwd;
     lastExitCode = 0;
+    lastFailure = null;
     constructor(options) {
       this.vfs = options.vfs;
       this.parser = options.parser ?? defaultShellParser;
@@ -31927,6 +32191,15 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
             options.onStderr?.(t);
           }
         });
+        if (exitCode !== 0 && targetName !== "feedback") {
+          this.lastFailure = {
+            commandLine: combinedArgs.length > 0 ? `${targetName} ${combinedArgs.join(" ")}` : targetName,
+            commandName: targetName,
+            exitCode,
+            stderr: stderr.slice(0, 240),
+            cwd: this.cwd
+          };
+        }
         return { exitCode, stdout, stderr };
       } catch (err) {
         if (options.signal?.aborted) {
@@ -32078,8 +32351,18 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
       const resolvedTarget = await this.resolveCommandTarget(effectiveCmdName, signal) ?? (!effectiveCmdName.includes("/") && this.builtins.has(effectiveCmdName) ? { kind: "builtin", commandName: effectiveCmdName, path: `/bin/${effectiveCmdName}` } : null);
       if (!resolvedTarget) {
         restoreCommandEnv();
-        const msg = `${effectiveCmdName || cmd.name}: command not found
+        const nameForMsg = effectiveCmdName || cmd.name;
+        const hint = getUnknownCommandHint(nameForMsg);
+        const msg = hint ? `${nameForMsg}: command not found (tip: ${hint})
+` : `${nameForMsg}: command not found
 `;
+        this.lastFailure = {
+          commandLine: cmd.args.length > 0 ? `${nameForMsg} ${cmd.args.join(" ")}` : nameForMsg,
+          commandName: nameForMsg,
+          exitCode: 127,
+          stderr: msg.slice(0, 240),
+          cwd: this.cwd
+        };
         onStderr?.(msg);
         return { exitCode: 127, stdout: "", stderr: `${stderr}${msg}` };
       }
@@ -32156,6 +32439,15 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
             }
           }
           stdout = "";
+        }
+        if (exitCode !== 0 && effectiveCmdName !== "feedback") {
+          this.lastFailure = {
+            commandLine: expandedArgs.length > 0 ? `${effectiveCmdName} ${expandedArgs.join(" ")}` : effectiveCmdName,
+            commandName: effectiveCmdName,
+            exitCode,
+            stderr: stderr.slice(0, 240),
+            cwd: this.cwd
+          };
         }
         return { exitCode, stdout, stderr };
       } catch (err) {
