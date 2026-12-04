@@ -70,6 +70,31 @@ const constantUpdates = [
     file: "packages/web/tsup.config.ts",
     pattern: /(\/\/ @version\s+)[^\r\n]+/g,
     replace: `$1${nextVersion}`
+  },
+  {
+    file: "README.md",
+    pattern: /(badge\/version-v)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(-blue\.svg)/,
+    replace: `$1${nextVersion}$2`
+  },
+  {
+    file: "README.md",
+    pattern: /(`@schemanix\/mcp` v)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/g,
+    replace: `$1${nextVersion}`
+  },
+  {
+    file: "scripts/benchmark-tokens.mjs",
+    pattern: /(name: "schemanix-token-benchmark", version: )"[^"]+"/,
+    replace: `$1"${nextVersion}"`
+  },
+  {
+    file: "packages/mcp/test/mcp.test.ts",
+    pattern: /(expect\(MCP_SERVER_VERSION\)\.toBe\()"[^"]+"(\))/,
+    replace: `$1"${nextVersion}"$2`
+  },
+  {
+    file: "packages/web/test/web.test.ts",
+    pattern: /(expect\((?:SCHEMANIX_WEB_VERSION|app\.version)\)\.toBe\()"[^"]+"(\))/g,
+    replace: `$1"${nextVersion}"$2`
   }
 ];
 

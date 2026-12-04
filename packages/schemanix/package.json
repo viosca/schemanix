@@ -1,6 +1,6 @@
 {
   "name": "schemanix",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Schema-Native Virtual Operating System, POSIX Shell, CLI, and MCP Server over Graph & REST APIs",
   "type": "module",
   "main": "./dist/index.js",
@@ -55,12 +55,12 @@
     "ai-dungeon"
   ],
   "dependencies": {
-    "@schemanix/cli": "^0.6.1",
-    "@schemanix/core": "^0.6.1",
-    "@schemanix/driver-aid": "^0.6.1",
-    "@schemanix/driver-mediawiki": "^0.6.1",
-    "@schemanix/mcp": "^0.6.1",
-    "@schemanix/shell": "^0.6.1"
+    "@schemanix/cli": "^0.6.2",
+    "@schemanix/core": "^0.6.2",
+    "@schemanix/driver-aid": "^0.6.2",
+    "@schemanix/driver-mediawiki": "^0.6.2",
+    "@schemanix/mcp": "^0.6.2",
+    "@schemanix/shell": "^0.6.2"
   },
   "scripts": {
     "build": "tsup"

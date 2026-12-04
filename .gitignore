@@ -28,3 +28,6 @@ npm-debug.log*
 # Operating System artifacts
 .DS_Store
 Thumbs.db
+
+# Local /bin/feedback drafts
+/feedback/

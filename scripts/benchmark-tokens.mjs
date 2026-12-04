@@ -15,7 +15,7 @@ const transport = new StdioClientTransport({
   args: ["packages/mcp/dist/bin.js", "--site", "wikipedia"]
 });
 
-const client = new Client({ name: "schemanix-token-benchmark", version: "0.6.1" });
+const client = new Client({ name: "schemanix-token-benchmark", version: "0.6.2" });
 
 try {
   await client.connect(transport);

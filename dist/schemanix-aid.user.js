@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Schemanix Terminal for AI Dungeon
-// @version      0.6.1
+// @version      0.6.2
 // @description  Lazy-loaded scoped Xterm.js POSIX & JSON-tree virtual filesystem shell over AI Dungeon (companion to AID-QoL-Tool or standalone).
 // @author       Randy Viosca
 // @match        https://aidungeon.com/*
@@ -34803,7 +34803,7 @@ ${completions.join("  ")}\r
   };
 
   // src/index.ts
-  var SCHEMANIX_WEB_VERSION = "0.6.1";
+  var SCHEMANIX_WEB_VERSION = "0.6.2";
   var DEFAULT_TOGGLE_HOTKEY = "Alt+Ctrl+`";
   function resolveWebConfig(config = {}) {
     return {

@@ -1,6 +1,6 @@
 {
   "name": "schemanix-workspace",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "private": true,
   "description": "Schema-Native Virtual Operating System & POSIX Filesystem over Graph APIs",
   "type": "module",
