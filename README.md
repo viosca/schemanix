@@ -188,6 +188,7 @@ Schemanix combines clean custom kernel abstractions with focused, zero-bloat ope
 * **[GOLDEN_RULES.md](GOLDEN_RULES.md)**: **Mandatory Developer Tenets** — 7 golden rules guaranteeing cross-platform portability, zero kernel domain leakage, universal runtime compatibility, and safety guardrails.
 * **[ARCHITECTURE.md](ARCHITECTURE.md)**: Monorepo topology, 4-layer architecture, swappable `ShellParser` IR, VFS syscall contract, and `@schemanix/driver-aid` design.
 * **[PLANNING.md](PLANNING.md)**: Initial monorepo implementation roadmap and verification checkpoints.
+* **[docs/ROADMAP-DRIVERS.md](docs/ROADMAP-DRIVERS.md)**: **Planned Public-Knowledge & Archival Drivers** — Proposed VFS specs for arXiv, Internet Archive, Wayback Machine (temporal diffing), and Library of Congress.
 * **[docs/PLAN-MEDIAWIKI.md](docs/PLAN-MEDIAWIKI.md)**: Multi-platform decoupling & universal MediaWiki + Wikibase driver architecture and milestone checklist.
 * **[docs/PLAN-MCP.md](docs/PLAN-MCP.md)**: Model Context Protocol server (`@schemanix/mcp`) architecture, security model, and milestone checklist.
 

@@ -241,6 +241,16 @@ Windows Explorer, WebDAV (`<D:collection/>`), and Windows NT (`FILE_ATTRIBUTE_DI
 
 ---
 
+### Future Horizons: Public-Knowledge & Archival Drivers (`[Planned]`)
+*See [`docs/ROADMAP-DRIVERS.md`](docs/ROADMAP-DRIVERS.md) for full VFS tree specs, API throttling rules, and priority criteria (`👍` upvotes / sponsorships).*
+
+- [ ] **`@schemanix/driver-arxiv`**: Scholarly preprints (`/papers/<id>/sections/`, `bibtex`, `versions/`, subject categories, ≤ 1 req/3s throttling).
+- [ ] **`@schemanix/driver-archive`**: Internet Archive Digital Library (`/items/<id>/files/`, lazy per-page `_hocr_pageindex` OCR slices, collections).
+- [ ] **`@schemanix/driver-wayback`**: Wayback Machine Temporal Web VFS (`/sites/<domain>/<path>/snapshots/`, `digest-index`, cross-era `diff -u`).
+- [ ] **`@schemanix/driver-loc`**: Library of Congress & Chronicling America (`/collections/`, `/items/<id>/pages/`, `?fo=json` + IIIF manifests).
+
+---
+
 ## 🔒 Safety & Guardrail Checklist
 
 All development must strictly adhere to **[GOLDEN_RULES.md](GOLDEN_RULES.md)**:
