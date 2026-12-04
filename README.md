@@ -135,6 +135,39 @@ snx:/$ json '.claims' /wikidata/Q7251
 
 ---
 
+## 📊 AI Agent Token Efficiency Benchmarks
+
+Conventional API-backed MCP servers trigger **two compounding token drains**: (1) registering 30–60 endpoint-specific tool schemas on **every turn** regardless of whether they are called, and (2) returning raw, unprojected JSON/wikitext payloads that force multi-turn client filtering.
+
+`@schemanix/mcp` replaces sprawling endpoint catalogs with **2 tools (`snx_exec`, `snx_sites`)**, lazy `j:*` subtree traversal, server-side Unix pipes, and compact `toon`/`gron` serialization:
+
+### Per-Turn MCP Schema Footprint
+
+| Surface | Tool Count | Schema + Instructions (UTF-8) | Est. Input Tokens (`bytes/4`) | Over a 10-Turn Session |
+| --- | ---: | ---: | ---: | ---: |
+| Conventional multi-endpoint REST/GraphQL MCP *(illustrative 50 tools @ ~1–1.4 KB each)* | ~50 tools | ~50–70 KB | ~12,500–17,500 / turn | ~125,000–175,000 |
+| **`@schemanix/mcp` v0.6.1** *(measured live via `tools/list` + `InitializeResult`)* | **2 tools** | **3,614 B** (`2,472 B` tools + `1,142 B` instructions) | **~904 / turn** (**−93% to −95%**) | **~9,040** |
+
+### Live Payload & Serialization Reductions
+
+All measurements below were captured directly from `@schemanix/mcp` v0.6.1 over stdio JSON-RPC (token estimates use `ceil(UTF-8 bytes / 4)`):
+
+| Scenario | Unfiltered Baseline | Schemanix Operation | Returned Payload | Savings |
+| --- | ---: | --- | ---: | ---: |
+| **Wikipedia article** (`/pages/Alan Turing/source`) | 176,564 B (`~44,141 tok`) | `cat '/pages/Alan Turing/summary'` | 2,631 B (`~658 tok`) | **−98.5%** |
+| **Wikipedia outline** (`/pages/Alan Turing`) | 176,564 B (`~44,141 tok`) | `ls -1N '/pages/Alan Turing/sections'` | 746 B (`~187 tok`) | **−99.6%** |
+| **Wikipedia targeted section** | 176,564 B (`~44,141 tok`) | `cat '/pages/Alan Turing/sections/01 Early life and education'` | 17,170 B (`~4,293 tok`) | **−90.3%** |
+| **Wikipedia server-side `grep` pipe** | 176,564 B (`~44,141 tok`) | `cat '.../01 Early life and education' \| grep -i Sherborne` | 2,371 B (`~593 tok`) | **−98.7%** |
+| **Wikidata scalar leaf** (`/wikidata/Q7251`) | 117,023 B (`~29,256 tok`) | `cat /wikidata/Q7251/descriptions/en` | 76 B (`~19 tok`) | **−99.9%** |
+| **Wikidata subtree JSON** (`/wikidata/Q7251`) | 117,023 B (`~29,256 tok`) | `cat /wikidata/Q7251/claims/P69` | 2,689 B (`~673 tok`) | **−97.7%** |
+| **Wikidata subtree TOON** (`/wikidata/Q7251`) | 117,023 B (`~29,256 tok`) | `cat -t /wikidata/Q7251/claims/P69` | 1,617 B (`~405 tok`) | **−98.6%** *(−39.9% vs. subtree JSON)* |
+| **25-entity collection** (`/local/cards.json`) | 4,832 B (`~1,208 tok`, pretty JSON) | `cat -y /local/cards.json` (`YAML`) | 3,766 B (`~942 tok`) | **−22.1%** |
+| **25-entity collection** (`/local/cards.json`) | 4,832 B (`~1,208 tok`, pretty JSON) | `cat -t /local/cards.json` (`TOON`) | 2,461 B (`~616 tok`) | **−49.1%** |
+
+> Re-run these live checks anytime against your local build via `npm run bench:tokens` ([`scripts/benchmark-tokens.mjs`](scripts/benchmark-tokens.mjs), or pass `--offline` to skip network calls).
+
+---
+
 ## 🏗️ Architectural Foundations
 
 Schemanix combines clean custom kernel abstractions with focused, zero-bloat open-source building blocks:
