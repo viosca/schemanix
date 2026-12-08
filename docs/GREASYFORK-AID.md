@@ -1,5 +1,7 @@
 # Schemanix Terminal for AI Dungeon — Greasy Fork Additional Info
 
+![Schemanix Hero Banner](https://raw.githubusercontent.com/viosca/schemanix/main/assets/schemanix-banner.jpg)
+
 A lazy-loaded, scoped **Xterm.js** POSIX & JSON-tree virtual filesystem shell running inside AI Dungeon over its GraphQL API. Works standalone or paired with **AID-QoL-Tool** (`__AID_QOL_BRIDGE__`).
 
 ### How to Open

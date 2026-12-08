@@ -1,5 +1,7 @@
 # Schemanix Terminal for Wikipedia & MediaWiki — Greasy Fork Additional Info
 
+![Schemanix Hero Banner](https://raw.githubusercontent.com/viosca/schemanix/main/assets/schemanix-banner.jpg)
+
 A lazy-loaded, scoped **Xterm.js** POSIX & JSON-tree virtual filesystem shell over Wikipedia, Wikidata, Wiktionary, UESP, Fandom, Miraheze, and MediaWiki sites. **Zero-auth browsing works out of the box.**
 
 ### How to Open
