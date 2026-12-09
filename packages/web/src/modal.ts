@@ -426,9 +426,26 @@ export class SchemanixModalHost {
         this.focusTerminal();
       });
 
-      const resizeGrip = document.createElement("div");
-      resizeGrip.className = "schemanix-resize-grip";
-      resizeGrip.title = "Drag to resize";
+      const resizeHandles: Array<{ el: HTMLElement; dir: string; cursor: string }> = [];
+      const resizeSpecs = [
+        { dir: "n", cursor: "ns-resize" },
+        { dir: "s", cursor: "ns-resize" },
+        { dir: "e", cursor: "ew-resize" },
+        { dir: "w", cursor: "ew-resize" },
+        { dir: "nw", cursor: "nwse-resize" },
+        { dir: "ne", cursor: "nesw-resize" },
+        { dir: "sw", cursor: "nesw-resize" },
+        { dir: "se", cursor: "nwse-resize" }
+      ];
+      for (const spec of resizeSpecs) {
+        const handle = document.createElement("div");
+        handle.className = `schemanix-resize-handle schemanix-resize-${spec.dir}`;
+        handle.dataset.schemanixResizeDir = spec.dir;
+        if (spec.dir === "se") {
+          handle.title = "Drag any edge or corner to resize";
+        }
+        resizeHandles.push({ el: handle, dir: spec.dir, cursor: spec.cursor });
+      }
 
       const editorOverlay = document.createElement("div");
       editorOverlay.className = "schemanix-editor-overlay schemanix-hidden";
@@ -525,11 +542,11 @@ export class SchemanixModalHost {
       });
 
       editorOverlay.append(editorBar, editorStatus, editorTextarea, editorDiff);
-      body.append(termHost, editorOverlay, resizeGrip);
-      root.append(header, body);
+      body.append(termHost, editorOverlay);
+      root.append(header, body, ...resizeHandles.map((h) => h.el));
       document.body.appendChild(root);
 
-      this.setupDragAndResize(root, header, resizeGrip);
+      this.setupDragAndResize(root, header, resizeHandles);
       this.setupEventIsolation(root);
 
       const terminal = new TerminalCtor({
@@ -656,11 +673,11 @@ export class SchemanixModalHost {
   private setupDragAndResize(
     root: HTMLElement,
     header: HTMLElement,
-    resizeGrip: HTMLElement
+    resizeHandles: Array<{ el: HTMLElement; dir: string; cursor: string }>
   ): void {
     header.addEventListener("pointerdown", (e) => {
       const target = e.target as HTMLElement | null;
-      if (target?.closest("button")) return;
+      if (target?.closest("button, .schemanix-resize-handle")) return;
       const startX = e.clientX;
       const startY = e.clientY;
       const rect = root.getBoundingClientRect();
@@ -682,31 +699,73 @@ export class SchemanixModalHost {
       window.addEventListener("pointerup", onUp);
     });
 
-    resizeGrip.addEventListener("pointerdown", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const startX = e.clientX;
-      const startY = e.clientY;
-      const rect = root.getBoundingClientRect();
-      const origW = rect.width;
-      const origH = rect.height;
+    const minW = 420;
+    const minH = 240;
 
-      resizeGrip.setPointerCapture?.(e.pointerId);
-      const onMove = (mv: PointerEvent): void => {
-        const maxW = Math.max(420, window.innerWidth - rect.left - 8);
-        const maxH = Math.max(240, window.innerHeight - rect.top - 8);
-        root.style.width = `${Math.max(420, Math.min(maxW, origW + (mv.clientX - startX)))}px`;
-        root.style.height = `${Math.max(240, Math.min(maxH, origH + (mv.clientY - startY)))}px`;
-        this.fit();
-      };
-      const onUp = (): void => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        this.fit();
-      };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-    });
+    for (const { el: handle, dir, cursor } of resizeHandles) {
+      handle.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || this.minimized) return;
+        e.preventDefault();
+        e.stopPropagation();
+
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const rect = root.getBoundingClientRect();
+        const origLeft = rect.left;
+        const origTop = rect.top;
+        const origW = rect.width;
+        const origH = rect.height;
+        const origRight = rect.right;
+        const origBottom = rect.bottom;
+
+        handle.classList.add("resizing");
+        document.body.style.cursor = cursor;
+        handle.setPointerCapture?.(e.pointerId);
+
+        const onMove = (mv: PointerEvent): void => {
+          const dx = mv.clientX - startX;
+          const dy = mv.clientY - startY;
+          const maxBoundW = Math.max(minW, window.innerWidth - 16);
+          const maxBoundH = Math.max(minH, window.innerHeight - 16);
+
+          let newLeft = origLeft;
+          let newTop = origTop;
+          let newW = origW;
+          let newH = origH;
+
+          if (dir.includes("e")) {
+            newW = Math.max(minW, Math.min(maxBoundW - origLeft + 8, Math.round(origW + dx)));
+          } else if (dir.includes("w")) {
+            newLeft = Math.max(8, Math.min(origRight - minW, Math.round(origLeft + dx)));
+            newW = Math.max(minW, Math.round(origRight - newLeft));
+          }
+
+          if (dir.includes("s")) {
+            newH = Math.max(minH, Math.min(maxBoundH - origTop + 8, Math.round(origH + dy)));
+          } else if (dir.includes("n")) {
+            newTop = Math.max(8, Math.min(origBottom - minH, Math.round(origTop + dy)));
+            newH = Math.max(minH, Math.round(origBottom - newTop));
+          }
+
+          if (dir.includes("w")) root.style.left = `${newLeft}px`;
+          if (dir.includes("n")) root.style.top = `${newTop}px`;
+          if (dir.includes("e") || dir.includes("w")) root.style.width = `${newW}px`;
+          if (dir.includes("n") || dir.includes("s")) root.style.height = `${newH}px`;
+          this.fit();
+        };
+
+        const onUp = (): void => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          handle.classList.remove("resizing");
+          document.body.style.cursor = "";
+          this.fit();
+        };
+
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      });
+    }
   }
 
   private setEditorError(message: string | null): void {

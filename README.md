@@ -2,7 +2,7 @@
 
 ![Schemanix Hero Banner](assets/schemanix-banner.jpg)
 
-[![Version](https://img.shields.io/badge/version-v0.6.2-blue.svg)]()
+[![Version](https://img.shields.io/badge/version-v0.6.3-blue.svg)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![TypeScript ESM](https://img.shields.io/badge/TypeScript-ESM_Monorepo-3178c6.svg)]()
 [![Tests](https://img.shields.io/badge/tests-100%25_passing-brightgreen.svg)]()
@@ -146,11 +146,11 @@ Conventional API-backed MCP servers trigger **two compounding token drains**: (1
 | Surface | Tool Count | Schema + Instructions (UTF-8) | Est. Input Tokens (`bytes/4`) | Over a 10-Turn Session |
 | --- | ---: | ---: | ---: | ---: |
 | Conventional multi-endpoint REST/GraphQL MCP *(illustrative 50 tools @ ~1–1.4 KB each)* | ~50 tools | ~50–70 KB | ~12,500–17,500 / turn | ~125,000–175,000 |
-| **`@schemanix/mcp` v0.6.2** *(measured live via `tools/list` + `InitializeResult`)* | **2 tools** | **3,708 B** (`2,472 B` tools + `1,236 B` instructions) | **~927 / turn** (**−93% to −95%**) | **~9,270** |
+| **`@schemanix/mcp` v0.6.3** *(measured live via `tools/list` + `InitializeResult`)* | **2 tools** | **3,708 B** (`2,472 B` tools + `1,236 B` instructions) | **~927 / turn** (**−93% to −95%**) | **~9,270** |
 
 ### Live Payload & Serialization Reductions
 
-All measurements below were captured directly from `@schemanix/mcp` v0.6.2 over stdio JSON-RPC (token estimates use `ceil(UTF-8 bytes / 4)`):
+All measurements below were captured directly from `@schemanix/mcp` v0.6.3 over stdio JSON-RPC (token estimates use `ceil(UTF-8 bytes / 4)`):
 
 | Scenario | Unfiltered Baseline | Schemanix Operation | Returned Payload | Savings |
 | --- | ---: | --- | ---: | ---: |

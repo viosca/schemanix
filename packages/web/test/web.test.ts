@@ -107,7 +107,7 @@ function createMockDirectoryHandle(
 
 describe("@schemanix/web", () => {
   it("exports default hotkey, keyboard-trap defaults, and BrowserAidAuth", () => {
-    expect(SCHEMANIX_WEB_VERSION).toBe("0.6.2");
+    expect(SCHEMANIX_WEB_VERSION).toBe("0.6.3");
     expect(DEFAULT_TOGGLE_HOTKEY).toBe("Alt+Ctrl+`");
     const cfg = resolveWebConfig();
     expect(cfg.hotkey).toBe(DEFAULT_TOGGLE_HOTKEY);
@@ -179,10 +179,14 @@ describe("@schemanix/web", () => {
     await browserFs.rmdir("/sub");
   });
 
-  it("scopes all Xterm CSS rules, matches Alt+Ctrl+` hotkey, and parses AID URLs", () => {
+  it("scopes all Xterm CSS rules, includes 8-way resize CSS, matches Alt+Ctrl+` hotkey, and parses AID URLs", () => {
     const css = buildScopedSchemanixCss();
     expect(css).toContain(".schemanix-modal-root .xterm {");
     expect(css).not.toMatch(/^\s*\.xterm\s*\{/m);
+    expect(css).toContain("border-radius: 5px;");
+    for (const dir of ["n", "s", "e", "w", "nw", "ne", "sw", "se"]) {
+      expect(css).toContain(`.schemanix-modal-root .schemanix-resize-${dir}`);
+    }
 
     expect(
       matchesHotkey(
@@ -354,7 +358,7 @@ describe("@schemanix/web", () => {
       false
     );
 
-    expect(app.version).toBe("0.6.2");
+    expect(app.version).toBe("0.6.3");
     expect(await app.vfs.readlink("/home/viosca/adventures/active")).toBe("/home/viosca/adventures/Alpha");
 
     // Mutate active adventure -> triggers Apollo refetch, bridge notice, and terminal warning

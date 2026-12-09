@@ -31,7 +31,7 @@ export * from "./driver-registry.js";
 export * from "./local-fs-driver.js";
 export * from "./webdav/index.js";
 
-export const CLI_VERSION = "0.6.2";
+export const CLI_VERSION = "0.6.3";
 
 export interface CliRunResult {
   exitCode: number;

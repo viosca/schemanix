@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Schemanix Terminal for Wikipedia & MediaWiki
-// @version      0.6.2
+// @version      0.6.3
 // @description  Lazy-loaded scoped Xterm.js POSIX & JSON-tree virtual filesystem shell over Wikipedia and MediaWiki sites.
 // @author       Randy Viosca
 // @match        https://*.wikipedia.org/*
@@ -32479,7 +32479,7 @@ ${root} {
   background: #0d1117;
   color: #e6edf3;
   border: 1px solid #30363d;
-  border-radius: 10px;
+  border-radius: 5px;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.04);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
   overflow: hidden;
@@ -32588,16 +32588,113 @@ ${root} .schemanix-terminal-host {
   overflow: hidden;
 }
 
-${root} .schemanix-resize-grip {
+${root} .schemanix-resize-handle {
   position: absolute;
-  right: 2px;
-  bottom: 2px;
+  z-index: 45;
+  pointer-events: auto;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  box-sizing: border-box;
+  background-color: transparent;
+}
+${root}.schemanix-minimized .schemanix-resize-handle {
+  display: none;
+}
+${root} .schemanix-resize-n {
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 5px;
+  cursor: ns-resize;
+}
+${root} .schemanix-resize-s {
+  bottom: 0;
+  left: 10px;
+  right: 14px;
+  height: 5px;
+  cursor: ns-resize;
+}
+${root} .schemanix-resize-w {
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 5px;
+  cursor: ew-resize;
+}
+${root} .schemanix-resize-e {
+  right: 0;
+  top: 10px;
+  bottom: 14px;
+  width: 5px;
+  cursor: ew-resize;
+}
+${root} .schemanix-resize-n:hover,
+${root} .schemanix-resize-s:hover,
+${root} .schemanix-resize-n.resizing,
+${root} .schemanix-resize-s.resizing,
+${root} .schemanix-resize-e:hover,
+${root} .schemanix-resize-w:hover,
+${root} .schemanix-resize-e.resizing,
+${root} .schemanix-resize-w.resizing {
+  background-color: rgba(88, 166, 255, 0.25);
+}
+${root} .schemanix-resize-nw {
+  top: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+  background-repeat: no-repeat;
+  background-position: top left;
+  background-size: 12px 12px;
+}
+${root} .schemanix-resize-nw:hover,
+${root} .schemanix-resize-nw.resizing {
+  background-image: linear-gradient(315deg, transparent 0%, transparent 45%, rgba(88, 166, 255, 0.9) 45%, rgba(88, 166, 255, 0.9) 58%, transparent 58%, transparent 75%, rgba(88, 166, 255, 0.9) 75%, rgba(88, 166, 255, 0.9) 88%, transparent 88%);
+}
+${root} .schemanix-resize-ne {
+  top: 0;
+  right: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nesw-resize;
+  background-repeat: no-repeat;
+  background-position: top right;
+  background-size: 10px 10px;
+}
+${root} .schemanix-resize-ne:hover,
+${root} .schemanix-resize-ne.resizing {
+  background-image: linear-gradient(45deg, transparent 0%, transparent 45%, rgba(88, 166, 255, 0.9) 45%, rgba(88, 166, 255, 0.9) 58%, transparent 58%, transparent 75%, rgba(88, 166, 255, 0.9) 75%, rgba(88, 166, 255, 0.9) 88%, transparent 88%);
+}
+${root} .schemanix-resize-sw {
+  bottom: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nesw-resize;
+  background-repeat: no-repeat;
+  background-position: bottom left;
+  background-size: 12px 12px;
+}
+${root} .schemanix-resize-sw:hover,
+${root} .schemanix-resize-sw.resizing {
+  background-image: linear-gradient(225deg, transparent 0%, transparent 45%, rgba(88, 166, 255, 0.9) 45%, rgba(88, 166, 255, 0.9) 58%, transparent 58%, transparent 75%, rgba(88, 166, 255, 0.9) 75%, rgba(88, 166, 255, 0.9) 88%, transparent 88%);
+}
+${root} .schemanix-resize-se {
+  right: 0;
+  bottom: 0;
   width: 14px;
   height: 14px;
   cursor: nwse-resize;
-  z-index: 30;
-  background: linear-gradient(135deg, transparent 50%, #484f58 50%, #484f58 62%, transparent 62%, transparent 78%, #6e7681 78%, #6e7681 90%, transparent 90%);
-  border-bottom-right-radius: 8px;
+  background-repeat: no-repeat;
+  background-position: bottom right;
+  background-size: 12px 12px;
+  background-image: linear-gradient(135deg, transparent 0%, transparent 45%, #484f58 45%, #484f58 58%, transparent 58%, transparent 75%, #6e7681 75%, #6e7681 88%, transparent 88%);
+}
+${root} .schemanix-resize-se:hover,
+${root} .schemanix-resize-se.resizing {
+  background-image: linear-gradient(135deg, transparent 0%, transparent 45%, rgba(88, 166, 255, 0.9) 45%, rgba(88, 166, 255, 0.9) 58%, transparent 58%, transparent 75%, rgba(88, 166, 255, 0.9) 75%, rgba(88, 166, 255, 0.9) 88%, transparent 88%);
 }
 
 ${root} .schemanix-editor-overlay {
@@ -33698,7 +33795,7 @@ ${completions.join("  ")}\r
   };
 
   // src/index.ts
-  var SCHEMANIX_WEB_VERSION = "0.6.2";
+  var SCHEMANIX_WEB_VERSION = "0.6.3";
   var DEFAULT_TOGGLE_HOTKEY = "Alt+Ctrl+`";
   function resolveWebConfig(config = {}) {
     return {
@@ -34007,9 +34104,26 @@ ${completions.join("  ")}\r
           termHost.addEventListener("mousedown", () => {
             this.focusTerminal();
           });
-          const resizeGrip = document.createElement("div");
-          resizeGrip.className = "schemanix-resize-grip";
-          resizeGrip.title = "Drag to resize";
+          const resizeHandles = [];
+          const resizeSpecs = [
+            { dir: "n", cursor: "ns-resize" },
+            { dir: "s", cursor: "ns-resize" },
+            { dir: "e", cursor: "ew-resize" },
+            { dir: "w", cursor: "ew-resize" },
+            { dir: "nw", cursor: "nwse-resize" },
+            { dir: "ne", cursor: "nesw-resize" },
+            { dir: "sw", cursor: "nesw-resize" },
+            { dir: "se", cursor: "nwse-resize" }
+          ];
+          for (const spec of resizeSpecs) {
+            const handle = document.createElement("div");
+            handle.className = `schemanix-resize-handle schemanix-resize-${spec.dir}`;
+            handle.dataset.schemanixResizeDir = spec.dir;
+            if (spec.dir === "se") {
+              handle.title = "Drag any edge or corner to resize";
+            }
+            resizeHandles.push({ el: handle, dir: spec.dir, cursor: spec.cursor });
+          }
           const editorOverlay = document.createElement("div");
           editorOverlay.className = "schemanix-editor-overlay schemanix-hidden";
           const editorBar = document.createElement("div");
@@ -34083,10 +34197,10 @@ ${completions.join("  ")}\r
             }
           });
           editorOverlay.append(editorBar, editorStatus, editorTextarea, editorDiff);
-          body.append(termHost, editorOverlay, resizeGrip);
-          root.append(header, body);
+          body.append(termHost, editorOverlay);
+          root.append(header, body, ...resizeHandles.map((h) => h.el));
           document.body.appendChild(root);
-          this.setupDragAndResize(root, header, resizeGrip);
+          this.setupDragAndResize(root, header, resizeHandles);
           this.setupEventIsolation(root);
           const terminal = new TerminalCtor({
             cursorBlink: true,
@@ -34196,10 +34310,10 @@ ${completions.join("  ")}\r
         await this.onDropFiles(dropped);
       });
     }
-    setupDragAndResize(root, header, resizeGrip) {
+    setupDragAndResize(root, header, resizeHandles) {
       header.addEventListener("pointerdown", (e) => {
         const target = e.target;
-        if (target?.closest("button")) return;
+        if (target?.closest("button, .schemanix-resize-handle")) return;
         const startX = e.clientX;
         const startY = e.clientY;
         const rect = root.getBoundingClientRect();
@@ -34219,30 +34333,63 @@ ${completions.join("  ")}\r
         window.addEventListener("pointermove", onMove);
         window.addEventListener("pointerup", onUp);
       });
-      resizeGrip.addEventListener("pointerdown", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const startX = e.clientX;
-        const startY = e.clientY;
-        const rect = root.getBoundingClientRect();
-        const origW = rect.width;
-        const origH = rect.height;
-        resizeGrip.setPointerCapture?.(e.pointerId);
-        const onMove = (mv) => {
-          const maxW = Math.max(420, window.innerWidth - rect.left - 8);
-          const maxH = Math.max(240, window.innerHeight - rect.top - 8);
-          root.style.width = `${Math.max(420, Math.min(maxW, origW + (mv.clientX - startX)))}px`;
-          root.style.height = `${Math.max(240, Math.min(maxH, origH + (mv.clientY - startY)))}px`;
-          this.fit();
-        };
-        const onUp = () => {
-          window.removeEventListener("pointermove", onMove);
-          window.removeEventListener("pointerup", onUp);
-          this.fit();
-        };
-        window.addEventListener("pointermove", onMove);
-        window.addEventListener("pointerup", onUp);
-      });
+      const minW = 420;
+      const minH = 240;
+      for (const { el: handle, dir, cursor } of resizeHandles) {
+        handle.addEventListener("pointerdown", (e) => {
+          if (e.button !== 0 || this.minimized) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const rect = root.getBoundingClientRect();
+          const origLeft = rect.left;
+          const origTop = rect.top;
+          const origW = rect.width;
+          const origH = rect.height;
+          const origRight = rect.right;
+          const origBottom = rect.bottom;
+          handle.classList.add("resizing");
+          document.body.style.cursor = cursor;
+          handle.setPointerCapture?.(e.pointerId);
+          const onMove = (mv) => {
+            const dx = mv.clientX - startX;
+            const dy = mv.clientY - startY;
+            const maxBoundW = Math.max(minW, window.innerWidth - 16);
+            const maxBoundH = Math.max(minH, window.innerHeight - 16);
+            let newLeft = origLeft;
+            let newTop = origTop;
+            let newW = origW;
+            let newH = origH;
+            if (dir.includes("e")) {
+              newW = Math.max(minW, Math.min(maxBoundW - origLeft + 8, Math.round(origW + dx)));
+            } else if (dir.includes("w")) {
+              newLeft = Math.max(8, Math.min(origRight - minW, Math.round(origLeft + dx)));
+              newW = Math.max(minW, Math.round(origRight - newLeft));
+            }
+            if (dir.includes("s")) {
+              newH = Math.max(minH, Math.min(maxBoundH - origTop + 8, Math.round(origH + dy)));
+            } else if (dir.includes("n")) {
+              newTop = Math.max(8, Math.min(origBottom - minH, Math.round(origTop + dy)));
+              newH = Math.max(minH, Math.round(origBottom - newTop));
+            }
+            if (dir.includes("w")) root.style.left = `${newLeft}px`;
+            if (dir.includes("n")) root.style.top = `${newTop}px`;
+            if (dir.includes("e") || dir.includes("w")) root.style.width = `${newW}px`;
+            if (dir.includes("n") || dir.includes("s")) root.style.height = `${newH}px`;
+            this.fit();
+          };
+          const onUp = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            handle.classList.remove("resizing");
+            document.body.style.cursor = "";
+            this.fit();
+          };
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+        });
+      }
     }
     setEditorError(message) {
       if (!this.editorStatusEl) return;

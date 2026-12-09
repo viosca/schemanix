@@ -24,6 +24,8 @@ help
 * **POSIX Builtins & Pipes:** `ls`, `cd`, `cat`, `grep`, `find`, `json`, `idof`, `pathof`, `originof`, `cp`, pipes (`|`), and redirection (`>`).
 * **Safe by Default:** Read-only browsing requires no token; authenticated `~/sandbox` and `~/watchlist` writes stay isolated from mainspace unless explicitly enabled.
 
+* **Draggable & 8-Way Resizable:** Resize the terminal modal from any corner or edge with tight corners and corner hover highlights.
+
 ### Links
 * **Source & Docs:** https://github.com/viosca/schemanix
 * **MediaWiki Manual:** https://github.com/viosca/schemanix/blob/main/MANUAL-MEDIAWIKI.md

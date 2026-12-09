@@ -24,6 +24,8 @@ help
 * **POSIX Builtins & Pipes:** `ls`, `cd`, `cat`, `grep`, `find`, `cp`, `mv`, `rm`, `mkdir`, `echo`, pipes (`|`), and redirection (`>`).
 * **Safe by Default:** Scenario edits target drafts (`viewPublished: false`) without auto-publishing, and bulk mutations are rate-limited.
 
+* **Draggable & 8-Way Resizable:** Resize the terminal modal from any corner or edge with tight corners and corner hover highlights.
+
 ### Links
 * **Source & Docs:** https://github.com/viosca/schemanix
 * **AI Dungeon Manual:** https://github.com/viosca/schemanix/blob/main/MANUAL-AID.md

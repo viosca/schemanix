@@ -4,7 +4,7 @@ import { registerSchemanixMcpPrompts } from "./prompts.js";
 import { registerSchemanixMcpResources } from "./resources.js";
 import type { McpSessionPool } from "./session-pool.js";
 
-export const MCP_SERVER_VERSION = "0.6.2";
+export const MCP_SERVER_VERSION = "0.6.3";
 
 export interface McpDriverMetadata {
   id: string;
