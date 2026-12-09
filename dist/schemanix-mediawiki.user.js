@@ -8123,6 +8123,7 @@ WARNING: This link could potentially be dangerous`)) {
     now;
     store = /* @__PURE__ */ new Map();
     entityIds = /* @__PURE__ */ new Map();
+    inFlight = /* @__PURE__ */ new Map();
     constructor(options = {}) {
       this.maxEntries = Math.max(1, options.maxEntries ?? 1e3);
       this.ttlMs = Math.max(0, options.ttlMs ?? 3e4);
@@ -8153,6 +8154,25 @@ WARNING: This link could potentially be dangerous`)) {
         value,
         expiresAt: this.now() + ttlMs
       });
+    }
+    /**
+     * Returns a cached value if fresh, or deduplicates concurrent `loader()` calls for the same key.
+     */
+    async getOrLoad(key, loader2, ttlMs = this.ttlMs) {
+      const cached = this.get(key);
+      if (cached !== void 0) return cached;
+      const pending = this.inFlight.get(key);
+      if (pending) return pending;
+      const promise = loader2().then((value) => {
+        this.set(key, value, ttlMs);
+        return value;
+      }).finally(() => {
+        if (this.inFlight.get(key) === promise) {
+          this.inFlight.delete(key);
+        }
+      });
+      this.inFlight.set(key, promise);
+      return promise;
     }
     getStat(path) {
       return this.get(`stat:${normalizePath(path)}`);
@@ -8240,6 +8260,7 @@ WARNING: This link could potentially be dangerous`)) {
     clear() {
       this.store.clear();
       this.entityIds.clear();
+      this.inFlight.clear();
     }
   };
   function extractSetCookieHeaders(headers) {
