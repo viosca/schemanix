@@ -241,6 +241,27 @@ Windows Explorer, WebDAV (`<D:collection/>`), and Windows NT (`FILE_ATTRIBUTE_DI
 
 ---
 
+### Session 7: Cross-Driver Binary Media Assets & AID `~/images` Library (`[In Progress]`)
+*Goal: Provide a domain-neutral binary asset fetch & WebDAV projection contract in `@schemanix/core` and expose AI Dungeon's `imageLibrary` under `/home/<user>/images` across `play`, `beta`, and `alpha`.*
+
+- [ ] **Milestone 7.1 (Checkpoint 1): Core Binary Asset Helper, Cursor Pagination, WebDAV MIME Fix & Web `HttpTransport`**
+  - Add domain-neutral `fetchBinaryAsset(transport, urls, signal)` and generic `collectCursorPages(...)` cursor pagination helper in `@schemanix/core` (`transport.ts`) with `AbortSignal` and POSIX `ENOENT`/`EACCES`/`EINTR` mapping (Rules 1, 4, 5).
+  - Standardize `VFSStat.metadata` (`mimeType`, `extension`, `binary`) and update `inferContentType` in `@schemanix/cli` WebDAV `projection.ts` so binary assets never get `; charset=utf-8` appended.
+  - Wire `HttpTransport` + `getWebOrigin` in `@schemanix/cli` (`driver-registry.ts`) and `@schemanix/web` (`aid-bridge.ts`, with `GM_xmlhttpRequest` fallback for cross-origin CDN fetches across `play`/`beta`/`alpha`).
+- [ ] **Milestone 7.2 (Checkpoint 2): `~/images` Read, Virtual Views & Binary Download (`@schemanix/driver-aid`)**
+  - Add `drivers/aid/src/images.ts` with `imageLibrary` & `imageLibraryFacets` GraphQL queries, bounded `imageLibraryLimit` cursor pagination via `collectCursorPages` (default `200`, Rule 6), and TTL + in-flight dedupe metadata/blob caching.
+  - Expose `/home/<user>/images/` (`facets`, `generated/`, `uploaded/`, `favorites/`, `collections/<name>/`, and collision-safe `<Title>` `j:rw` nodes with `<Title>/file` binary `f:ro` download via `fetchBinaryAsset`).
+  - Add unit tests against mock GraphQL + `HttpTransport` and verify `play`/`beta`/`alpha` origin-agnostic behavior.
+- [ ] **Milestone 7.3 (Checkpoint 3): `~/images` Mutations — Rename, Favorite, Collections & Soft-Remove**
+  - Implement atomic `rename` (`mv ~/images/<Old> ~/images/<New>`) via `updateImageLibraryImages` preserving `id` (Rule 2).
+  - Implement `writeFile` updates for `favorite` and `collections` (`addToCollection`/`removeFromCollection`).
+  - Implement `unlink` (`setImageLibraryRemoved(removed: true)` soft-delete on `~/images/<Title>` and `setImageLibraryFavorite(false)` on `favorites/<Title>`) and `rmdir` (`deleteImageLibraryCollection` on `collections/<Col>`) with cache invalidation (Rules 6, 7).
+- [ ] **Milestone 7.4 (Future Checkpoints): Binary Upload & In-Adventure `act/see`**
+  - Probe `uploadAllowance` (`directUploadUrl`) for `writeFile` binary uploads to `~/images/`.
+  - Probe `getImage` / `actionRequest({ type: "see" })` on an ephemeral draft adventure and wire `act/see` under `adventures/<Title>/act/`.
+
+---
+
 ### Future Horizons: Public-Knowledge & Archival Drivers (`[Planned]`)
 *See [`docs/ROADMAP-DRIVERS.md`](docs/ROADMAP-DRIVERS.md) for full VFS tree specs, API throttling rules, and priority criteria (`👍` upvotes / sponsorships).*
 
