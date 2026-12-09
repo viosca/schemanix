@@ -1,0 +1,684 @@
+import {
+  InodeCache,
+  VFSError,
+  collectCursorPages,
+  fetchBinaryAsset,
+  type GraphQLTransport,
+  type HttpTransport,
+  type VFSDirEntry,
+  type VFSStat
+} from "@schemanix/core";
+import { sanitizeSegment } from "./slug.js";
+
+export interface AidImageLibraryOrigin {
+  contentType: string;
+  shortId: string;
+  title: string;
+  url: string;
+}
+
+export interface AidImageLibraryItem {
+  id: string;
+  url: string;
+  thumbnailUrl: string;
+  fallbackUrls: string[];
+  title: string;
+  description?: string | null;
+  createdAt?: string | null;
+  source: "GENERATED" | "UPLOADED" | string;
+  favorite: boolean;
+  origin?: AidImageLibraryOrigin | null;
+  usageType: string;
+  usageLabel: string;
+  width?: number | null;
+  height?: number | null;
+  bytes?: number | null;
+  extension?: string | null;
+  model?: string | null;
+  collections: string[];
+  field?: string | null;
+}
+
+export interface AidImageLibraryFacetCount {
+  value: string;
+  label: string;
+  count: number;
+  recentRank?: number | null;
+}
+
+export interface AidImageLibraryFacets {
+  total: number;
+  partial: boolean;
+  origins: AidImageLibraryFacetCount[];
+  usageTypes: AidImageLibraryFacetCount[];
+  models: AidImageLibraryFacetCount[];
+  extensions: AidImageLibraryFacetCount[];
+  orientations: AidImageLibraryFacetCount[];
+  collections: AidImageLibraryFacetCount[];
+}
+
+export interface AidImageLibrarySnapshot {
+  items: AidImageLibraryItem[];
+  endCursor: string | null;
+  hasNextPage: boolean;
+  limit: number;
+}
+
+export type AidImageVirtualNode =
+  | ({
+      kind: "dir";
+      entries: VFSDirEntry[];
+      jsonContent?: string;
+      unbounded?: boolean;
+      mtime?: Date;
+      entityId?: string;
+    } & Pick<VFSStat, "modeTag" | "owner" | "metric" | "metadata">)
+  | ({
+      kind: "file";
+      content: string;
+      loadBinary?: () => Promise<Uint8Array>;
+      mtime?: Date;
+      entityId?: string;
+    } & Pick<VFSStat, "modeTag" | "owner" | "metric" | "metadata">)
+  | ({
+      kind: "symlink";
+      target: string;
+      mtime?: Date;
+      entityId?: string;
+    } & Pick<VFSStat, "modeTag" | "owner" | "metric" | "metadata">);
+
+export const QUERY_IMAGE_LIBRARY = `
+  query ImageLibrary($ownerId: ID!, $first: Int, $after: ID) {
+    imageLibrary(ownerId: $ownerId, first: $first, after: $after) {
+      endCursor
+      hasNextPage
+      items {
+        id
+        url
+        thumbnailUrl
+        fallbackUrls
+        title
+        description
+        createdAt
+        source
+        favorite
+        origin {
+          contentType
+          shortId
+          title
+          url
+        }
+        usageType
+        usageLabel
+        width
+        height
+        bytes
+        extension
+        model
+        collections
+        field
+      }
+    }
+  }
+`;
+
+export const QUERY_IMAGE_LIBRARY_FACETS = `
+  query ImageLibraryFacets($ownerId: ID!) {
+    imageLibraryFacets(ownerId: $ownerId) {
+      total
+      partial
+      origins { value label count recentRank }
+      usageTypes { value label count recentRank }
+      models { value label count recentRank }
+      extensions { value label count recentRank }
+      orientations { value label count recentRank }
+      collections { value label count recentRank }
+    }
+  }
+`;
+
+export const MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES = `
+  mutation UpdateImageLibraryImages(
+    $ownerId: ID!
+    $ids: [ID!]!
+    $removed: Boolean
+    $favorite: Boolean
+    $addToCollection: String
+    $removeFromCollection: String
+    $title: String
+  ) {
+    updateImageLibraryImages(
+      ownerId: $ownerId
+      ids: $ids
+      removed: $removed
+      favorite: $favorite
+      addToCollection: $addToCollection
+      removeFromCollection: $removeFromCollection
+      title: $title
+    ) {
+      code
+      success
+      message
+      updatedCount
+      continueAfter
+    }
+  }
+`;
+
+export const MUTATION_SET_IMAGE_LIBRARY_FAVORITE = `
+  mutation SetImageLibraryFavorite($id: ID!, $favorite: Boolean!) {
+    setImageLibraryFavorite(id: $id, favorite: $favorite) {
+      code
+      success
+      message
+      image {
+        id
+        favorite
+      }
+    }
+  }
+`;
+
+export const MUTATION_SET_IMAGE_LIBRARY_REMOVED = `
+  mutation SetImageLibraryRemoved($id: ID!, $ownerId: ID!, $removed: Boolean!) {
+    setImageLibraryRemoved(id: $id, ownerId: $ownerId, removed: $removed) {
+      code
+      success
+      message
+    }
+  }
+`;
+
+export const MUTATION_DELETE_IMAGE_LIBRARY_COLLECTION = `
+  mutation DeleteImageLibraryCollection($ownerId: ID!, $name: String!, $after: ID) {
+    deleteImageLibraryCollection(ownerId: $ownerId, name: $name, after: $after) {
+      code
+      success
+      message
+      updatedCount
+      continueAfter
+    }
+  }
+`;
+
+const textEncoder = new TextEncoder();
+
+function byteLength(text: string): number {
+  return textEncoder.encode(text).byteLength;
+}
+
+function toJsonText(value: unknown): string {
+  return JSON.stringify(value, null, 2) + "\n";
+}
+
+function parseDate(raw?: string | null): Date {
+  if (raw) {
+    const parsed = new Date(raw);
+    if (!Number.isNaN(parsed.getTime())) return parsed;
+  }
+  return new Date(0);
+}
+
+const RESERVED_IMAGE_NAMES = new Set([
+  ".",
+  "..",
+  "facets",
+  "generated",
+  "uploaded",
+  "favorites",
+  "collections"
+]);
+
+const EXTENSION_MIME_MAP: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  svg: "image/svg+xml",
+  avif: "image/avif"
+};
+
+export function inferImageMimeType(
+  extension?: string | null,
+  url?: string | null
+): { extension: string; mimeType: string } {
+  let ext = (extension ?? "").trim().replace(/^\./, "").toLowerCase();
+  if (!ext && url) {
+    const match = url.split(/[?#]/)[0]?.match(/\.([a-zA-Z0-9]{2,5})$/);
+    if (match) ext = match[1].toLowerCase();
+  }
+  if (!ext) ext = "png";
+  return {
+    extension: ext,
+    mimeType: EXTENSION_MIME_MAP[ext] ?? "application/octet-stream"
+  };
+}
+
+export interface ImageDirEntry {
+  dirName: string;
+  item: AidImageLibraryItem;
+}
+
+export function buildImageDirMap(items: ReadonlyArray<AidImageLibraryItem>): ImageDirEntry[] {
+  const used = new Set<string>();
+  const result: ImageDirEntry[] = [];
+
+  for (const item of items) {
+    let base = sanitizeSegment(item.title, item.id);
+    if (RESERVED_IMAGE_NAMES.has(base)) {
+      base = `${base}_item`;
+    }
+    let candidate = base;
+    if (used.has(candidate)) {
+      let suffix = 2;
+      while (used.has(`${base}__${suffix}`)) {
+        suffix += 1;
+      }
+      candidate = `${base}__${suffix}`;
+    }
+    used.add(candidate);
+    result.push({ dirName: candidate, item });
+  }
+
+  return result;
+}
+
+export function resolveImageOriginUrl(rawUrl: string, webOrigin?: string): string {
+  if (!rawUrl || !webOrigin) return rawUrl;
+  if (rawUrl.startsWith("/")) {
+    return `${webOrigin.replace(/\/+$/, "")}${rawUrl}`;
+  }
+  return rawUrl;
+}
+
+export function projectImageJson(item: AidImageLibraryItem, webOrigin?: string): Record<string, unknown> {
+  return {
+    id: item.id,
+    title: item.title,
+    description: item.description ?? null,
+    url: item.url,
+    thumbnailUrl: item.thumbnailUrl,
+    fallbackUrls: item.fallbackUrls ?? [],
+    source: item.source,
+    favorite: item.favorite,
+    collections: item.collections ?? [],
+    origin: item.origin
+      ? {
+          ...item.origin,
+          url: resolveImageOriginUrl(item.origin.url, webOrigin)
+        }
+      : null,
+    usageType: item.usageType,
+    usageLabel: item.usageLabel,
+    width: item.width ?? null,
+    height: item.height ?? null,
+    bytes: item.bytes ?? null,
+    extension: item.extension ?? null,
+    model: item.model ?? null,
+    field: item.field ?? null,
+    createdAt: item.createdAt ?? null
+  };
+}
+
+export interface AidImageLibraryServiceOptions {
+  graphql: GraphQLTransport;
+  http: HttpTransport;
+  cacheTtlMs: number;
+  imageLibraryLimit: number;
+  getWebOrigin?: () => string | undefined;
+  now?: () => number;
+}
+
+/**
+ * Encapsulates AI Dungeon `imageLibrary` GraphQL queries, mutations, and VFS projection
+ * so `AidDriver` stays modular and binary fetches route cleanly through `HttpTransport`.
+ */
+export class AidImageLibraryService {
+  private readonly graphql: GraphQLTransport;
+  private readonly http: HttpTransport;
+  private readonly cache: InodeCache;
+  private readonly imageLibraryLimit: number;
+  private readonly getWebOrigin?: () => string | undefined;
+
+  constructor(options: AidImageLibraryServiceOptions) {
+    this.graphql = options.graphql;
+    this.http = options.http;
+    this.imageLibraryLimit = Math.max(1, options.imageLibraryLimit);
+    this.getWebOrigin = options.getWebOrigin;
+    this.cache = new InodeCache({
+      maxEntries: 512,
+      ttlMs: options.cacheTtlMs,
+      now: options.now
+    });
+  }
+
+  invalidateAll(): void {
+    this.cache.clear();
+  }
+
+  async listLibrary(ownerId: string, signal?: AbortSignal): Promise<AidImageLibrarySnapshot> {
+    return this.cache.getOrLoad(`library:${ownerId}`, async () => {
+      const pageSize = Math.min(100, this.imageLibraryLimit);
+      const collected = await collectCursorPages<AidImageLibraryItem>(
+        async (cursor) => {
+          const data = await this.graphql.request<{
+            imageLibrary?: {
+              items?: AidImageLibraryItem[];
+              endCursor?: string | null;
+              hasNextPage?: boolean;
+            };
+          }>(
+            "ImageLibrary",
+            QUERY_IMAGE_LIBRARY,
+            { ownerId, first: pageSize, ...(cursor ? { after: cursor } : {}) },
+            signal
+          );
+          const page = data?.imageLibrary;
+          return {
+            items: page?.items ?? [],
+            endCursor: page?.endCursor ?? null,
+            hasNextPage: Boolean(page?.hasNextPage)
+          };
+        },
+        { limit: this.imageLibraryLimit, signal }
+      );
+      return {
+        items: collected.items,
+        endCursor: collected.endCursor,
+        hasNextPage: collected.hasNextPage,
+        limit: this.imageLibraryLimit
+      };
+    });
+  }
+
+  async getFacets(ownerId: string, signal?: AbortSignal): Promise<AidImageLibraryFacets | null> {
+    return this.cache.getOrLoad(`facets:${ownerId}`, async () => {
+      const data = await this.graphql.request<{ imageLibraryFacets?: AidImageLibraryFacets | null }>(
+        "ImageLibraryFacets",
+        QUERY_IMAGE_LIBRARY_FACETS,
+        { ownerId },
+        signal
+      );
+      return data?.imageLibraryFacets ?? null;
+    });
+  }
+
+  async loadImageBytes(
+    item: AidImageLibraryItem,
+    virtualPath: string,
+    signal?: AbortSignal
+  ): Promise<Uint8Array> {
+    return this.cache.getOrLoad(`blob:${item.id}`, async () => {
+      const urls = [item.url, ...(item.fallbackUrls ?? []), item.thumbnailUrl].filter(Boolean);
+      const result = await fetchBinaryAsset(this.http, urls, signal, virtualPath);
+      return result.bytes;
+    });
+  }
+
+  async resolveItemBySegment(
+    ownerId: string,
+    segment: string,
+    signal?: AbortSignal
+  ): Promise<{ dirName: string; item: AidImageLibraryItem } | undefined> {
+    const snapshot = await this.listLibrary(ownerId, signal);
+    const dirMap = buildImageDirMap(snapshot.items);
+    const direct = dirMap.find((entry) => entry.dirName === segment);
+    if (direct) return direct;
+    const byId = dirMap.find((entry) => entry.item.id === segment);
+    return byId;
+  }
+
+  async resolveNode(
+    ownerId: string,
+    ownerUsername: string,
+    subSegments: string[],
+    fullPath: string,
+    followFinalSymlink: boolean,
+    signal?: AbortSignal
+  ): Promise<AidImageVirtualNode> {
+    const snapshot = await this.listLibrary(ownerId, signal);
+    const dirMap = buildImageDirMap(snapshot.items);
+    const webOrigin = this.getWebOrigin?.();
+
+    const makeFacetsJson = async (): Promise<string> => {
+      const facets = await this.getFacets(ownerId, signal);
+      return toJsonText({
+        ...(facets ?? {}),
+        loadedCount: snapshot.items.length,
+        hasNextPage: snapshot.hasNextPage,
+        limit: snapshot.limit
+      });
+    };
+
+    if (subSegments.length === 0) {
+      const entries: VFSDirEntry[] = [
+        { name: "collections", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername },
+        { name: "facets", type: "file", size: 0, modeTag: "j:ro", owner: ownerUsername },
+        { name: "favorites", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername },
+        { name: "generated", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername },
+        { name: "uploaded", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername },
+        ...dirMap.map(({ dirName, item }): VFSDirEntry => {
+          const jsonText = toJsonText(projectImageJson(item, webOrigin));
+          return {
+            name: dirName,
+            type: "directory",
+            size: byteLength(jsonText),
+            mtime: parseDate(item.createdAt),
+            modeTag: "j:rw",
+            owner: ownerUsername,
+            entityId: item.id
+          };
+        })
+      ];
+      return {
+        kind: "dir",
+        modeTag: "d:dir",
+        unbounded: snapshot.hasNextPage,
+        owner: ownerUsername,
+        entries
+      };
+    }
+
+    const head = subSegments[0];
+
+    if (head === "facets" && subSegments.length === 1) {
+      return {
+        kind: "file",
+        content: await makeFacetsJson(),
+        modeTag: "j:ro",
+        owner: ownerUsername
+      };
+    }
+
+    if (head === "generated" || head === "uploaded" || head === "favorites") {
+      const filtered = dirMap.filter(({ item }) => {
+        if (head === "generated") return item.source === "GENERATED";
+        if (head === "uploaded") return item.source === "UPLOADED";
+        return Boolean(item.favorite);
+      });
+      if (subSegments.length === 1) {
+        return {
+          kind: "dir",
+          modeTag: "d:dir",
+          owner: ownerUsername,
+          entries: filtered.map(({ dirName, item }) => ({
+            name: dirName,
+            type: "symlink",
+            target: `../${dirName}`,
+            mtime: parseDate(item.createdAt),
+            modeTag: "link",
+            owner: ownerUsername,
+            entityId: item.id
+          }))
+        };
+      }
+      const match = filtered.find((entry) => entry.dirName === subSegments[1]);
+      if (!match) {
+        throw VFSError.enoent(fullPath);
+      }
+      if (subSegments.length === 2 && !followFinalSymlink) {
+        return {
+          kind: "symlink",
+          target: `../${match.dirName}`,
+          mtime: parseDate(match.item.createdAt),
+          modeTag: "link",
+          owner: ownerUsername,
+          entityId: match.item.id
+        };
+      }
+      return this.resolveNode(
+        ownerId,
+        ownerUsername,
+        [match.dirName, ...subSegments.slice(2)],
+        fullPath,
+        followFinalSymlink,
+        signal
+      );
+    }
+
+    if (head === "collections") {
+      const collectionMap = new Map<string, ImageDirEntry[]>();
+      for (const entry of dirMap) {
+        for (const col of entry.item.collections ?? []) {
+          const safeCol = sanitizeSegment(col, "collection");
+          const bucket = collectionMap.get(safeCol);
+          if (bucket) bucket.push(entry);
+          else collectionMap.set(safeCol, [entry]);
+        }
+      }
+
+      if (subSegments.length === 1) {
+        const entries: VFSDirEntry[] = Array.from(collectionMap.keys())
+          .sort((a, b) => a.localeCompare(b))
+          .map((name) => ({
+            name,
+            type: "directory",
+            size: 0,
+            modeTag: "d:dir",
+            owner: ownerUsername
+          }));
+        return { kind: "dir", modeTag: "d:dir", owner: ownerUsername, entries };
+      }
+
+      const colName = subSegments[1];
+      const bucket = collectionMap.get(colName);
+      if (!bucket) {
+        throw VFSError.enoent(fullPath);
+      }
+      if (subSegments.length === 2) {
+        return {
+          kind: "dir",
+          modeTag: "d:dir",
+          owner: ownerUsername,
+          entries: bucket.map(({ dirName, item }) => ({
+            name: dirName,
+            type: "symlink",
+            target: `../../${dirName}`,
+            mtime: parseDate(item.createdAt),
+            modeTag: "link",
+            owner: ownerUsername,
+            entityId: item.id
+          }))
+        };
+      }
+      const match = bucket.find((entry) => entry.dirName === subSegments[2]);
+      if (!match) {
+        throw VFSError.enoent(fullPath);
+      }
+      if (subSegments.length === 3 && !followFinalSymlink) {
+        return {
+          kind: "symlink",
+          target: `../../${match.dirName}`,
+          mtime: parseDate(match.item.createdAt),
+          modeTag: "link",
+          owner: ownerUsername,
+          entityId: match.item.id
+        };
+      }
+      return this.resolveNode(
+        ownerId,
+        ownerUsername,
+        [match.dirName, ...subSegments.slice(3)],
+        fullPath,
+        followFinalSymlink,
+        signal
+      );
+    }
+
+    const match = dirMap.find((entry) => entry.dirName === head) ?? dirMap.find((e) => e.item.id === head);
+    if (!match) {
+      throw VFSError.enoent(fullPath);
+    }
+
+    const item = match.item;
+    const mtime = parseDate(item.createdAt);
+    const projected = projectImageJson(item, webOrigin);
+    const jsonText = toJsonText(projected);
+    const { extension, mimeType } = inferImageMimeType(item.extension, item.url);
+
+    if (subSegments.length === 1) {
+      const scalarEntries: VFSDirEntry[] = [
+        {
+          name: "file",
+          type: "file",
+          size: item.bytes ?? 0,
+          mtime,
+          modeTag: "f:ro",
+          owner: ownerUsername,
+          entityId: item.id,
+          metadata: { extension, mimeType, binary: true }
+        },
+        ...Object.entries(projected).map(([key, val]): VFSDirEntry => {
+          const isObj = typeof val === "object" && val !== null;
+          const serialized = isObj ? toJsonText(val) : String(val ?? "");
+          return {
+            name: key,
+            type: "file",
+            size: byteLength(serialized),
+            mtime,
+            modeTag: isObj ? "j:ro" : "f:ro",
+            owner: ownerUsername
+          };
+        })
+      ];
+      return {
+        kind: "dir",
+        modeTag: "j:rw",
+        jsonContent: jsonText,
+        mtime,
+        owner: ownerUsername,
+        entityId: item.id,
+        entries: scalarEntries
+      };
+    }
+
+    const child = subSegments[1];
+    if (child === "file" && subSegments.length === 2) {
+      return {
+        kind: "file",
+        content: "",
+        loadBinary: () => this.loadImageBytes(item, fullPath, signal),
+        mtime,
+        modeTag: "f:ro",
+        owner: ownerUsername,
+        entityId: item.id,
+        metadata: { extension, mimeType, binary: true }
+      };
+    }
+
+    if (subSegments.length === 2 && child in projected) {
+      const val = projected[child];
+      const isObj = typeof val === "object" && val !== null;
+      return {
+        kind: "file",
+        content: isObj ? toJsonText(val) : String(val ?? ""),
+        mtime,
+        modeTag: isObj ? "j:ro" : "f:ro",
+        owner: ownerUsername
+      };
+    }
+
+    throw VFSError.enoent(fullPath);
+  }
+}

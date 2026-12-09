@@ -25,6 +25,7 @@ import {
   parseStoryCardJson,
   serializeStoryCardJson
 } from "./index.js";
+import { AidImageLibraryService } from "./images.js";
 import {
   buildCardFileMap,
   buildContainerDirMap,
@@ -293,7 +294,13 @@ type VirtualNode =
       mtime?: Date;
       entityId?: string;
     } & NodeDisplayProps)
-  | ({ kind: "file"; content: string; mtime?: Date; entityId?: string } & NodeDisplayProps)
+  | ({
+      kind: "file";
+      content: string;
+      loadBinary?: () => Promise<Uint8Array>;
+      mtime?: Date;
+      entityId?: string;
+    } & NodeDisplayProps)
   | ({ kind: "symlink"; target: string; mtime?: Date; entityId?: string } & NodeDisplayProps);
 
 type AdventureScalarField =
@@ -705,6 +712,7 @@ export class AidDriver implements SchemanixDriver {
 
   private readonly sdk: AIDGraphQLClient;
   private readonly httpTransport: HttpTransport;
+  private readonly imageService: AidImageLibraryService;
   private readonly getWebOriginFn?: () => string | undefined;
   private activeAdventureShortId?: string;
   private readonly getActiveAdventureShortIdFn?: () => string | null | undefined;
@@ -786,6 +794,14 @@ export class AidDriver implements SchemanixDriver {
     this.moderationPollIntervalMs = Math.max(0, options.moderationPollIntervalMs ?? 1500);
     this.moderationTimeoutMs = Math.max(100, options.moderationTimeoutMs ?? 60_000);
     this.now = options.now ?? (() => Date.now());
+    this.imageService = new AidImageLibraryService({
+      graphql: options.transport,
+      http: this.httpTransport,
+      cacheTtlMs: this.cacheTtlMs,
+      imageLibraryLimit: this.imageLibraryLimit,
+      getWebOrigin: this.getWebOriginFn,
+      now: this.now
+    });
   }
 
   bindEnv(getEnv: (key: string) => string | undefined): void {
@@ -844,6 +860,10 @@ export class AidDriver implements SchemanixDriver {
       }
 
       const area = segments[2];
+      if (area === "images") {
+        this.imageService.invalidateAll();
+        return;
+      }
       if (area === "trash") {
         if (segments[3] === "adventures") {
           if (segments.length <= 4) {
@@ -2267,6 +2287,7 @@ export class AidDriver implements SchemanixDriver {
             entityId: user?.id,
             entries: [
               { name: "adventures", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
+              { name: "images", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
               { name: "profile", type: "file", size: byteLength(profileText), mtime, modeTag: "j:ro", owner: currentUsername },
               { name: "scenarios", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
               { name: "settings", type: "file", size: byteLength(settingsText), mtime, modeTag: "j:rw", owner: currentUsername },
@@ -2281,6 +2302,19 @@ export class AidDriver implements SchemanixDriver {
         }
         if (area === "settings" && segments.length === 3) {
           return { kind: "file", content: settingsText, mtime, modeTag: "j:rw", owner: currentUsername, entityId: user?.id };
+        }
+        if (area === "images") {
+          if (!user?.id) {
+            throw VFSError.eacces(norm, "EACCES: authenticated user id required for image library");
+          }
+          return this.imageService.resolveNode(
+            user.id,
+            currentUsername,
+            segments.slice(3),
+            norm,
+            followFinalSymlink,
+            signal
+          );
         }
         if (area === "trash") {
           if (segments.length === 3) {
@@ -3081,6 +3115,10 @@ export class AidDriver implements SchemanixDriver {
     }
     if (node.kind !== "file") {
       throw VFSError.enoent(path);
+    }
+    if (node.loadBinary) {
+      const bytes = await node.loadBinary();
+      return encoding === "binary" ? bytes : textDecoder.decode(bytes);
     }
     if (encoding === "binary") {
       return textEncoder.encode(node.content);

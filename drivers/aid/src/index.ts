@@ -3,6 +3,7 @@ import type { AidStoryCardLike } from "./slug.js";
 
 export * from "./slug.js";
 export * from "./queries.js";
+export * from "./images.js";
 export * from "./AidDriver.js";
 export { assertPublishAllowed } from "aid-connector/sdk";
 

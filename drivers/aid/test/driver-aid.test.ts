@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SchemanixVFS, type GraphQLTransport } from "@schemanix/core";
+import { FetchHttpTransport, SchemanixVFS, type GraphQLTransport } from "@schemanix/core";
 import {
   AID_DEFAULT_ENDPOINT,
   AidDriver,
@@ -1412,5 +1412,215 @@ describe("@schemanix/driver-aid", () => {
       .map((c) => (c.variables.input as Record<string, unknown>)?.key);
     expect(modKeys.length).toBeGreaterThanOrEqual(3);
     expect(new Set(modKeys).size).toBe(1);
+  });
+
+  it("projects /home/<user>/images with virtual views, bounded pagination, origin-agnostic URLs, and lazy binary downloads", async () => {
+    const gqlCalls: Array<{ operationName: string; variables: Record<string, unknown> }> = [];
+    const httpCalls: string[] = [];
+
+    const allImages = [
+      {
+        id: "img-1",
+        url: "https://images.aidungeon.com/user_content/u1/hero.png",
+        thumbnailUrl: "https://images.aidungeon.com/user_content/u1/hero_thumb.png",
+        fallbackUrls: [],
+        title: "hero-banner.png",
+        description: null,
+        createdAt: "2026-11-12T02:55:19.716Z",
+        source: "UPLOADED",
+        favorite: true,
+        origin: {
+          contentType: "scenario",
+          shortId: "SCN-1",
+          title: "Inner Entity",
+          url: "/scenario/SCN-1/inner-entity"
+        },
+        usageType: "other",
+        usageLabel: "Use not recorded",
+        width: 1024,
+        height: 512,
+        bytes: 4,
+        extension: "png",
+        model: null,
+        collections: ["Banners", "Featured"],
+        field: null
+      },
+      {
+        id: "img-2",
+        url: "https://images.aidungeon.com/user_content/u1/hero2.png",
+        thumbnailUrl: "https://images.aidungeon.com/user_content/u1/hero2_thumb.png",
+        fallbackUrls: [],
+        title: "hero-banner.png",
+        description: "Generated castle",
+        createdAt: "2026-11-12T03:00:00.000Z",
+        source: "GENERATED",
+        favorite: false,
+        origin: null,
+        usageType: "see",
+        usageLabel: "See command",
+        width: 512,
+        height: 512,
+        bytes: 3,
+        extension: "jpg",
+        model: "flux",
+        collections: ["Featured"],
+        field: null
+      },
+      {
+        id: "img-3",
+        url: "https://images.aidungeon.com/user_content/u1/extra.png",
+        thumbnailUrl: "https://images.aidungeon.com/user_content/u1/extra_thumb.png",
+        fallbackUrls: [],
+        title: "Extra Image",
+        description: null,
+        createdAt: "2026-11-12T04:00:00.000Z",
+        source: "GENERATED",
+        favorite: false,
+        origin: null,
+        usageType: "other",
+        usageLabel: "Use not recorded",
+        width: null,
+        height: null,
+        bytes: 2,
+        extension: "png",
+        model: null,
+        collections: [],
+        field: null
+      }
+    ];
+
+    const graphql: GraphQLTransport = {
+      async request<T>(operationName: string, _query: string, variables: Record<string, unknown> = {}): Promise<T> {
+        gqlCalls.push({ operationName, variables });
+        if (operationName === "UserContextGetUser") {
+          return {
+            user: {
+              id: "user-524",
+              username: "Random_Variable",
+              createdAt: "2026-01-01T00:00:00.000Z"
+            }
+          } as T;
+        }
+        if (operationName === "ImageLibrary") {
+          const after = variables.after as string | undefined;
+          if (!after) {
+            return {
+              imageLibrary: {
+                items: allImages.slice(0, 2),
+                endCursor: "cursor-2",
+                hasNextPage: true
+              }
+            } as T;
+          }
+          return {
+            imageLibrary: {
+              items: allImages.slice(2),
+              endCursor: null,
+              hasNextPage: false
+            }
+          } as T;
+        }
+        if (operationName === "ImageLibraryFacets") {
+          return {
+            imageLibraryFacets: {
+              total: 3,
+              partial: false,
+              origins: [],
+              usageTypes: [],
+              models: [],
+              extensions: [{ value: "png", label: "PNG", count: 2 }],
+              orientations: [],
+              collections: [{ value: "Featured", label: "Featured", count: 2 }]
+            }
+          } as T;
+        }
+        throw new Error(`Unexpected GraphQL op: ${operationName}`);
+      }
+    };
+
+    const http = new FetchHttpTransport({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        httpCalls.push(url);
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+          status: 200,
+          headers: { "content-type": "image/png" }
+        });
+      }
+    });
+
+    const driver = new AidDriver({
+      transport: graphql,
+      httpTransport: http,
+      getWebOrigin: () => "https://beta.aidungeon.com",
+      imageLibraryLimit: 2
+    });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    const homeEntries = await vfs.readdir("/home/Random_Variable");
+    expect(homeEntries.map((e) => e.name)).toContain("images");
+
+    const imageEntries = await vfs.readdir("/home/Random_Variable/images");
+    const names = imageEntries.map((e) => e.name);
+    expect(names).toEqual(
+      expect.arrayContaining([
+        "collections",
+        "facets",
+        "favorites",
+        "generated",
+        "uploaded",
+        "hero-banner.png",
+        "hero-banner.png__2"
+      ])
+    );
+    // Bounded by imageLibraryLimit: 2 (img-3 is not loaded)
+    expect(names).not.toContain("Extra Image");
+    // Listing /images must NOT download binary image bytes
+    expect(httpCalls).toEqual([]);
+
+    const facets = JSON.parse((await vfs.readFile("/home/Random_Variable/images/facets", "utf-8")) as string);
+    expect(facets.total).toBe(3);
+    expect(facets.loadedCount).toBe(2);
+    expect(facets.hasNextPage).toBe(true);
+    expect(facets.limit).toBe(2);
+
+    const favEntries = await vfs.readdir("/home/Random_Variable/images/favorites");
+    expect(favEntries.map((e) => e.name)).toEqual(["hero-banner.png"]);
+    expect(await vfs.readlink("/home/Random_Variable/images/favorites/hero-banner.png")).toBe("../hero-banner.png");
+
+    const genEntries = await vfs.readdir("/home/Random_Variable/images/generated");
+    expect(genEntries.map((e) => e.name)).toEqual(["hero-banner.png__2"]);
+
+    const colEntries = await vfs.readdir("/home/Random_Variable/images/collections/Featured");
+    expect(colEntries.map((e) => e.name)).toEqual(["hero-banner.png", "hero-banner.png__2"]);
+
+    // Origin URL uses getWebOrigin (beta.aidungeon.com), never hardcoded play.aidungeon.com
+    const meta = JSON.parse(
+      (await vfs.readFile("/home/Random_Variable/images/hero-banner.png", "utf-8")) as string
+    );
+    expect(meta.origin.url).toBe("https://beta.aidungeon.com/scenario/SCN-1/inner-entity");
+
+    // Lazy binary download + blob caching
+    const fileStat = await vfs.stat("/home/Random_Variable/images/hero-banner.png/file");
+    expect(fileStat.metadata).toEqual({ extension: "png", mimeType: "image/png", binary: true });
+    expect(httpCalls).toEqual([]);
+
+    const bytes1 = (await vfs.readFile(
+      "/home/Random_Variable/images/hero-banner.png/file",
+      "binary"
+    )) as Uint8Array;
+    const bytes2 = (await vfs.readFile(
+      "/home/Random_Variable/images/hero-banner.png/file",
+      "binary"
+    )) as Uint8Array;
+    expect(Array.from(bytes1)).toEqual([0x89, 0x50, 0x4e, 0x47]);
+    expect(Array.from(bytes2)).toEqual([0x89, 0x50, 0x4e, 0x47]);
+    expect(httpCalls).toEqual(["https://images.aidungeon.com/user_content/u1/hero.png"]);
+
+    // Cache invalidation re-fetches on next read
+    driver.invalidatePath("/home/Random_Variable/images");
+    await vfs.readFile("/home/Random_Variable/images/hero-banner.png/file", "binary");
+    expect(httpCalls.length).toBe(2);
   });
 });
