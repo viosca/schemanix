@@ -1,4 +1,4 @@
-import type { GraphQLTransport, HttpTransport } from "./index.js";
+import { VFSError, type GraphQLTransport, type HttpTransport } from "./index.js";
 
 export interface FetchGraphQLTransportOptions {
   endpoint: string;
@@ -201,4 +201,117 @@ export class FetchHttpTransport implements HttpTransport {
 
     return response;
   }
+}
+
+export interface BinaryAssetResult {
+  bytes: Uint8Array;
+  contentType?: string;
+}
+
+/**
+ * Fetches a binary asset from the first succeeding URL in `urls` using `HttpTransport`,
+ * mapping HTTP status codes and abort signals to standard POSIX `VFSError` instances.
+ */
+export async function fetchBinaryAsset(
+  transport: HttpTransport,
+  urls: string[],
+  signal?: AbortSignal,
+  virtualPath = ""
+): Promise<BinaryAssetResult> {
+  const candidates = urls.map((u) => u.trim()).filter(Boolean);
+  if (candidates.length === 0) {
+    throw VFSError.enoent(virtualPath || "(empty url)");
+  }
+
+  let lastError: unknown;
+  for (const url of candidates) {
+    if (signal?.aborted) {
+      throw VFSError.eintr(virtualPath);
+    }
+
+    try {
+      const response = await transport.fetch(url, { method: "GET", signal });
+      if (response.ok) {
+        const buffer = await response.arrayBuffer();
+        const contentType = response.headers.get("content-type")?.trim() || undefined;
+        return { bytes: new Uint8Array(buffer), contentType };
+      }
+      if (response.status === 404 || response.status === 410) {
+        lastError = VFSError.enoent(virtualPath || url);
+        continue;
+      }
+      if (response.status === 401 || response.status === 403) {
+        lastError = VFSError.eacces(virtualPath || url);
+        continue;
+      }
+      lastError = new Error(`HTTP ${response.status} ${response.statusText} fetching ${url}`);
+    } catch (err) {
+      if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+        throw VFSError.eintr(virtualPath);
+      }
+      lastError = err;
+    }
+  }
+
+  if (lastError instanceof Error) {
+    throw lastError;
+  }
+  throw new Error(`Failed to fetch binary asset: ${candidates[0]}`);
+}
+
+export interface CursorPage<TItem> {
+  items: TItem[];
+  endCursor?: string | null;
+  hasNextPage?: boolean;
+}
+
+export interface CollectCursorPagesOptions {
+  limit?: number;
+  signal?: AbortSignal;
+}
+
+export interface CollectedCursorPages<TItem> {
+  items: TItem[];
+  endCursor: string | null;
+  hasNextPage: boolean;
+}
+
+/**
+ * Collects Relay-style cursor-paginated results up to `limit` items while honoring `AbortSignal`.
+ */
+export async function collectCursorPages<TItem>(
+  fetchPage: (cursor: string | null) => Promise<CursorPage<TItem>>,
+  options: CollectCursorPagesOptions = {}
+): Promise<CollectedCursorPages<TItem>> {
+  const limit = Math.max(1, options.limit ?? 200);
+  const items: TItem[] = [];
+  let cursor: string | null = null;
+  let hasNextPage = false;
+
+  while (items.length < limit) {
+    if (options.signal?.aborted) {
+      throw VFSError.eintr();
+    }
+    const page = await fetchPage(cursor);
+    const pageItems = page.items ?? [];
+    for (const item of pageItems) {
+      items.push(item);
+      if (items.length >= limit) break;
+    }
+
+    const nextCursor = page.endCursor ?? null;
+    const more = Boolean(page.hasNextPage) && Boolean(nextCursor) && nextCursor !== cursor && pageItems.length > 0;
+
+    if (items.length >= limit) {
+      hasNextPage = Boolean(page.hasNextPage) || pageItems.length > (limit - (items.length - pageItems.length));
+      cursor = nextCursor;
+      break;
+    }
+
+    cursor = nextCursor;
+    hasNextPage = more;
+    if (!more) break;
+  }
+
+  return { items, endCursor: cursor, hasNextPage };
 }

@@ -244,7 +244,7 @@ Windows Explorer, WebDAV (`<D:collection/>`), and Windows NT (`FILE_ATTRIBUTE_DI
 ### Session 7: Cross-Driver Binary Media Assets & AID `~/images` Library (`[In Progress]`)
 *Goal: Provide a domain-neutral binary asset fetch & WebDAV projection contract in `@schemanix/core` and expose AI Dungeon's `imageLibrary` under `/home/<user>/images` across `play`, `beta`, and `alpha`.*
 
-- [ ] **Milestone 7.1 (Checkpoint 1): Core Binary Asset Helper, Cursor Pagination, WebDAV MIME Fix & Web `HttpTransport`**
+- [x] **Milestone 7.1 (Checkpoint 1): Core Binary Asset Helper, Cursor Pagination, WebDAV MIME Fix & Web `HttpTransport`**
   - Add domain-neutral `fetchBinaryAsset(transport, urls, signal)` and generic `collectCursorPages(...)` cursor pagination helper in `@schemanix/core` (`transport.ts`) with `AbortSignal` and POSIX `ENOENT`/`EACCES`/`EINTR` mapping (Rules 1, 4, 5).
   - Standardize `VFSStat.metadata` (`mimeType`, `extension`, `binary`) and update `inferContentType` in `@schemanix/cli` WebDAV `projection.ts` so binary assets never get `; charset=utf-8` appended.
   - Wire `HttpTransport` + `getWebOrigin` in `@schemanix/cli` (`driver-registry.ts`) and `@schemanix/web` (`aid-bridge.ts`, with `GM_xmlhttpRequest` fallback for cross-origin CDN fetches across `play`/`beta`/`alpha`).

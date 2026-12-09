@@ -11,6 +11,7 @@ import {
   createWebDavServer,
   decodeWinSegment,
   encodeWinSegment,
+  inferContentType,
   isOsProbeFilename,
   isTempSaveFilename
 } from "@schemanix/cli";
@@ -1140,5 +1141,34 @@ describe("@schemanix/cli WebDAV server", () => {
     );
     expect(secGet.status).toBe(200);
     expect((await secGet.text()).trim()).toBe("== Early life and education ==\nBorn in Maida Vale.");
+  });
+
+  it("does not append charset=utf-8 to binary or image/* content types in inferContentType", () => {
+    expect(
+      inferContentType("file.png", false, {
+        type: "file",
+        size: 128,
+        mtime: new Date(),
+        metadata: { mimeType: "image/png", extension: "png", binary: true }
+      })
+    ).toBe("image/png");
+
+    expect(
+      inferContentType("blob", false, {
+        type: "file",
+        size: 128,
+        mtime: new Date(),
+        metadata: { binary: true }
+      })
+    ).toBe("application/octet-stream");
+
+    expect(
+      inferContentType("summary.md", false, {
+        type: "file",
+        size: 64,
+        mtime: new Date(),
+        metadata: { mimeType: "text/markdown" }
+      })
+    ).toBe("text/markdown; charset=utf-8");
   });
 });

@@ -87,7 +87,15 @@ export function inferContentType(osName: string, isCollection: boolean, stat?: V
   if (isCollection) return "httpd/unix-directory";
   const mime = stat?.metadata?.mimeType;
   if (typeof mime === "string" && mime) {
-    return mime.includes("charset") ? mime : `${mime}; charset=utf-8`;
+    const isBinary =
+      stat?.metadata?.binary === true ||
+      /^(image|audio|video)\//i.test(mime) ||
+      /^application\/octet-stream/i.test(mime);
+    if (isBinary || mime.includes("charset")) return mime;
+    return `${mime}; charset=utf-8`;
+  }
+  if (stat?.metadata?.binary === true) {
+    return "application/octet-stream";
   }
   const lower = osName.toLowerCase();
   if (lower.endsWith(".json")) return "application/json; charset=utf-8";

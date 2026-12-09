@@ -1,4 +1,5 @@
 import {
+  FetchHttpTransport,
   VFSError,
   dirname,
   joinPath,
@@ -9,6 +10,7 @@ import {
   type DriverManualTopicSpec,
   type DriverStatColumnSpec,
   type GraphQLTransport,
+  type HttpTransport,
   type SchemanixDriver,
   type VFSDirEntry,
   type VFSEncoding,
@@ -42,13 +44,16 @@ export interface AidMutationEvent {
 
 export interface AidDriverOptions {
   transport: GraphQLTransport;
+  httpTransport?: HttpTransport;
   endpoint?: string;
+  getWebOrigin?: () => string | undefined;
   activeAdventureShortId?: string;
   getActiveAdventureShortId?: () => string | null | undefined;
   onMutation?: (event: AidMutationEvent) => void;
   allowPublish?: boolean;
   cacheTtlMs?: number;
   searchLimit?: number;
+  imageLibraryLimit?: number;
   actionPollIntervalMs?: number;
   actionTimeoutMs?: number;
   moderationPollIntervalMs?: number;
@@ -699,6 +704,8 @@ export class AidDriver implements SchemanixDriver {
   ];
 
   private readonly sdk: AIDGraphQLClient;
+  private readonly httpTransport: HttpTransport;
+  private readonly getWebOriginFn?: () => string | undefined;
   private activeAdventureShortId?: string;
   private readonly getActiveAdventureShortIdFn?: () => string | null | undefined;
   private readonly onMutation?: (event: AidMutationEvent) => void;
@@ -706,6 +713,7 @@ export class AidDriver implements SchemanixDriver {
   private envGetter?: (key: string) => string | undefined;
   private readonly cacheTtlMs: number;
   private readonly searchLimit: number;
+  private readonly imageLibraryLimit: number;
   private readonly actionPollIntervalMs: number;
   private readonly actionTimeoutMs: number;
   private readonly moderationPollIntervalMs: number;
@@ -765,11 +773,14 @@ export class AidDriver implements SchemanixDriver {
       endpoint: options.endpoint,
       allowPublish: this.allowPublishOpt
     });
+    this.httpTransport = options.httpTransport ?? new FetchHttpTransport();
+    this.getWebOriginFn = options.getWebOrigin;
     this.activeAdventureShortId = options.activeAdventureShortId;
     this.getActiveAdventureShortIdFn = options.getActiveAdventureShortId;
     this.onMutation = options.onMutation;
     this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? 30_000);
     this.searchLimit = Math.max(1, options.searchLimit ?? 100);
+    this.imageLibraryLimit = Math.max(1, options.imageLibraryLimit ?? 200);
     this.actionPollIntervalMs = Math.max(0, options.actionPollIntervalMs ?? 1000);
     this.actionTimeoutMs = Math.max(100, options.actionTimeoutMs ?? 90_000);
     this.moderationPollIntervalMs = Math.max(0, options.moderationPollIntervalMs ?? 1500);

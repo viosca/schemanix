@@ -22,6 +22,7 @@ export class InodeCache {
   private readonly now: () => number;
   private readonly store = new Map<string, CacheEntry<unknown>>();
   private readonly entityIds = new Map<string, string>();
+  private readonly inFlight = new Map<string, Promise<unknown>>();
 
   constructor(options: InodeCacheOptions = {}) {
     this.maxEntries = Math.max(1, options.maxEntries ?? 1000);
@@ -56,6 +57,31 @@ export class InodeCache {
       value,
       expiresAt: this.now() + ttlMs
     });
+  }
+
+  /**
+   * Returns a cached value if fresh, or deduplicates concurrent `loader()` calls for the same key.
+   */
+  async getOrLoad<T>(key: string, loader: () => Promise<T>, ttlMs = this.ttlMs): Promise<T> {
+    const cached = this.get<T>(key);
+    if (cached !== undefined) return cached;
+
+    const pending = this.inFlight.get(key) as Promise<T> | undefined;
+    if (pending) return pending;
+
+    const promise = loader()
+      .then((value) => {
+        this.set(key, value, ttlMs);
+        return value;
+      })
+      .finally(() => {
+        if (this.inFlight.get(key) === promise) {
+          this.inFlight.delete(key);
+        }
+      });
+
+    this.inFlight.set(key, promise);
+    return promise;
   }
 
   getStat(path: string): VFSStat | undefined {
@@ -166,5 +192,6 @@ export class InodeCache {
   clear(): void {
     this.store.clear();
     this.entityIds.clear();
+    this.inFlight.clear();
   }
 }

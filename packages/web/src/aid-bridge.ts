@@ -1,4 +1,10 @@
-import { FetchGraphQLTransport, type GraphQLTransport, type SchemanixVFS } from "@schemanix/core";
+import {
+  FetchGraphQLTransport,
+  FetchHttpTransport,
+  type GraphQLTransport,
+  type HttpTransport,
+  type SchemanixVFS
+} from "@schemanix/core";
 import { AidDriver, type AidMutationEvent } from "@schemanix/driver-aid";
 import type { ShellSession } from "@schemanix/shell";
 import { BrowserAidAuth, type BrowserAidAuthOptions } from "aid-connector/browser-auth";
@@ -43,6 +49,7 @@ export interface AidWebAppOptions {
   hotkey?: string;
   trapKeyboardEvents?: boolean;
   endpoint?: string;
+  httpTransport?: HttpTransport;
   bridge?: AidQolBridgeLike | null;
   getAuthToken?: () => Promise<string | null | undefined>;
   fetchImpl?: typeof fetch;
@@ -231,10 +238,57 @@ export function createAidWebApp(options: AidWebAppOptions = {}): AidWebApp {
     }
   };
 
+  const browserFetch = options.fetchImpl ?? (win?.fetch ? win.fetch.bind(win) : globalThis.fetch.bind(globalThis));
+  const gmXhr = (globalThis as { GM_xmlhttpRequest?: (details: Record<string, unknown>) => void }).GM_xmlhttpRequest;
+  const httpTransport: HttpTransport =
+    options.httpTransport ??
+    new FetchHttpTransport({
+      fetchImpl: async (input, init) => {
+        try {
+          return await browserFetch(input, init);
+        } catch (err) {
+          if (typeof gmXhr !== "function" || (init?.signal?.aborted)) {
+            throw err;
+          }
+          const targetUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          return new Promise<Response>((resolve, reject) => {
+            gmXhr({
+              method: init?.method ?? "GET",
+              url: targetUrl,
+              responseType: "arraybuffer",
+              onload: (res: { status?: number; statusText?: string; response?: ArrayBuffer; responseHeaders?: string }) => {
+                const headers = new Headers();
+                for (const line of String(res.responseHeaders ?? "").split(/\r?\n/)) {
+                  const idx = line.indexOf(":");
+                  if (idx > 0) {
+                    headers.append(line.slice(0, idx).trim(), line.slice(idx + 1).trim());
+                  }
+                }
+                resolve(
+                  new Response(res.response ?? new ArrayBuffer(0), {
+                    status: res.status ?? 200,
+                    statusText: res.statusText ?? "OK",
+                    headers
+                  })
+                );
+              },
+              onerror: () => reject(err),
+              onabort: () => reject(new DOMException("Aborted", "AbortError"))
+            });
+          });
+        }
+      }
+    });
+
   let host!: WebSchemanixHost;
 
   const aidDriver = new AidDriver({
     transport,
+    httpTransport,
+    getWebOrigin: () => {
+      const origin = win?.location?.origin;
+      return origin && origin !== "null" ? origin : undefined;
+    },
     getActiveAdventureShortId: () => currentContext.adventureShortId,
     onMutation: (event: AidMutationEvent) => {
       const activeMatch =

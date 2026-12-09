@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { SchemanixDriver } from "@schemanix/core";
+import { FetchHttpTransport, type SchemanixDriver } from "@schemanix/core";
 import { AidDriver } from "@schemanix/driver-aid";
 import { MediaWikiDriver, resolveSiteEndpointCandidates } from "@schemanix/driver-mediawiki";
 import { createAidClient } from "./aid-auth.js";
@@ -195,6 +195,7 @@ registerCliDriver({
     });
     return new AidDriver({
       transport: client,
+      httpTransport: new FetchHttpTransport(),
       endpoint: client.endpoint,
       activeAdventureShortId: ctx.activeAdventureShortId,
       allowPublish

@@ -7,7 +7,9 @@ import {
   TokenBucketLimiter,
   VFSError,
   basename,
+  collectCursorPages,
   dirname,
+  fetchBinaryAsset,
   isJsonModeTag,
   normalizePath,
   resolvePath,
@@ -572,5 +574,81 @@ describe("@schemanix/core", () => {
     const anonVfs = new SchemanixVFS();
     anonVfs.mount("/", anonDriver);
     expect(await anonVfs.resolveHomeDirectory()).toBeNull();
+  });
+
+  it("fetches binary assets with fallback URLs, POSIX error mapping, and AbortSignal", async () => {
+    const seenUrls: string[] = [];
+    const transport = new FetchHttpTransport({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        seenUrls.push(url);
+        if (url.includes("primary")) {
+          return new Response("missing", { status: 404 });
+        }
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+          status: 200,
+          headers: { "content-type": "image/png" }
+        });
+      }
+    });
+
+    const asset = await fetchBinaryAsset(
+      transport,
+      ["https://cdn.example.test/primary.png", "https://cdn.example.test/fallback.png"],
+      undefined,
+      "/images/test/file"
+    );
+    expect(seenUrls).toEqual([
+      "https://cdn.example.test/primary.png",
+      "https://cdn.example.test/fallback.png"
+    ]);
+    expect(Array.from(asset.bytes)).toEqual([0x89, 0x50, 0x4e, 0x47]);
+    expect(asset.contentType).toBe("image/png");
+
+    const deniedTransport = new FetchHttpTransport({
+      fetchImpl: async () => new Response("denied", { status: 403 })
+    });
+    await expect(
+      fetchBinaryAsset(deniedTransport, ["https://cdn.example.test/secret.png"], undefined, "/images/secret")
+    ).rejects.toMatchObject({ code: "EACCES" });
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(
+      fetchBinaryAsset(transport, ["https://cdn.example.test/fallback.png"], aborted.signal, "/images/aborted")
+    ).rejects.toMatchObject({ code: "EINTR" });
+  });
+
+  it("collects bounded Relay-style cursor pages and deduplicates concurrent InodeCache.getOrLoad", async () => {
+    const pages: Record<string, { items: number[]; endCursor: string | null; hasNextPage: boolean }> = {
+      START: { items: [1, 2], endCursor: "c1", hasNextPage: true },
+      c1: { items: [3, 4], endCursor: "c2", hasNextPage: true },
+      c2: { items: [5, 6], endCursor: null, hasNextPage: false }
+    };
+    const requestedCursors: Array<string | null> = [];
+    const collected = await collectCursorPages(
+      async (cursor) => {
+        requestedCursors.push(cursor);
+        return pages[cursor ?? "START"];
+      },
+      { limit: 3 }
+    );
+    expect(requestedCursors).toEqual([null, "c1"]);
+    expect(collected.items).toEqual([1, 2, 3]);
+    expect(collected.hasNextPage).toBe(true);
+
+    const cache = new InodeCache({ ttlMs: 1000 });
+    let loads = 0;
+    const loader = async () => {
+      loads += 1;
+      await new Promise((r) => setTimeout(r, 10));
+      return { ok: loads };
+    };
+    const [a, b] = await Promise.all([cache.getOrLoad("k1", loader), cache.getOrLoad("k1", loader)]);
+    const c = await cache.getOrLoad("k1", loader);
+    expect(loads).toBe(1);
+    expect(a).toEqual({ ok: 1 });
+    expect(b).toEqual({ ok: 1 });
+    expect(c).toEqual({ ok: 1 });
   });
 });
