@@ -14297,6 +14297,7 @@ WARNING: This link could potentially be dangerous`)) {
     }
     return /* @__PURE__ */ new Date(0);
   }
+  var MUTABLE_IMAGE_FIELDS = /* @__PURE__ */ new Set(["title", "favorite", "collections"]);
   var RESERVED_IMAGE_NAMES = /* @__PURE__ */ new Set([
     ".",
     "..",
@@ -14718,13 +14719,14 @@ WARNING: This link could potentially be dangerous`)) {
           },
           ...Object.entries(projected).map(([key, val]) => {
             const isObj = typeof val === "object" && val !== null;
+            const isWritable = MUTABLE_IMAGE_FIELDS.has(key);
             const serialized = isObj ? toJsonText(val) : String(val ?? "");
             return {
               name: key,
               type: "file",
               size: byteLength(serialized),
               mtime,
-              modeTag: isObj ? "j:ro" : "f:ro",
+              modeTag: isObj ? isWritable ? "j:rw" : "j:ro" : isWritable ? "f:rw" : "f:ro",
               owner: ownerUsername
             };
           })
@@ -14755,11 +14757,12 @@ WARNING: This link could potentially be dangerous`)) {
       if (subSegments.length === 2 && child in projected) {
         const val = projected[child];
         const isObj = typeof val === "object" && val !== null;
+        const isWritable = MUTABLE_IMAGE_FIELDS.has(child);
         return {
           kind: "file",
           content: isObj ? toJsonText(val) : String(val ?? ""),
           mtime,
-          modeTag: isObj ? "j:ro" : "f:ro",
+          modeTag: isObj ? isWritable ? "j:rw" : "j:ro" : isWritable ? "f:rw" : "f:ro",
           owner: ownerUsername
         };
       }

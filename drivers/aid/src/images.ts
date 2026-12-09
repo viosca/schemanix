@@ -219,6 +219,8 @@ function parseDate(raw?: string | null): Date {
   return new Date(0);
 }
 
+const MUTABLE_IMAGE_FIELDS = new Set(["title", "favorite", "collections"]);
+
 const RESERVED_IMAGE_NAMES = new Set([
   ".",
   "..",
@@ -729,13 +731,14 @@ export class AidImageLibraryService {
         },
         ...Object.entries(projected).map(([key, val]): VFSDirEntry => {
           const isObj = typeof val === "object" && val !== null;
+          const isWritable = MUTABLE_IMAGE_FIELDS.has(key);
           const serialized = isObj ? toJsonText(val) : String(val ?? "");
           return {
             name: key,
             type: "file",
             size: byteLength(serialized),
             mtime,
-            modeTag: isObj ? "j:ro" : "f:ro",
+            modeTag: isObj ? (isWritable ? "j:rw" : "j:ro") : isWritable ? "f:rw" : "f:ro",
             owner: ownerUsername
           };
         })
@@ -768,11 +771,12 @@ export class AidImageLibraryService {
     if (subSegments.length === 2 && child in projected) {
       const val = projected[child];
       const isObj = typeof val === "object" && val !== null;
+      const isWritable = MUTABLE_IMAGE_FIELDS.has(child);
       return {
         kind: "file",
         content: isObj ? toJsonText(val) : String(val ?? ""),
         mtime,
-        modeTag: isObj ? "j:ro" : "f:ro",
+        modeTag: isObj ? (isWritable ? "j:rw" : "j:ro") : isWritable ? "f:rw" : "f:ro",
         owner: ownerUsername
       };
     }

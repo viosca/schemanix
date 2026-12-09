@@ -1604,6 +1604,10 @@ describe("@schemanix/driver-aid", () => {
     // Lazy binary download + blob caching
     const fileStat = await vfs.stat("/home/Random_Variable/images/hero-banner.png/file");
     expect(fileStat.metadata).toEqual({ extension: "png", mimeType: "image/png", binary: true });
+    expect((await vfs.stat("/home/Random_Variable/images/hero-banner.png/title")).modeTag).toBe("f:rw");
+    expect((await vfs.stat("/home/Random_Variable/images/hero-banner.png/favorite")).modeTag).toBe("f:rw");
+    expect((await vfs.stat("/home/Random_Variable/images/hero-banner.png/collections")).modeTag).toBe("j:rw");
+    expect((await vfs.stat("/home/Random_Variable/images/hero-banner.png/url")).modeTag).toBe("f:ro");
     expect(httpCalls).toEqual([]);
 
     const bytes1 = (await vfs.readFile(
