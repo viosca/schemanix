@@ -429,6 +429,104 @@ export class AidImageLibraryService {
     return byId;
   }
 
+  async updateImageMetadata(
+    ownerId: string,
+    item: AidImageLibraryItem,
+    patch: { title?: string; favorite?: boolean; collections?: string[] },
+    signal?: AbortSignal
+  ): Promise<void> {
+    const hasTitleOrFav = patch.title !== undefined || patch.favorite !== undefined;
+    if (hasTitleOrFav) {
+      await this.graphql.request(
+        "UpdateImageLibraryImages",
+        MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES,
+        {
+          ownerId,
+          ids: [item.id],
+          ...(patch.title !== undefined ? { title: patch.title } : {}),
+          ...(patch.favorite !== undefined ? { favorite: patch.favorite } : {})
+        },
+        signal
+      );
+    }
+
+    if (patch.collections !== undefined) {
+      const prev = new Set(item.collections ?? []);
+      const next = new Set(patch.collections);
+      for (const col of next) {
+        if (!prev.has(col)) {
+          await this.graphql.request(
+            "UpdateImageLibraryImages",
+            MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES,
+            { ownerId, ids: [item.id], addToCollection: col },
+            signal
+          );
+        }
+      }
+      for (const col of prev) {
+        if (!next.has(col)) {
+          await this.graphql.request(
+            "UpdateImageLibraryImages",
+            MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES,
+            { ownerId, ids: [item.id], removeFromCollection: col },
+            signal
+          );
+        }
+      }
+    }
+
+    this.invalidateAll();
+  }
+
+  async renameImage(
+    ownerId: string,
+    oldSegment: string,
+    newTitle: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const match = await this.resolveItemBySegment(ownerId, oldSegment, signal);
+    if (!match) {
+      throw VFSError.enoent(oldSegment);
+    }
+    await this.graphql.request(
+      "UpdateImageLibraryImages",
+      MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES,
+      { ownerId, ids: [match.item.id], title: newTitle },
+      signal
+    );
+    this.invalidateAll();
+  }
+
+  async setFavorite(id: string, favorite: boolean, signal?: AbortSignal): Promise<void> {
+    await this.graphql.request(
+      "SetImageLibraryFavorite",
+      MUTATION_SET_IMAGE_LIBRARY_FAVORITE,
+      { id, favorite },
+      signal
+    );
+    this.invalidateAll();
+  }
+
+  async softRemoveImage(ownerId: string, id: string, signal?: AbortSignal): Promise<void> {
+    await this.graphql.request(
+      "SetImageLibraryRemoved",
+      MUTATION_SET_IMAGE_LIBRARY_REMOVED,
+      { id, ownerId, removed: true },
+      signal
+    );
+    this.invalidateAll();
+  }
+
+  async deleteCollection(ownerId: string, name: string, signal?: AbortSignal): Promise<void> {
+    await this.graphql.request(
+      "DeleteImageLibraryCollection",
+      MUTATION_DELETE_IMAGE_LIBRARY_COLLECTION,
+      { ownerId, name },
+      signal
+    );
+    this.invalidateAll();
+  }
+
   async resolveNode(
     ownerId: string,
     ownerUsername: string,

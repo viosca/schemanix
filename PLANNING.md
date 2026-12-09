@@ -252,7 +252,7 @@ Windows Explorer, WebDAV (`<D:collection/>`), and Windows NT (`FILE_ATTRIBUTE_DI
   - Add `drivers/aid/src/images.ts` with `imageLibrary` & `imageLibraryFacets` GraphQL queries, bounded `imageLibraryLimit` cursor pagination via `collectCursorPages` (default `200`, Rule 6), and TTL + in-flight dedupe metadata/blob caching.
   - Expose `/home/<user>/images/` (`facets`, `generated/`, `uploaded/`, `favorites/`, `collections/<name>/`, and collision-safe `<Title>` `j:rw` nodes with `<Title>/file` binary `f:ro` download via `fetchBinaryAsset`).
   - Add unit tests against mock GraphQL + `HttpTransport` and verify `play`/`beta`/`alpha` origin-agnostic behavior.
-- [ ] **Milestone 7.3 (Checkpoint 3): `~/images` Mutations — Rename, Favorite, Collections & Soft-Remove**
+- [x] **Milestone 7.3 (Checkpoint 3): `~/images` Mutations — Rename, Favorite, Collections & Soft-Remove**
   - Implement atomic `rename` (`mv ~/images/<Old> ~/images/<New>`) via `updateImageLibraryImages` preserving `id` (Rule 2).
   - Implement `writeFile` updates for `favorite` and `collections` (`addToCollection`/`removeFromCollection`).
   - Implement `unlink` (`setImageLibraryRemoved(removed: true)` soft-delete on `~/images/<Title>` and `setImageLibraryFavorite(false)` on `favorites/<Title>`) and `rmdir` (`deleteImageLibraryCollection` on `collections/<Col>`) with cache invalidation (Rules 6, 7).

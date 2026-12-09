@@ -1623,4 +1623,140 @@ describe("@schemanix/driver-aid", () => {
     await vfs.readFile("/home/Random_Variable/images/hero-banner.png/file", "binary");
     expect(httpCalls.length).toBe(2);
   });
+
+  it("supports ~/images rename, favorite toggle, collection diffing, soft-remove, and collection rmdir", async () => {
+    const gqlCalls: Array<{ operationName: string; variables: Record<string, unknown> }> = [];
+    let images = [
+      {
+        id: "img-10",
+        url: "https://images.aidungeon.com/user_content/u1/castle.png",
+        thumbnailUrl: "https://images.aidungeon.com/user_content/u1/castle_thumb.png",
+        fallbackUrls: [],
+        title: "Castle",
+        description: null,
+        createdAt: "2026-11-12T02:55:19.716Z",
+        source: "GENERATED",
+        favorite: true,
+        origin: null,
+        usageType: "other",
+        usageLabel: "Use not recorded",
+        width: 512,
+        height: 512,
+        bytes: 4,
+        extension: "png",
+        model: "flux",
+        collections: ["KeepCol", "OldCol"],
+        field: null
+      }
+    ];
+
+    const graphql: GraphQLTransport = {
+      async request<T>(operationName: string, _query: string, variables: Record<string, unknown> = {}): Promise<T> {
+        gqlCalls.push({ operationName, variables });
+        if (operationName === "UserContextGetUser") {
+          return {
+            user: {
+              id: "user-524",
+              username: "Random_Variable",
+              createdAt: "2026-01-01T00:00:00.000Z"
+            }
+          } as T;
+        }
+        if (operationName === "ImageLibrary") {
+          return {
+            imageLibrary: {
+              items: images,
+              endCursor: null,
+              hasNextPage: false
+            }
+          } as T;
+        }
+        if (operationName === "UpdateImageLibraryImages") {
+          const ids = (variables.ids as string[]) ?? [];
+          images = images.map((img) => {
+            if (!ids.includes(img.id)) return img;
+            let nextCols = [...img.collections];
+            if (typeof variables.addToCollection === "string" && !nextCols.includes(variables.addToCollection)) {
+              nextCols.push(variables.addToCollection);
+            }
+            if (typeof variables.removeFromCollection === "string") {
+              nextCols = nextCols.filter((c) => c !== variables.removeFromCollection);
+            }
+            return {
+              ...img,
+              ...(typeof variables.title === "string" ? { title: variables.title } : {}),
+              ...(typeof variables.favorite === "boolean" ? { favorite: variables.favorite } : {}),
+              collections: nextCols
+            };
+          });
+          return {
+            updateImageLibraryImages: { code: 200, success: true, message: "OK", updatedCount: 1, continueAfter: null }
+          } as T;
+        }
+        if (operationName === "SetImageLibraryFavorite") {
+          images = images.map((img) =>
+            img.id === variables.id ? { ...img, favorite: Boolean(variables.favorite) } : img
+          );
+          return {
+            setImageLibraryFavorite: { code: 200, success: true, message: "OK", image: { id: variables.id, favorite: variables.favorite } }
+          } as T;
+        }
+        if (operationName === "SetImageLibraryRemoved") {
+          if (variables.removed) {
+            images = images.filter((img) => img.id !== variables.id);
+          }
+          return {
+            setImageLibraryRemoved: { code: 200, success: true, message: "OK" }
+          } as T;
+        }
+        if (operationName === "DeleteImageLibraryCollection") {
+          const colName = variables.name as string;
+          images = images.map((img) => ({
+            ...img,
+            collections: img.collections.filter((c) => c !== colName)
+          }));
+          return {
+            deleteImageLibraryCollection: { code: 200, success: true, message: "OK", updatedCount: 1, continueAfter: null }
+          } as T;
+        }
+        throw new Error(`Unexpected GraphQL op: ${operationName}`);
+      }
+    };
+
+    const driver = new AidDriver({ transport: graphql });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    // 1. Atomic rename preserves id
+    await vfs.rename("/home/Random_Variable/images/Castle", "/home/Random_Variable/images/Dark Keep");
+    const afterRename = await vfs.readdir("/home/Random_Variable/images");
+    expect(afterRename.map((e) => e.name)).toContain("Dark Keep");
+    expect(afterRename.map((e) => e.name)).not.toContain("Castle");
+
+    // 2. Un-favorite via favorites/ unlink
+    await vfs.unlink("/home/Random_Variable/images/favorites/Dark Keep");
+    expect(await vfs.readdir("/home/Random_Variable/images/favorites")).toEqual([]);
+    expect(images[0].favorite).toBe(false);
+
+    // 3. Re-favorite via scalar field write
+    await vfs.writeFile("/home/Random_Variable/images/Dark Keep/favorite", "true\n");
+    expect(images[0].favorite).toBe(true);
+
+    // 4. Update collections via JSON writeFile
+    await vfs.writeFile(
+      "/home/Random_Variable/images/Dark Keep",
+      JSON.stringify({ collections: ["KeepCol", "NewCol"] })
+    );
+    expect(images[0].collections).toEqual(["KeepCol", "NewCol"]);
+
+    // 5. Delete collection via rmdir
+    await vfs.rmdir("/home/Random_Variable/images/collections/NewCol");
+    expect(images[0].collections).toEqual(["KeepCol"]);
+
+    // 6. Soft-remove image via unlink
+    await vfs.unlink("/home/Random_Variable/images/Dark Keep");
+    expect(images).toEqual([]);
+    const removeCall = gqlCalls.find((c) => c.operationName === "SetImageLibraryRemoved");
+    expect(removeCall?.variables).toEqual({ id: "img-10", ownerId: "user-524", removed: true });
+  });
 });

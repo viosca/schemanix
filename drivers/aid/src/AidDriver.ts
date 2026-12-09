@@ -409,6 +409,23 @@ type ParsedTarget =
     }
   | {
       kind: "settings";
+    }
+  | {
+      kind: "imageItem";
+      segment: string;
+    }
+  | {
+      kind: "imageItemField";
+      segment: string;
+      field: string;
+    }
+  | {
+      kind: "imageFavorite";
+      segment: string;
+    }
+  | {
+      kind: "imageCollection";
+      collection: string;
     };
 
 const ADVENTURE_ACTION_SINKS = new Set<AdventureActionType>(["do", "say", "story", "continue"]);
@@ -2812,6 +2829,37 @@ export class AidDriver implements SchemanixDriver {
     if (area === "profile") {
       throw VFSError.erofs(rawPath);
     }
+    if (area === "images") {
+      if (segments.length === 3) {
+        throw VFSError.enotsup("mutate images root", rawPath);
+      }
+      const imgSeg = segments[3];
+      if (imgSeg === "facets") {
+        throw VFSError.erofs(rawPath);
+      }
+      if (imgSeg === "favorites") {
+        if (segments.length === 5) {
+          return { kind: "imageFavorite", segment: segments[4] };
+        }
+        throw VFSError.enotsup("mutate images favorites", rawPath);
+      }
+      if (imgSeg === "collections") {
+        if (segments.length === 5) {
+          return { kind: "imageCollection", collection: segments[4] };
+        }
+        throw VFSError.enotsup("mutate images collections", rawPath);
+      }
+      if (imgSeg === "generated" || imgSeg === "uploaded") {
+        throw VFSError.enotsup(`mutate images ${imgSeg}`, rawPath);
+      }
+      if (segments.length === 4) {
+        return { kind: "imageItem", segment: imgSeg };
+      }
+      if (segments.length === 5) {
+        return { kind: "imageItemField", segment: imgSeg, field: segments[4] };
+      }
+      throw VFSError.enotsup("mutate images", rawPath);
+    }
     if (segments.length < 4) {
       throw VFSError.enotsup("mutate", rawPath);
     }
@@ -3236,6 +3284,79 @@ export class AidDriver implements SchemanixDriver {
         this.invalidatePath(path);
       }
       return;
+    }
+
+    if (target.kind === "imageItem") {
+      const user = await this.getUser(signal);
+      if (!user?.id) throw VFSError.eacces(path);
+      const match = await this.imageService.resolveItemBySegment(user.id, target.segment, signal);
+      if (!match) throw VFSError.enoent(path);
+      let parsed: Record<string, unknown>;
+      try {
+        const obj = JSON.parse(text);
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+          throw new Error("Expected JSON object");
+        }
+        parsed = obj as Record<string, unknown>;
+      } catch (err) {
+        throw VFSError.einval(
+          path,
+          `EINVAL: invalid image JSON: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      const patch: { title?: string; favorite?: boolean; collections?: string[] } = {};
+      if (typeof parsed.title === "string" && parsed.title !== match.item.title) {
+        patch.title = parsed.title;
+      }
+      if (typeof parsed.favorite === "boolean" && parsed.favorite !== match.item.favorite) {
+        patch.favorite = parsed.favorite;
+      }
+      if (Array.isArray(parsed.collections)) {
+        patch.collections = parsed.collections.map((c) => String(c));
+      }
+      await this.imageService.updateImageMetadata(user.id, match.item, patch, signal);
+      return;
+    }
+
+    if (target.kind === "imageItemField") {
+      const user = await this.getUser(signal);
+      if (!user?.id) throw VFSError.eacces(path);
+      const match = await this.imageService.resolveItemBySegment(user.id, target.segment, signal);
+      if (!match) throw VFSError.enoent(path);
+
+      if (target.field === "title") {
+        const nextTitle = text.replace(/\r?\n$/, "");
+        await this.imageService.updateImageMetadata(user.id, match.item, { title: nextTitle }, signal);
+        return;
+      }
+      if (target.field === "favorite") {
+        const trimmed = text.trim().toLowerCase();
+        if (trimmed !== "true" && trimmed !== "false") {
+          throw VFSError.einval(path, `EINVAL: expected boolean 'true' or 'false' for favorite`);
+        }
+        await this.imageService.setFavorite(match.item.id, trimmed === "true", signal);
+        return;
+      }
+      if (target.field === "collections") {
+        let cols: string[];
+        try {
+          const parsed = JSON.parse(text);
+          if (!Array.isArray(parsed)) throw new Error("Expected JSON array");
+          cols = parsed.map((c) => String(c));
+        } catch (err) {
+          throw VFSError.einval(
+            path,
+            `EINVAL: invalid collections JSON array: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+        await this.imageService.updateImageMetadata(user.id, match.item, { collections: cols }, signal);
+        return;
+      }
+      throw VFSError.erofs(path);
+    }
+
+    if (target.kind === "imageFavorite" || target.kind === "imageCollection") {
+      throw VFSError.enotsup("writeFile", path);
     }
 
     if (target.kind === "card") {
@@ -3666,6 +3787,21 @@ export class AidDriver implements SchemanixDriver {
     const oldTarget = await this.parseMutableTarget(oldPath, signal);
     const newTarget = await this.parseMutableTarget(newPath, signal);
 
+    if (oldTarget.kind === "imageItem" && newTarget.kind === "imageItem") {
+      const user = await this.getUser(signal);
+      if (!user?.id) throw VFSError.eacces(oldPath);
+      const nextTitle = unsanitizeSegment(newTarget.segment);
+      try {
+        await this.imageService.renameImage(user.id, oldTarget.segment, nextTitle, signal);
+      } catch (err) {
+        if (err instanceof VFSError && err.code === "ENOENT") {
+          throw VFSError.enoent(oldPath);
+        }
+        throw err;
+      }
+      return;
+    }
+
     if (oldTarget.kind === "card" && newTarget.kind === "card") {
       if (oldTarget.field || newTarget.field) {
         throw VFSError.enotsup("rename storyCard field", oldPath);
@@ -3821,6 +3957,24 @@ export class AidDriver implements SchemanixDriver {
       return;
     }
 
+    if (target.kind === "imageItem") {
+      const user = await this.getUser(signal);
+      if (!user?.id) throw VFSError.eacces(path);
+      const match = await this.imageService.resolveItemBySegment(user.id, target.segment, signal);
+      if (!match) throw VFSError.enoent(path);
+      await this.imageService.softRemoveImage(user.id, match.item.id, signal);
+      return;
+    }
+
+    if (target.kind === "imageFavorite") {
+      const user = await this.getUser(signal);
+      if (!user?.id) throw VFSError.eacces(path);
+      const match = await this.imageService.resolveItemBySegment(user.id, target.segment, signal);
+      if (!match || !match.item.favorite) throw VFSError.enoent(path);
+      await this.imageService.setFavorite(match.item.id, false, signal);
+      return;
+    }
+
     if (target.kind === "container" && !target.inTrash) {
       if (target.contentType === "adventure") {
         await this.sdk.deleteAdventure(target.shortId, signal);
@@ -3841,6 +3995,12 @@ export class AidDriver implements SchemanixDriver {
 
   async rmdir(path: string, signal?: AbortSignal): Promise<void> {
     const target = await this.parseMutableTarget(path, signal);
+    if (target.kind === "imageCollection") {
+      const user = await this.getUser(signal);
+      if (!user?.id) throw VFSError.eacces(path);
+      await this.imageService.deleteCollection(user.id, unsanitizeSegment(target.collection), signal);
+      return;
+    }
     if (target.kind === "container" && !target.inTrash) {
       await this.unlink(path, signal);
       return;
