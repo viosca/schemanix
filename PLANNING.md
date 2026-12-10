@@ -271,6 +271,9 @@ Windows Explorer, WebDAV (`<D:collection/>`), and Windows NT (`FILE_ATTRIBUTE_DI
 - [ ] **`@schemanix/driver-loc`**: Library of Congress & Chronicling America (`/collections/`, `/items/<id>/pages/`, `?fo=json` + IIIF manifests).
 - [ ] **`@schemanix/driver-public-media`**: Public Radio & Public Television Archives (AAPB, IA TV News, PBS/NPR/PRX episodes, `segments/` time-sliced transcripts).
 
+### Future Horizons: Cloud Storage & Media Drivers (`[Planned]`)
+- [ ] **`@schemanix/driver-gdrive`**: Google Drive API v3 (`files`, folders `d:dir`, shortcuts as symlinks, binary `?alt=media` reads & multipart/resumable uploads, `mv` via `addParents`/`removeParents`, `/trash/`, `/search/`), enabling `cp` between Drive photo directories and AI Dungeon (`~/images`, `~/scenarios/<Title>/image`).
+
 ---
 
 ## 🔒 Safety & Guardrail Checklist
