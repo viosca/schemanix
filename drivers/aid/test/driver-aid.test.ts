@@ -1031,9 +1031,9 @@ describe("@schemanix/driver-aid", () => {
     await expect(vfs.mkdir("/search/Bad")).rejects.toMatchObject({ code: "EROFS" });
     await expect(vfs.mkdir("/home/Random_Variable/adventures/Bad")).rejects.toMatchObject({ code: "ENOTSUP" });
 
-    // act/{do,say,story,continue,last}
+    // act/{do,say,story,continue,see,last}
     const actDir = await vfs.readdir("/home/Random_Variable/adventures/Live Lab/act");
-    expect(actDir.map((e) => e.name).sort()).toEqual(["continue", "do", "last", "say", "story"]);
+    expect(actDir.map((e) => e.name).sort()).toEqual(["continue", "do", "last", "say", "see", "story"]);
 
     // 0-byte WebDAV probe on act/do is ignored without calling ActionRequest
     await vfs.writeFile("/home/Random_Variable/adventures/Live Lab/act/do", "");
@@ -1762,5 +1762,249 @@ describe("@schemanix/driver-aid", () => {
     expect(images).toEqual([]);
     const removeCall = gqlCalls.find((c) => c.operationName === "SetImageLibraryRemoved");
     expect(removeCall?.variables).toEqual({ id: "img-10", ownerId: "user-524", removed: true });
+  });
+
+  it("supports Milestone 7.4 binary image uploads (~/images, scenario/adventure image) and act/see + getImage", async () => {
+    const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    const gqlCalls: Array<{ operationName: string; variables: Record<string, unknown> }> = [];
+    const putCalls: Array<{ url: string; method: string; contentType: string | null; byteLength: number }> = [];
+    let cooldownActive = false;
+
+    const advState: any = {
+      id: "225301505",
+      shortId: "ADV-SEE",
+      title: "See Lab",
+      description: "",
+      image: null,
+      user: { id: "user-524", username: "Random_Variable" },
+      state: { storySummary: "" },
+      storyCards: [],
+      actionWindow: [
+        { id: "0", type: "start", text: "You stand at the harbor.", imageUrl: null, imageText: null }
+      ]
+    };
+
+    const scnState: any = {
+      id: "scn-74",
+      shortId: "SCN-74",
+      title: "Cover Lab",
+      description: "",
+      image: null,
+      published: false,
+      unlisted: true,
+      isScript: false,
+      scriptsEnabled: false,
+      user: { id: "user-524", username: "Random_Variable" },
+      state: { prompt: "Test", storyCards: [], scripts: {} }
+    };
+
+    const graphql: GraphQLTransport = {
+      async request<T>(operationName: string, _query: string, variables: Record<string, unknown> = {}): Promise<T> {
+        gqlCalls.push({ operationName, variables });
+        if (operationName === "UserContextGetUser") {
+          return {
+            user: {
+              id: "user-524",
+              username: "Random_Variable",
+              createdAt: "2026-01-01T00:00:00.000Z"
+            }
+          } as T;
+        }
+        if (operationName === "SearchMyContent") {
+          const ct = (variables.input as Record<string, unknown>)?.contentType;
+          if (ct === "adventure") {
+            return {
+              search: {
+                items: [{ id: advState.id, shortId: advState.shortId, title: advState.title, contentType: "adventure" }],
+                total: 1,
+                hasMore: false
+              }
+            } as T;
+          }
+          return {
+            search: {
+              items: [{ id: scnState.id, shortId: scnState.shortId, title: scnState.title, contentType: "scenario" }],
+              total: 1,
+              hasMore: false
+            }
+          } as T;
+        }
+        if (operationName === "GetGameplayAdventure") {
+          return { adventure: advState } as T;
+        }
+        if (operationName === "GetScenarioDetails") {
+          return { scenario: scnState } as T;
+        }
+        if (operationName === "ImageLibrary") {
+          return { imageLibrary: { items: [], endCursor: null, hasNextPage: false } } as T;
+        }
+        if (operationName === "UploadAllowance") {
+          return {
+            uploadAllowance: {
+              dailyUploadCount: 1,
+              directUploadUrl: "https://api.aidungeon.com/asset-image-upload?grant=mock-grant",
+              fileId: "up-74",
+              fileUploadCooldown: cooldownActive
+            }
+          } as T;
+        }
+        if (operationName === "UpdateScenarioUpload") {
+          scnState.image = "https://images.aidungeon.com/user_content/user-524/images/uploads/cover.png";
+          return {
+            updateScenarioUpload: { code: 200, success: true, message: "OK", scenario: scnState }
+          } as T;
+        }
+        if (operationName === "UpdateAdventureUpload") {
+          advState.image = "https://images.aidungeon.com/user_content/user-524/images/uploads/adv-cover.png";
+          return {
+            updateAdventureUpload: { code: 200, success: true, message: "OK", adventure: advState }
+          } as T;
+        }
+        if (operationName === "UpdateScenarioImage") {
+          scnState.image = variables.image;
+          return {
+            updateScenarioImage: { code: 200, success: true, message: "OK", scenario: scnState }
+          } as T;
+        }
+        if (operationName === "UpdateAdventureImage") {
+          advState.image = variables.image;
+          return {
+            updateAdventureImage: { code: 200, success: true, message: "OK", adventure: advState }
+          } as T;
+        }
+        if (operationName === "ActionRequest") {
+          const inp = variables.input as Record<string, any>;
+          advState._pending = inp;
+          return { actionRequest: { success: true, message: "Action request received successfully." } } as T;
+        }
+        if (operationName === "CheckActionRequest") {
+          const p = advState._pending;
+          advState.actionWindow.push({
+            id: "1",
+            type: p.type,
+            text: p.text,
+            imageUrl: "https://images.aidungeon.com/generated_content/user-524/images/generated/lantern.jpg",
+            imageText: p.text,
+            visualGenerationId: "vis-1",
+            shareUrl: "https://images.aidungeon.com/generated_content/user-524/images/generated/lantern.jpg"
+          });
+          return { checkActionRequest: { success: true, isProcessing: false, processingState: "idle" } } as T;
+        }
+        if (operationName === "GetImage") {
+          const inp = variables.input as Record<string, any>;
+          const updated = {
+            id: inp.actionId,
+            type: "see",
+            text: "A lantern glowing through the harbor mist",
+            imageUrl: "https://images.aidungeon.com/generated_content/user-524/images/generated/lantern-v2.jpg",
+            imageText: inp.imageText,
+            visualGenerationId: "vis-2",
+            shareUrl: "https://images.aidungeon.com/generated_content/user-524/images/generated/lantern-v2.jpg"
+          };
+          advState.actionWindow[1] = updated;
+          return {
+            getImage: { code: 200, success: true, message: "Retrieved image successfully", action: updated }
+          } as T;
+        }
+        throw new Error(`Unexpected GraphQL op: ${operationName}`);
+      }
+    };
+
+    const http = new FetchHttpTransport({
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const headers = new Headers(init?.headers);
+        const bodyBytes =
+          init?.body instanceof Uint8Array
+            ? init.body
+            : init?.body instanceof ArrayBuffer
+              ? new Uint8Array(init.body)
+              : new Uint8Array();
+        putCalls.push({
+          url,
+          method: init?.method ?? "GET",
+          contentType: headers.get("content-type"),
+          byteLength: bodyBytes.byteLength
+        });
+        return new Response(
+          JSON.stringify({ filePath: "user_content/user-524/images/uploads/probe.png" }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+    });
+
+    const driver = new AidDriver({
+      transport: graphql,
+      httpTransport: http,
+      actionPollIntervalMs: 1
+    });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    // 1. Binary upload into ~/images/<name> uses uploadAllowance + PUT (Content-Type: image/png)
+    await vfs.writeFile("/home/Random_Variable/images/banner.png", PNG_BYTES);
+    expect(putCalls[0]).toEqual({
+      url: "https://api.aidungeon.com/asset-image-upload?grant=mock-grant",
+      method: "PUT",
+      contentType: "image/png",
+      byteLength: PNG_BYTES.byteLength
+    });
+    const uploadedMeta = JSON.parse(
+      (await vfs.readFile("/home/Random_Variable/images/banner.png", "utf-8")) as string
+    );
+    expect(uploadedMeta.id).toBe("up-74");
+    expect(uploadedMeta.url).toBe("https://images.aidungeon.com/user_content/user-524/images/uploads/probe.png");
+    const cachedBytes = (await vfs.readFile("/home/Random_Variable/images/banner.png/file", "binary")) as Uint8Array;
+    expect(Array.from(cachedBytes)).toEqual(Array.from(PNG_BYTES));
+
+    // 2. Binary upload + URL assignment on scenario/image and adventure/image
+    await vfs.writeFile("/home/Random_Variable/scenarios/Cover Lab/image", PNG_BYTES);
+    expect(
+      ((await vfs.readFile("/home/Random_Variable/scenarios/Cover Lab/image", "utf-8")) as string).trim()
+    ).toBe("https://images.aidungeon.com/user_content/user-524/images/uploads/cover.png");
+    await vfs.writeFile(
+      "/home/Random_Variable/scenarios/Cover Lab/image",
+      "https://images.aidungeon.com/custom-scn.png\n"
+    );
+    expect(scnState.image).toBe("https://images.aidungeon.com/custom-scn.png");
+
+    await vfs.writeFile("/home/Random_Variable/adventures/See Lab/image", PNG_BYTES);
+    expect(
+      ((await vfs.readFile("/home/Random_Variable/adventures/See Lab/image", "utf-8")) as string).trim()
+    ).toBe("https://images.aidungeon.com/user_content/user-524/images/uploads/adv-cover.png");
+
+    // 3. Cooldown & empty payload guards
+    await expect(
+      vfs.writeFile("/home/Random_Variable/images/empty.png", new Uint8Array())
+    ).rejects.toMatchObject({ code: "EINVAL" });
+    cooldownActive = true;
+    await expect(
+      vfs.writeFile("/home/Random_Variable/images/blocked.png", PNG_BYTES)
+    ).rejects.toMatchObject({ code: "EACCES" });
+    cooldownActive = false;
+
+    // 4. act/see via ActionRequest({ type: "see" }) and getImage JSON regeneration
+    await vfs.writeFile("/home/Random_Variable/adventures/See Lab/act/see", "");
+    expect(gqlCalls.filter((c) => c.operationName === "ActionRequest")).toHaveLength(0);
+
+    await vfs.writeFile(
+      "/home/Random_Variable/adventures/See Lab/act/see",
+      "A lantern glowing through the harbor mist\n"
+    );
+    const seeLast = JSON.parse(
+      (await vfs.readFile("/home/Random_Variable/adventures/See Lab/act/last", "utf-8")) as string
+    );
+    expect(seeLast.type).toBe("see");
+    expect(seeLast.imageUrl).toBe("https://images.aidungeon.com/generated_content/user-524/images/generated/lantern.jpg");
+
+    await vfs.writeFile(
+      "/home/Random_Variable/adventures/See Lab/act/see",
+      JSON.stringify({ actionId: "1", imageText: "A glowing brass lantern on a wooden pier" })
+    );
+    const regenLast = JSON.parse(
+      (await vfs.readFile("/home/Random_Variable/adventures/See Lab/act/last", "utf-8")) as string
+    );
+    expect(regenLast.imageText).toBe("A glowing brass lantern on a wooden pier");
+    expect(regenLast.imageUrl).toBe("https://images.aidungeon.com/generated_content/user-524/images/generated/lantern-v2.jpg");
   });
 });

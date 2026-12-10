@@ -151,6 +151,73 @@ export function inferImageMimeType(
   };
 }
 
+/**
+ * Inspects leading magic bytes of a binary image buffer and returns its extension/MIME type,
+ * or `null` if the payload does not match a known image signature.
+ */
+export function detectImageBytes(bytes: Uint8Array): { extension: string; mimeType: string } | null {
+  if (bytes.byteLength >= 8) {
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    ) {
+      return { extension: "png", mimeType: "image/png" };
+    }
+  }
+  if (bytes.byteLength >= 3) {
+    // JPEG: FF D8 FF
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return { extension: "jpg", mimeType: "image/jpeg" };
+    }
+  }
+  if (bytes.byteLength >= 6) {
+    // GIF87a / GIF89a
+    if (
+      bytes[0] === 0x47 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x38 &&
+      (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+      bytes[5] === 0x61
+    ) {
+      return { extension: "gif", mimeType: "image/gif" };
+    }
+  }
+  if (bytes.byteLength >= 12) {
+    // WebP: RIFF....WEBP
+    if (
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    ) {
+      return { extension: "webp", mimeType: "image/webp" };
+    }
+  }
+  return null;
+}
+
+export interface UploadedImageResult {
+  fileId: string;
+  filePath: string;
+  imageUrl: string;
+  extension: string;
+  mimeType: string;
+  bytes: number;
+  dailyUploadCount?: number;
+}
+
 export interface ImageDirEntry {
   dirName: string;
   item: AidImageLibraryItem;
@@ -237,6 +304,7 @@ export class AidImageLibraryService {
   private readonly cache: InodeCache;
   private readonly imageLibraryLimit: number;
   private readonly getWebOrigin?: () => string | undefined;
+  private readonly recentUploads: AidImageLibraryItem[] = [];
 
   constructor(options: AidImageLibraryServiceOptions) {
     this.sdk = options.sdk ?? new AIDGraphQLClient({ transport: options.graphql });
@@ -252,6 +320,120 @@ export class AidImageLibraryService {
 
   invalidateAll(): void {
     this.cache.clear();
+  }
+
+  /**
+   * Requests an AI Dungeon direct-upload grant via `uploadAllowance` and PUTs raw image bytes
+   * to `directUploadUrl`, returning the allocated `fileId` and CDN `imageUrl`.
+   */
+  async uploadBinaryImage(
+    bytes: Uint8Array,
+    filename: string,
+    virtualPath: string,
+    signal?: AbortSignal
+  ): Promise<UploadedImageResult> {
+    if (bytes.byteLength === 0) {
+      throw VFSError.einval(virtualPath, "EINVAL: cannot upload empty image payload");
+    }
+    const detected = detectImageBytes(bytes);
+    const inferred = inferImageMimeType(undefined, filename);
+    const extension = detected?.extension ?? inferred.extension;
+    const mimeType = detected?.mimeType ?? inferred.mimeType;
+    if (!mimeType.startsWith("image/")) {
+      throw VFSError.einval(virtualPath, `EINVAL: unsupported image type '${mimeType}'`);
+    }
+
+    const allowance = await this.sdk.getUploadAllowance(
+      {
+        mimeType,
+        purpose: "OPENAI_MODERATED_ASSET_IMAGE",
+        filename
+      },
+      signal
+    );
+    if (allowance?.fileUploadCooldown) {
+      throw VFSError.eacces(virtualPath, "EACCES: AI Dungeon image upload cooldown active");
+    }
+    if (!allowance?.directUploadUrl || !allowance?.fileId) {
+      throw VFSError.einval(virtualPath, "EINVAL: uploadAllowance did not return a directUploadUrl");
+    }
+
+    const bodyCopy = new Uint8Array(bytes.byteLength);
+    bodyCopy.set(bytes);
+    const putResponse = await this.http.fetch(allowance.directUploadUrl, {
+      method: "PUT",
+      headers: { "Content-Type": mimeType },
+      body: bodyCopy,
+      signal
+    });
+    if (!putResponse.ok) {
+      const errText = await putResponse.text().catch(() => "");
+      throw VFSError.einval(
+        virtualPath,
+        `EINVAL: image upload failed (${putResponse.status}): ${errText || putResponse.statusText}`
+      );
+    }
+
+    let filePath = "";
+    try {
+      const json = (await putResponse.json()) as { filePath?: string };
+      filePath = typeof json?.filePath === "string" ? json.filePath.trim() : "";
+    } catch {
+      filePath = "";
+    }
+    if (!filePath) {
+      throw VFSError.einval(virtualPath, "EINVAL: directUploadUrl did not return a filePath");
+    }
+
+    const imageUrl = /^https?:\/\//i.test(filePath)
+      ? filePath
+      : `https://images.aidungeon.com/${filePath.replace(/^\/+/, "")}`;
+
+    return {
+      fileId: allowance.fileId,
+      filePath,
+      imageUrl,
+      extension,
+      mimeType,
+      bytes: bytes.byteLength,
+      dailyUploadCount: allowance.dailyUploadCount
+    };
+  }
+
+  /**
+   * Records a newly uploaded image in the session's `~/images` view and caches its bytes so
+   * `ls`/`cat` reflect the upload immediately even before server-side origin attachment.
+   */
+  recordUploadedImage(title: string, uploaded: UploadedImageResult, bytes: Uint8Array): AidImageLibraryItem {
+    const item: AidImageLibraryItem = {
+      id: uploaded.fileId,
+      url: uploaded.imageUrl,
+      thumbnailUrl: uploaded.imageUrl,
+      fallbackUrls: [],
+      title: title || `upload.${uploaded.extension}`,
+      description: null,
+      createdAt: new Date().toISOString(),
+      source: "UPLOADED",
+      favorite: false,
+      origin: null,
+      usageType: "other",
+      usageLabel: "Uploaded via Schemanix",
+      width: null,
+      height: null,
+      bytes: uploaded.bytes,
+      extension: uploaded.extension,
+      model: null,
+      collections: [],
+      field: null
+    };
+    const existingIdx = this.recentUploads.findIndex((u) => u.id === item.id || u.url === item.url);
+    if (existingIdx >= 0) {
+      this.recentUploads.splice(existingIdx, 1);
+    }
+    this.recentUploads.unshift(item);
+    this.cache.clear();
+    this.cache.set(`blob:${item.id}`, bytes);
+    return item;
   }
 
   async listLibrary(ownerId: string, signal?: AbortSignal): Promise<AidImageLibrarySnapshot> {
@@ -272,8 +454,14 @@ export class AidImageLibraryService {
         },
         { limit: this.imageLibraryLimit, signal }
       );
+      const seenIds = new Set(collected.items.map((item) => item.id));
+      const seenUrls = new Set(collected.items.map((item) => item.url));
+      const merged = [
+        ...this.recentUploads.filter((u) => !seenIds.has(u.id) && !seenUrls.has(u.url)),
+        ...collected.items
+      ];
       return {
-        items: collected.items,
+        items: merged,
         endCursor: collected.endCursor,
         hasNextPage: collected.hasNextPage,
         limit: this.imageLibraryLimit
@@ -380,6 +568,10 @@ export class AidImageLibraryService {
 
   async softRemoveImage(ownerId: string, id: string, signal?: AbortSignal): Promise<void> {
     await this.sdk.setImageLibraryRemoved(id, ownerId, true, signal);
+    const idx = this.recentUploads.findIndex((u) => u.id === id);
+    if (idx >= 0) {
+      this.recentUploads.splice(idx, 1);
+    }
     this.invalidateAll();
   }
 

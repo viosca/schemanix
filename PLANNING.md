@@ -241,7 +241,7 @@ Windows Explorer, WebDAV (`<D:collection/>`), and Windows NT (`FILE_ATTRIBUTE_DI
 
 ---
 
-### Session 7: Cross-Driver Binary Media Assets & AID `~/images` Library (`[In Progress]`)
+### Session 7: Cross-Driver Binary Media Assets & AID `~/images` Library (`[Complete]`)
 *Goal: Provide a domain-neutral binary asset fetch & WebDAV projection contract in `@schemanix/core` and expose AI Dungeon's `imageLibrary` under `/home/<user>/images` across `play`, `beta`, and `alpha`.*
 
 - [x] **Milestone 7.1 (Checkpoint 1): Core Binary Asset Helper, Cursor Pagination, WebDAV MIME Fix & Web `HttpTransport`**
@@ -256,9 +256,9 @@ Windows Explorer, WebDAV (`<D:collection/>`), and Windows NT (`FILE_ATTRIBUTE_DI
   - Implement atomic `rename` (`mv ~/images/<Old> ~/images/<New>`) via `updateImageLibraryImages` preserving `id` (Rule 2).
   - Implement `writeFile` updates for `favorite` and `collections` (`addToCollection`/`removeFromCollection`).
   - Implement `unlink` (`setImageLibraryRemoved(removed: true)` soft-delete on `~/images/<Title>` and `setImageLibraryFavorite(false)` on `favorites/<Title>`) and `rmdir` (`deleteImageLibraryCollection` on `collections/<Col>`) with cache invalidation (Rules 6, 7).
-- [ ] **Milestone 7.4 (Future Checkpoints): Binary Upload & In-Adventure `act/see`**
-  - Probe `uploadAllowance` (`directUploadUrl`) for `writeFile` binary uploads to `~/images/`.
-  - Probe `getImage` / `actionRequest({ type: "see" })` on an ephemeral draft adventure and wire `act/see` under `adventures/<Title>/act/`.
+- [x] **Milestone 7.4 (Checkpoint 4): Binary Upload & In-Adventure `act/see`**
+  - Verified `uploadAllowance` (`directUploadUrl`) via live probe (`PUT` raw binary with `Content-Type: image/*` returns `200 { filePath }`); wired binary `writeFile` uploads for `~/images/<name>`, `scenarios/<Title>/image` (`updateScenarioUpload` / `updateScenarioImage`), and `adventures/<Title>/image` (`updateAdventureUpload` / `updateAdventureImage`).
+  - Verified `actionRequest({ type: "see" })` and `getImage` on an ephemeral draft adventure (`viewPublished: false`) and wired `adventures/<Title>/act/see` (supporting both prompt text and JSON `{ actionId, imageText }` regeneration, plus image fields on `actionWindow`/`act/last`).
 
 ---
 

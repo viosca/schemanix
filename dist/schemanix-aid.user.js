@@ -123,6 +123,7 @@
       }
       title
       description
+      image
       createdAt
       editedAt
       deletedAt
@@ -153,6 +154,11 @@
         id
         type
         text
+        imageUrl
+        imageText
+        visualGenerationId
+        shareUrl
+        createdAt
       }
     }
   }
@@ -200,6 +206,7 @@
       title
       description
       advancedDescription
+      image
       published
       unlisted
       isScript
@@ -821,6 +828,105 @@
     }
   }
 `;
+      var UPLOAD_ALLOWANCE_QUERY = `
+  query UploadAllowance($mimeType: String, $purpose: ImageUploadPurpose, $filename: String) {
+    uploadAllowance(mimeType: $mimeType, purpose: $purpose, filename: $filename) {
+      dailyUploadCount
+      directUploadUrl
+      fileId
+      fileUploadCooldown
+    }
+  }
+`;
+      var GET_IMAGE_MUTATION = `
+  mutation GetImage($input: GetImageInput) {
+    getImage(input: $input) {
+      code
+      success
+      message
+      action {
+        id
+        type
+        text
+        imageUrl
+        imageText
+        visualGenerationId
+        shareUrl
+        createdAt
+      }
+    }
+  }
+`;
+      var UPDATE_ADVENTURE_IMAGE_MUTATION = `
+  mutation UpdateAdventureImage($shortId: String!, $image: String!, $generatedImageId: String) {
+    updateAdventureImage(shortId: $shortId, image: $image, generatedImageId: $generatedImageId) {
+      code
+      success
+      message
+      rejectionCategories
+      adventure {
+        id
+        shortId
+        image
+      }
+    }
+  }
+`;
+      var UPDATE_ADVENTURE_UPLOAD_MUTATION = `
+  mutation UpdateAdventureUpload($shortId: String!, $uploadId: String!) {
+    updateAdventureUpload(shortId: $shortId, uploadId: $uploadId) {
+      code
+      success
+      message
+      rejectionCategories
+      adventure {
+        id
+        shortId
+        image
+      }
+    }
+  }
+`;
+      var UPDATE_SCENARIO_IMAGE_MUTATION = `
+  mutation UpdateScenarioImage($shortId: String, $image: String) {
+    updateScenarioImage(shortId: $shortId, image: $image) {
+      code
+      success
+      message
+      rejectionCategories
+      scenario {
+        id
+        shortId
+        image
+      }
+    }
+  }
+`;
+      var UPDATE_SCENARIO_UPLOAD_MUTATION = `
+  mutation UpdateScenarioUpload($shortId: String, $uploadId: String) {
+    updateScenarioUpload(shortId: $shortId, uploadId: $uploadId) {
+      code
+      success
+      message
+      rejectionCategories
+      scenario {
+        id
+        shortId
+        image
+      }
+    }
+  }
+`;
+      var ATTACH_IMAGE_LIBRARY_IMAGE_MUTATION = `
+  mutation AttachImageLibraryImage($id: ID!, $contentType: String!, $shortId: String!, $framingUrl: String) {
+    attachImageLibraryImage(id: $id, contentType: $contentType, shortId: $shortId, framingUrl: $framingUrl) {
+      code
+      success
+      message
+      imageUrl
+    }
+  }
+`;
       var QUERIES3 = {
         USER_QUERY,
         PUBLIC_USER_QUERY,
@@ -865,7 +971,14 @@
         UPDATE_IMAGE_LIBRARY_IMAGES_MUTATION,
         SET_IMAGE_LIBRARY_FAVORITE_MUTATION,
         SET_IMAGE_LIBRARY_REMOVED_MUTATION,
-        DELETE_IMAGE_LIBRARY_COLLECTION_MUTATION
+        DELETE_IMAGE_LIBRARY_COLLECTION_MUTATION,
+        UPLOAD_ALLOWANCE_QUERY,
+        GET_IMAGE_MUTATION,
+        UPDATE_ADVENTURE_IMAGE_MUTATION,
+        UPDATE_ADVENTURE_UPLOAD_MUTATION,
+        UPDATE_SCENARIO_IMAGE_MUTATION,
+        UPDATE_SCENARIO_UPLOAD_MUTATION,
+        ATTACH_IMAGE_LIBRARY_IMAGE_MUTATION
       };
       module.exports = {
         QUERIES: QUERIES3,
@@ -976,7 +1089,7 @@
           this.fetchImpl = options.fetchImpl || (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : null);
           this.transport = options.transport || null;
           this.allowPublish = Boolean(options.allowPublish);
-          this.userAgent = options.userAgent || "aid-connector-sdk/0.2.0";
+          this.userAgent = options.userAgent || "aid-connector-sdk/0.2.2";
         }
         async request(operationName, query, variables = {}, signalOrRetry = void 0) {
           if (!operationName) {
@@ -1492,6 +1605,71 @@
             signal
           );
           return unwrapMutationResult("DeleteImageLibraryCollection", data.deleteImageLibraryCollection);
+        }
+        async getUploadAllowance(options = {}, signal = void 0) {
+          const variables = {};
+          if (options?.mimeType) variables.mimeType = options.mimeType;
+          if (options?.purpose) variables.purpose = options.purpose;
+          if (options?.filename) variables.filename = options.filename;
+          const data = await this.request("UploadAllowance", QUERIES3.UPLOAD_ALLOWANCE_QUERY, variables, signal);
+          return data.uploadAllowance || null;
+        }
+        async getImage(input, signal = void 0) {
+          const data = await this.request("GetImage", QUERIES3.GET_IMAGE_MUTATION, { input }, signal);
+          return unwrapMutationResult("GetImage", data.getImage);
+        }
+        async updateAdventureImage(shortId, image, generatedImageId = void 0, signal = void 0) {
+          const variables = { shortId, image };
+          if (generatedImageId !== void 0) variables.generatedImageId = generatedImageId;
+          const data = await this.request(
+            "UpdateAdventureImage",
+            QUERIES3.UPDATE_ADVENTURE_IMAGE_MUTATION,
+            variables,
+            signal
+          );
+          return unwrapMutationResult("UpdateAdventureImage", data.updateAdventureImage);
+        }
+        async updateAdventureUpload(shortId, uploadId, signal = void 0) {
+          const data = await this.request(
+            "UpdateAdventureUpload",
+            QUERIES3.UPDATE_ADVENTURE_UPLOAD_MUTATION,
+            { shortId, uploadId },
+            signal
+          );
+          return unwrapMutationResult("UpdateAdventureUpload", data.updateAdventureUpload);
+        }
+        async updateScenarioImage(shortId, image, signal = void 0) {
+          const data = await this.request(
+            "UpdateScenarioImage",
+            QUERIES3.UPDATE_SCENARIO_IMAGE_MUTATION,
+            { shortId, image },
+            signal
+          );
+          return unwrapMutationResult("UpdateScenarioImage", data.updateScenarioImage);
+        }
+        async updateScenarioUpload(shortId, uploadId, signal = void 0) {
+          const data = await this.request(
+            "UpdateScenarioUpload",
+            QUERIES3.UPDATE_SCENARIO_UPLOAD_MUTATION,
+            { shortId, uploadId },
+            signal
+          );
+          return unwrapMutationResult("UpdateScenarioUpload", data.updateScenarioUpload);
+        }
+        async attachImageLibraryImage(input, signal = void 0) {
+          const variables = {
+            id: input.id,
+            contentType: input.contentType,
+            shortId: input.shortId
+          };
+          if (input.framingUrl !== void 0) variables.framingUrl = input.framingUrl;
+          const data = await this.request(
+            "AttachImageLibraryImage",
+            QUERIES3.ATTACH_IMAGE_LIBRARY_IMAGE_MUTATION,
+            variables,
+            signal
+          );
+          return unwrapMutationResult("AttachImageLibraryImage", data.attachImageLibraryImage);
         }
       };
       module.exports = {
@@ -14419,6 +14597,29 @@ WARNING: This link could potentially be dangerous`)) {
       mimeType: EXTENSION_MIME_MAP[ext] ?? "application/octet-stream"
     };
   }
+  function detectImageBytes(bytes) {
+    if (bytes.byteLength >= 8) {
+      if (bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71 && bytes[4] === 13 && bytes[5] === 10 && bytes[6] === 26 && bytes[7] === 10) {
+        return { extension: "png", mimeType: "image/png" };
+      }
+    }
+    if (bytes.byteLength >= 3) {
+      if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) {
+        return { extension: "jpg", mimeType: "image/jpeg" };
+      }
+    }
+    if (bytes.byteLength >= 6) {
+      if (bytes[0] === 71 && bytes[1] === 73 && bytes[2] === 70 && bytes[3] === 56 && (bytes[4] === 55 || bytes[4] === 57) && bytes[5] === 97) {
+        return { extension: "gif", mimeType: "image/gif" };
+      }
+    }
+    if (bytes.byteLength >= 12) {
+      if (bytes[0] === 82 && bytes[1] === 73 && bytes[2] === 70 && bytes[3] === 70 && bytes[8] === 87 && bytes[9] === 69 && bytes[10] === 66 && bytes[11] === 80) {
+        return { extension: "webp", mimeType: "image/webp" };
+      }
+    }
+    return null;
+  }
   function buildImageDirMap(items) {
     const used = /* @__PURE__ */ new Set();
     const result = [];
@@ -14479,6 +14680,7 @@ WARNING: This link could potentially be dangerous`)) {
     cache;
     imageLibraryLimit;
     getWebOrigin;
+    recentUploads = [];
     constructor(options) {
       this.sdk = options.sdk ?? new import_sdk2.AIDGraphQLClient({ transport: options.graphql });
       this.http = options.http;
@@ -14492,6 +14694,106 @@ WARNING: This link could potentially be dangerous`)) {
     }
     invalidateAll() {
       this.cache.clear();
+    }
+    /**
+     * Requests an AI Dungeon direct-upload grant via `uploadAllowance` and PUTs raw image bytes
+     * to `directUploadUrl`, returning the allocated `fileId` and CDN `imageUrl`.
+     */
+    async uploadBinaryImage(bytes, filename, virtualPath, signal) {
+      if (bytes.byteLength === 0) {
+        throw VFSError.einval(virtualPath, "EINVAL: cannot upload empty image payload");
+      }
+      const detected = detectImageBytes(bytes);
+      const inferred = inferImageMimeType(void 0, filename);
+      const extension = detected?.extension ?? inferred.extension;
+      const mimeType = detected?.mimeType ?? inferred.mimeType;
+      if (!mimeType.startsWith("image/")) {
+        throw VFSError.einval(virtualPath, `EINVAL: unsupported image type '${mimeType}'`);
+      }
+      const allowance = await this.sdk.getUploadAllowance(
+        {
+          mimeType,
+          purpose: "OPENAI_MODERATED_ASSET_IMAGE",
+          filename
+        },
+        signal
+      );
+      if (allowance?.fileUploadCooldown) {
+        throw VFSError.eacces(virtualPath, "EACCES: AI Dungeon image upload cooldown active");
+      }
+      if (!allowance?.directUploadUrl || !allowance?.fileId) {
+        throw VFSError.einval(virtualPath, "EINVAL: uploadAllowance did not return a directUploadUrl");
+      }
+      const bodyCopy = new Uint8Array(bytes.byteLength);
+      bodyCopy.set(bytes);
+      const putResponse = await this.http.fetch(allowance.directUploadUrl, {
+        method: "PUT",
+        headers: { "Content-Type": mimeType },
+        body: bodyCopy,
+        signal
+      });
+      if (!putResponse.ok) {
+        const errText = await putResponse.text().catch(() => "");
+        throw VFSError.einval(
+          virtualPath,
+          `EINVAL: image upload failed (${putResponse.status}): ${errText || putResponse.statusText}`
+        );
+      }
+      let filePath = "";
+      try {
+        const json2 = await putResponse.json();
+        filePath = typeof json2?.filePath === "string" ? json2.filePath.trim() : "";
+      } catch {
+        filePath = "";
+      }
+      if (!filePath) {
+        throw VFSError.einval(virtualPath, "EINVAL: directUploadUrl did not return a filePath");
+      }
+      const imageUrl = /^https?:\/\//i.test(filePath) ? filePath : `https://images.aidungeon.com/${filePath.replace(/^\/+/, "")}`;
+      return {
+        fileId: allowance.fileId,
+        filePath,
+        imageUrl,
+        extension,
+        mimeType,
+        bytes: bytes.byteLength,
+        dailyUploadCount: allowance.dailyUploadCount
+      };
+    }
+    /**
+     * Records a newly uploaded image in the session's `~/images` view and caches its bytes so
+     * `ls`/`cat` reflect the upload immediately even before server-side origin attachment.
+     */
+    recordUploadedImage(title, uploaded, bytes) {
+      const item = {
+        id: uploaded.fileId,
+        url: uploaded.imageUrl,
+        thumbnailUrl: uploaded.imageUrl,
+        fallbackUrls: [],
+        title: title || `upload.${uploaded.extension}`,
+        description: null,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        source: "UPLOADED",
+        favorite: false,
+        origin: null,
+        usageType: "other",
+        usageLabel: "Uploaded via Schemanix",
+        width: null,
+        height: null,
+        bytes: uploaded.bytes,
+        extension: uploaded.extension,
+        model: null,
+        collections: [],
+        field: null
+      };
+      const existingIdx = this.recentUploads.findIndex((u) => u.id === item.id || u.url === item.url);
+      if (existingIdx >= 0) {
+        this.recentUploads.splice(existingIdx, 1);
+      }
+      this.recentUploads.unshift(item);
+      this.cache.clear();
+      this.cache.set(`blob:${item.id}`, bytes);
+      return item;
     }
     async listLibrary(ownerId, signal) {
       return this.cache.getOrLoad(`library:${ownerId}`, async () => {
@@ -14511,8 +14813,14 @@ WARNING: This link could potentially be dangerous`)) {
           },
           { limit: this.imageLibraryLimit, signal }
         );
+        const seenIds = new Set(collected.items.map((item) => item.id));
+        const seenUrls = new Set(collected.items.map((item) => item.url));
+        const merged = [
+          ...this.recentUploads.filter((u) => !seenIds.has(u.id) && !seenUrls.has(u.url)),
+          ...collected.items
+        ];
         return {
-          items: collected.items,
+          items: merged,
           endCursor: collected.endCursor,
           hasNextPage: collected.hasNextPage,
           limit: this.imageLibraryLimit
@@ -14592,6 +14900,10 @@ WARNING: This link could potentially be dangerous`)) {
     }
     async softRemoveImage(ownerId, id, signal) {
       await this.sdk.setImageLibraryRemoved(id, ownerId, true, signal);
+      const idx = this.recentUploads.findIndex((u) => u.id === id);
+      if (idx >= 0) {
+        this.recentUploads.splice(idx, 1);
+      }
       this.invalidateAll();
     }
     async deleteCollection(ownerId, name, signal) {
@@ -14878,10 +15190,11 @@ WARNING: This link could potentially be dangerous`)) {
     if (!owner || owner === "unknown") return void 0;
     return `/home/${owner}/${area}/${sanitized}`;
   }
-  var ADVENTURE_ACTION_SINKS = /* @__PURE__ */ new Set(["do", "say", "story", "continue"]);
+  var ADVENTURE_ACTION_SINKS = /* @__PURE__ */ new Set(["do", "say", "story", "continue", "see"]);
   var ADVENTURE_SCALAR_FIELDS = /* @__PURE__ */ new Set([
     "title",
     "description",
+    "image",
     "memory",
     "authorsNote",
     "instructions",
@@ -14894,6 +15207,7 @@ WARNING: This link could potentially be dangerous`)) {
     "title",
     "description",
     "advancedDescription",
+    "image",
     "prompt",
     "plotEssentials",
     "authorsNote",
@@ -15126,7 +15440,7 @@ WARNING: This link could potentially be dangerous`)) {
         ],
         notes: [
           "Authenticated user creations live under /home/<user>/adventures and /home/<user>/scenarios. ~/adventures/active is only exposed when explicitly bound (the open /adventure/<shortId> browser tab in @schemanix/web, snx -a <shortId>, or $SNX_AID_ACTIVE), never falling back to continueAdventure.",
-          "Inside adventures, act/{do,say,story,continue} execute live turns and wait for completion (Ctrl+C cancels), act/last returns the latest actionWindow entry, and scripts (j:rw) manages slots & surfaces runtime .error.",
+          "Inside adventures, act/{do,say,story,continue,see} execute live turns and wait for completion (Ctrl+C cancels), act/last returns the latest actionWindow entry, and scripts (j:rw) manages slots & surfaces runtime .error.",
           "Inside owned scenarios, mkdir ~/scenarios/<Title> creates a draft, attachedScripts (j:rw) attaches/reorders/refreshes Script Manager slots, published/ exposes the live snapshot for diff -r, play (j:rw) spawns an adventure & exposes { id, shortId, title, scenarioShortId, path } without mutating active, and publish is EROFS unless --allow-publish is passed."
         ],
         examples: [
@@ -15983,6 +16297,7 @@ WARNING: This link could potentially be dangerous`)) {
       const scalarFiles = {
         title: adv.title ?? "",
         description: adv.description ?? "",
+        image: adv.image ?? "",
         memory: adv.memory ?? "",
         authorsNote: adv.authorsNote ?? "",
         instructions: instructionsText,
@@ -16002,6 +16317,7 @@ WARNING: This link could potentially be dangerous`)) {
           scenarioId: adv.scenarioId ?? null,
           title: adv.title ?? "",
           description: adv.description ?? "",
+          image: adv.image ?? null,
           memory: adv.memory ?? "",
           authorsNote: adv.authorsNote ?? "",
           instructions: instructionsText,
@@ -16078,6 +16394,15 @@ WARNING: This link could potentially be dangerous`)) {
               },
               {
                 name: "say",
+                type: "file",
+                size: 0,
+                mtime,
+                modeTag: scalarMode,
+                owner,
+                metadata: { extension: "txt", kind: "control" }
+              },
+              {
+                name: "see",
                 type: "file",
                 size: 0,
                 mtime,
@@ -16185,6 +16510,7 @@ WARNING: This link could potentially be dangerous`)) {
         title: scn.title ?? "",
         description: scn.description ?? "",
         advancedDescription: scn.advancedDescription ?? "",
+        image: scn.image ?? "",
         prompt: state.prompt ?? "",
         plotEssentials: state.plotEssentials ?? "",
         authorsNote: state.authorsNote ?? "",
@@ -16222,6 +16548,7 @@ WARNING: This link could potentially be dangerous`)) {
           title: scn.title ?? "",
           description: scn.description ?? "",
           advancedDescription: scn.advancedDescription ?? "",
+          image: scn.image ?? null,
           published: Boolean(scn.published),
           unlisted: Boolean(scn.unlisted),
           isScript: Boolean(scn.isScript),
@@ -17321,6 +17648,11 @@ WARNING: This link could potentially be dangerous`)) {
       if (target.kind === "imageItem") {
         const user = await this.getUser(signal);
         if (!user?.id) throw VFSError.eacces(path);
+        if (content instanceof Uint8Array && (detectImageBytes(content) !== null || !text.trim().startsWith("{"))) {
+          const uploaded = await this.imageService.uploadBinaryImage(content, target.segment, path, signal);
+          this.imageService.recordUploadedImage(target.segment, uploaded, content);
+          return;
+        }
         const match = await this.imageService.resolveItemBySegment(user.id, target.segment, signal);
         if (!match) throw VFSError.enoent(path);
         let parsed;
@@ -17533,6 +17865,33 @@ WARNING: This link could potentially be dangerous`)) {
               this.invalidateCatalog("adventure");
               this.emitMutation("adventure", target.shortId, "context", "write", path);
               return;
+            case "image": {
+              const isBinaryUpload = content instanceof Uint8Array && (detectImageBytes(content) !== null || !/^https?:\/\//i.test(text.trim()));
+              if (isBinaryUpload) {
+                const uploaded = await this.imageService.uploadBinaryImage(
+                  content,
+                  `${target.shortId}-cover`,
+                  path,
+                  signal
+                );
+                try {
+                  await this.sdk.updateAdventureUpload(target.shortId, uploaded.fileId, signal);
+                } catch (err) {
+                  throw VFSError.einval(path, err instanceof Error ? err.message : "Failed to attach adventure upload");
+                }
+                this.imageService.invalidateAll();
+              } else {
+                const imageUrl = text.trim();
+                if (!imageUrl) {
+                  throw VFSError.einval(path, "EINVAL: expected image URL or binary image payload");
+                }
+                await this.sdk.updateAdventureImage(target.shortId, imageUrl, void 0, signal);
+              }
+              this.invalidateAdventure(target.shortId);
+              this.invalidateCatalog("adventure");
+              this.emitMutation("adventure", target.shortId, "context", "write", path);
+              return;
+            }
             case "memory":
               await this.sdk.updateAdventurePlot({ shortId: target.shortId, memory: text }, signal);
               this.invalidateAdventure(target.shortId);
@@ -17646,6 +18005,33 @@ WARNING: This link could potentially be dangerous`)) {
             this.invalidateScenario(target.shortId);
             this.emitMutation("scenario", target.shortId, "context", "write", path);
             return;
+          case "image": {
+            const isBinaryUpload = content instanceof Uint8Array && (detectImageBytes(content) !== null || !/^https?:\/\//i.test(text.trim()));
+            if (isBinaryUpload) {
+              const uploaded = await this.imageService.uploadBinaryImage(
+                content,
+                `${target.shortId}-cover`,
+                path,
+                signal
+              );
+              try {
+                await this.sdk.updateScenarioUpload(target.shortId, uploaded.fileId, signal);
+              } catch (err) {
+                throw VFSError.einval(path, err instanceof Error ? err.message : "Failed to attach scenario upload");
+              }
+              this.imageService.invalidateAll();
+            } else {
+              const imageUrl = text.trim();
+              if (!imageUrl) {
+                throw VFSError.einval(path, "EINVAL: expected image URL or binary image payload");
+              }
+              await this.sdk.updateScenarioImage(target.shortId, imageUrl, signal);
+            }
+            this.invalidateScenario(target.shortId);
+            this.invalidateCatalog("scenario");
+            this.emitMutation("scenario", target.shortId, "context", "write", path);
+            return;
+          }
           case "prompt":
             await this.sdk.updateScenario({ shortId: target.shortId, prompt: text }, signal);
             this.invalidateScenario(target.shortId);
@@ -18010,6 +18396,32 @@ WARNING: This link could potentially be dangerous`)) {
       if (!adv) throw VFSError.enoent(path);
       if (adv.deletedAt) throw VFSError.erofs(path);
       const key = generateUuidV4();
+      if (actionType === "see" && cleanText.trim().startsWith("{")) {
+        let parsed = null;
+        try {
+          const obj = JSON.parse(cleanText);
+          if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+            parsed = obj;
+          }
+        } catch {
+          parsed = null;
+        }
+        if (parsed && typeof parsed.actionId === "string" && parsed.actionId.trim()) {
+          await this.sdk.getImage(
+            {
+              adventureId: adv.id,
+              actionId: parsed.actionId.trim(),
+              ...typeof parsed.imageText === "string" ? { imageText: parsed.imageText } : {},
+              key: typeof parsed.key === "string" && parsed.key.trim() ? parsed.key.trim() : key
+            },
+            signal
+          );
+          this.invalidateAdventure(shortId);
+          this.invalidateCatalog("adventure");
+          this.emitMutation("adventure", shortId, "action", "write", path);
+          return;
+        }
+      }
       const reqRes = await this.sdk.actionRequest(
         {
           adventureId: adv.id,

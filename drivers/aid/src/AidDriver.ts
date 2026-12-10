@@ -25,7 +25,7 @@ import {
   parseStoryCardJson,
   serializeStoryCardJson
 } from "./index.js";
-import { AidImageLibraryService } from "./images.js";
+import { AidImageLibraryService, detectImageBytes } from "./images.js";
 import {
   buildCardFileMap,
   buildContainerDirMap,
@@ -111,6 +111,11 @@ export interface AidAdventureAction {
   id?: string | null;
   type?: string | null;
   text?: string | null;
+  imageUrl?: string | null;
+  imageText?: string | null;
+  visualGenerationId?: string | null;
+  shareUrl?: string | null;
+  createdAt?: string | null;
 }
 
 export interface AidAdventureDetail {
@@ -129,6 +134,7 @@ export interface AidAdventureDetail {
   isOwner?: boolean | null;
   title?: string | null;
   description?: string | null;
+  image?: string | null;
   createdAt?: string | null;
   editedAt?: string | null;
   deletedAt?: string | null;
@@ -187,6 +193,7 @@ export interface AidScenarioDetail {
   title?: string | null;
   description?: string | null;
   advancedDescription?: string | null;
+  image?: string | null;
   published?: boolean | null;
   unlisted?: boolean | null;
   isScript?: boolean | null;
@@ -294,6 +301,7 @@ type VirtualNode =
 type AdventureScalarField =
   | "title"
   | "description"
+  | "image"
   | "memory"
   | "authorsNote"
   | "instructions"
@@ -306,6 +314,7 @@ type ScenarioScalarField =
   | "title"
   | "description"
   | "advancedDescription"
+  | "image"
   | "prompt"
   | "plotEssentials"
   | "authorsNote"
@@ -316,7 +325,7 @@ type ScenarioScalarField =
   | "scriptsEnabled"
   | "isScript";
 
-type AdventureActionType = "do" | "say" | "story" | "continue";
+type AdventureActionType = "do" | "say" | "story" | "continue" | "see";
 
 type ParsedTarget =
   | {
@@ -416,11 +425,12 @@ type ParsedTarget =
       collection: string;
     };
 
-const ADVENTURE_ACTION_SINKS = new Set<AdventureActionType>(["do", "say", "story", "continue"]);
+const ADVENTURE_ACTION_SINKS = new Set<AdventureActionType>(["do", "say", "story", "continue", "see"]);
 
 const ADVENTURE_SCALAR_FIELDS = new Set<AdventureScalarField>([
   "title",
   "description",
+  "image",
   "memory",
   "authorsNote",
   "instructions",
@@ -434,6 +444,7 @@ const SCENARIO_SCALAR_FIELDS = new Set<ScenarioScalarField>([
   "title",
   "description",
   "advancedDescription",
+  "image",
   "prompt",
   "plotEssentials",
   "authorsNote",
@@ -702,7 +713,7 @@ export class AidDriver implements SchemanixDriver {
       ],
       notes: [
         "Authenticated user creations live under /home/<user>/adventures and /home/<user>/scenarios. ~/adventures/active is only exposed when explicitly bound (the open /adventure/<shortId> browser tab in @schemanix/web, snx -a <shortId>, or $SNX_AID_ACTIVE), never falling back to continueAdventure.",
-        "Inside adventures, act/{do,say,story,continue} execute live turns and wait for completion (Ctrl+C cancels), act/last returns the latest actionWindow entry, and scripts (j:rw) manages slots & surfaces runtime .error.",
+        "Inside adventures, act/{do,say,story,continue,see} execute live turns and wait for completion (Ctrl+C cancels), act/last returns the latest actionWindow entry, and scripts (j:rw) manages slots & surfaces runtime .error.",
         "Inside owned scenarios, mkdir ~/scenarios/<Title> creates a draft, attachedScripts (j:rw) attaches/reorders/refreshes Script Manager slots, published/ exposes the live snapshot for diff -r, play (j:rw) spawns an adventure & exposes { id, shortId, title, scenarioShortId, path } without mutating active, and publish is EROFS unless --allow-publish is passed."
       ],
       examples: [
@@ -1765,6 +1776,7 @@ export class AidDriver implements SchemanixDriver {
     const scalarFiles: Record<string, string> = {
       title: adv.title ?? "",
       description: adv.description ?? "",
+      image: adv.image ?? "",
       memory: adv.memory ?? "",
       authorsNote: adv.authorsNote ?? "",
       instructions: instructionsText,
@@ -1786,6 +1798,7 @@ export class AidDriver implements SchemanixDriver {
         scenarioId: adv.scenarioId ?? null,
         title: adv.title ?? "",
         description: adv.description ?? "",
+        image: adv.image ?? null,
         memory: adv.memory ?? "",
         authorsNote: adv.authorsNote ?? "",
         instructions: instructionsText,
@@ -1864,6 +1877,15 @@ export class AidDriver implements SchemanixDriver {
             },
             {
               name: "say",
+              type: "file",
+              size: 0,
+              mtime,
+              modeTag: scalarMode,
+              owner,
+              metadata: { extension: "txt", kind: "control" }
+            },
+            {
+              name: "see",
               type: "file",
               size: 0,
               mtime,
@@ -1989,6 +2011,7 @@ export class AidDriver implements SchemanixDriver {
       title: scn.title ?? "",
       description: scn.description ?? "",
       advancedDescription: scn.advancedDescription ?? "",
+      image: scn.image ?? "",
       prompt: state.prompt ?? "",
       plotEssentials: state.plotEssentials ?? "",
       authorsNote: state.authorsNote ?? "",
@@ -2028,6 +2051,7 @@ export class AidDriver implements SchemanixDriver {
         title: scn.title ?? "",
         description: scn.description ?? "",
         advancedDescription: scn.advancedDescription ?? "",
+        image: scn.image ?? null,
         published: Boolean(scn.published),
         unlisted: Boolean(scn.unlisted),
         isScript: Boolean(scn.isScript),
@@ -3271,6 +3295,14 @@ export class AidDriver implements SchemanixDriver {
     if (target.kind === "imageItem") {
       const user = await this.getUser(signal);
       if (!user?.id) throw VFSError.eacces(path);
+      if (
+        content instanceof Uint8Array &&
+        (detectImageBytes(content) !== null || !text.trim().startsWith("{"))
+      ) {
+        const uploaded = await this.imageService.uploadBinaryImage(content, target.segment, path, signal);
+        this.imageService.recordUploadedImage(target.segment, uploaded, content);
+        return;
+      }
       const match = await this.imageService.resolveItemBySegment(user.id, target.segment, signal);
       if (!match) throw VFSError.enoent(path);
       let parsed: Record<string, unknown>;
@@ -3516,6 +3548,35 @@ export class AidDriver implements SchemanixDriver {
             this.invalidateCatalog("adventure");
             this.emitMutation("adventure", target.shortId, "context", "write", path);
             return;
+          case "image": {
+            const isBinaryUpload =
+              content instanceof Uint8Array &&
+              (detectImageBytes(content) !== null || !/^https?:\/\//i.test(text.trim()));
+            if (isBinaryUpload) {
+              const uploaded = await this.imageService.uploadBinaryImage(
+                content,
+                `${target.shortId}-cover`,
+                path,
+                signal
+              );
+              try {
+                await this.sdk.updateAdventureUpload(target.shortId, uploaded.fileId, signal);
+              } catch (err) {
+                throw VFSError.einval(path, err instanceof Error ? err.message : "Failed to attach adventure upload");
+              }
+              this.imageService.invalidateAll();
+            } else {
+              const imageUrl = text.trim();
+              if (!imageUrl) {
+                throw VFSError.einval(path, "EINVAL: expected image URL or binary image payload");
+              }
+              await this.sdk.updateAdventureImage(target.shortId, imageUrl, undefined, signal);
+            }
+            this.invalidateAdventure(target.shortId);
+            this.invalidateCatalog("adventure");
+            this.emitMutation("adventure", target.shortId, "context", "write", path);
+            return;
+          }
           case "memory":
             await this.sdk.updateAdventurePlot({ shortId: target.shortId, memory: text }, signal);
             this.invalidateAdventure(target.shortId);
@@ -3642,6 +3703,35 @@ export class AidDriver implements SchemanixDriver {
           this.invalidateScenario(target.shortId);
           this.emitMutation("scenario", target.shortId, "context", "write", path);
           return;
+        case "image": {
+          const isBinaryUpload =
+            content instanceof Uint8Array &&
+            (detectImageBytes(content) !== null || !/^https?:\/\//i.test(text.trim()));
+          if (isBinaryUpload) {
+            const uploaded = await this.imageService.uploadBinaryImage(
+              content,
+              `${target.shortId}-cover`,
+              path,
+              signal
+            );
+            try {
+              await this.sdk.updateScenarioUpload(target.shortId, uploaded.fileId, signal);
+            } catch (err) {
+              throw VFSError.einval(path, err instanceof Error ? err.message : "Failed to attach scenario upload");
+            }
+            this.imageService.invalidateAll();
+          } else {
+            const imageUrl = text.trim();
+            if (!imageUrl) {
+              throw VFSError.einval(path, "EINVAL: expected image URL or binary image payload");
+            }
+            await this.sdk.updateScenarioImage(target.shortId, imageUrl, signal);
+          }
+          this.invalidateScenario(target.shortId);
+          this.invalidateCatalog("scenario");
+          this.emitMutation("scenario", target.shortId, "context", "write", path);
+          return;
+        }
         case "prompt":
           await this.sdk.updateScenario({ shortId: target.shortId, prompt: text }, signal);
           this.invalidateScenario(target.shortId);
@@ -4063,6 +4153,33 @@ export class AidDriver implements SchemanixDriver {
     if (adv.deletedAt) throw VFSError.erofs(path);
 
     const key = generateUuidV4();
+    if (actionType === "see" && cleanText.trim().startsWith("{")) {
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        const obj = JSON.parse(cleanText);
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+          parsed = obj as Record<string, unknown>;
+        }
+      } catch {
+        parsed = null;
+      }
+      if (parsed && typeof parsed.actionId === "string" && parsed.actionId.trim()) {
+        await this.sdk.getImage(
+          {
+            adventureId: adv.id,
+            actionId: parsed.actionId.trim(),
+            ...(typeof parsed.imageText === "string" ? { imageText: parsed.imageText } : {}),
+            key: typeof parsed.key === "string" && parsed.key.trim() ? parsed.key.trim() : key
+          },
+          signal
+        );
+        this.invalidateAdventure(shortId);
+        this.invalidateCatalog("adventure");
+        this.emitMutation("adventure", shortId, "action", "write", path);
+        return;
+      }
+    }
+
     const reqRes = await this.sdk.actionRequest(
       {
         adventureId: adv.id,
