@@ -312,7 +312,8 @@ json 'select(.error != null)' scripts
 ls storyCards/by-type/SysConfig
 ```
 
-* **`act/{do,say,story,continue}`**: Submits a turn, polls until complete (`Ctrl+C` calls `cancelActionRequest`), and refreshes `act/last`, `actionWindow`, `storyCards`, and `scripts`.
+* **`act/{do,say,story,continue,see}`**: Submits a turn (or image generation via `act/see`, including JSON `{"actionId":"...","imageText":"..."}` regeneration), polls until complete (`Ctrl+C` calls `cancelActionRequest`), and refreshes `act/last`, `actionWindow`, `storyCards`, and `scripts`.
+* **`~/images/` & cover `image` (`f:rw` / `j:rw`)**: Browse `~/images` (`facets`, `generated/`, `uploaded/`, `favorites/`, `collections/<name>/`, `<Title>/file` binary downloads), rename/favorite/tag/soft-delete images, and upload binary images via `cp local.png ~/images/<name>.png` or `cp cover.png ~/scenarios/<Title>/image` (`~/adventures/<Title>/image`).
 * **`play` (`j:rw`) & `~/adventures/active`**: `echo draft > ~/scenarios/<slug>/play` spawns an adventure and exposes `{ id, shortId, title, scenarioShortId, path }` on both `play` and `~/adventures/new` without rebinding `~/adventures/active`; `~/adventures/active` only exists when explicitly bound (`/adventure/<id>` browser URL, `snx -a <shortId>`, or `$SNX_AID_ACTIVE`).
 * **`scripts` & `attachedScripts` (`j:rw`)**: Toggle `.enabled` (`echo false > scripts/2/enabled`), reorder/attach/detach via JSON arrays (`["shortId1", "shortId2"]`), or write `refresh` / `refresh-stale` to re-snapshot updated scripts.
 * **`--allow-publish`**: `~/scenarios/<slug>/publish` is locked (`EROFS`) by default; pass `--allow-publish` (to `snx` / `schemanix-mcp`) to run moderation + silent `"unlisted"` updates (transitioning to `"public"` requires explicit `confirmPublic: true`).
