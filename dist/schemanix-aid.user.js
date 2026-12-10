@@ -700,7 +700,128 @@
     }
   }
 `;
-      var QUERIES2 = {
+      var SAVE_SETTINGS_MUTATION = `
+  mutation SaveUserSettings($settings: JSONObject!, $adventureShortId: String) {
+    saveSettings(settings: $settings, adventureShortId: $adventureShortId) {
+      code
+      success
+      message
+      user {
+        id
+        settings
+      }
+    }
+  }
+`;
+      var IMAGE_LIBRARY_QUERY = `
+  query ImageLibrary($ownerId: ID!, $first: Int, $after: ID) {
+    imageLibrary(ownerId: $ownerId, first: $first, after: $after) {
+      endCursor
+      hasNextPage
+      items {
+        id
+        url
+        thumbnailUrl
+        fallbackUrls
+        title
+        description
+        createdAt
+        source
+        favorite
+        origin {
+          contentType
+          shortId
+          title
+          url
+        }
+        usageType
+        usageLabel
+        width
+        height
+        bytes
+        extension
+        model
+        collections
+        field
+      }
+    }
+  }
+`;
+      var IMAGE_LIBRARY_FACETS_QUERY = `
+  query ImageLibraryFacets($ownerId: ID!) {
+    imageLibraryFacets(ownerId: $ownerId) {
+      total
+      partial
+      origins { value label count recentRank }
+      usageTypes { value label count recentRank }
+      models { value label count recentRank }
+      extensions { value label count recentRank }
+      orientations { value label count recentRank }
+      collections { value label count recentRank }
+    }
+  }
+`;
+      var UPDATE_IMAGE_LIBRARY_IMAGES_MUTATION = `
+  mutation UpdateImageLibraryImages(
+    $ownerId: ID!
+    $ids: [ID!]!
+    $removed: Boolean
+    $favorite: Boolean
+    $addToCollection: String
+    $removeFromCollection: String
+    $title: String
+  ) {
+    updateImageLibraryImages(
+      ownerId: $ownerId
+      ids: $ids
+      removed: $removed
+      favorite: $favorite
+      addToCollection: $addToCollection
+      removeFromCollection: $removeFromCollection
+      title: $title
+    ) {
+      code
+      success
+      message
+      updatedCount
+      continueAfter
+    }
+  }
+`;
+      var SET_IMAGE_LIBRARY_FAVORITE_MUTATION = `
+  mutation SetImageLibraryFavorite($id: ID!, $favorite: Boolean!) {
+    setImageLibraryFavorite(id: $id, favorite: $favorite) {
+      code
+      success
+      message
+      image {
+        id
+        favorite
+      }
+    }
+  }
+`;
+      var SET_IMAGE_LIBRARY_REMOVED_MUTATION = `
+  mutation SetImageLibraryRemoved($id: ID!, $ownerId: ID!, $removed: Boolean!) {
+    setImageLibraryRemoved(id: $id, ownerId: $ownerId, removed: $removed) {
+      code
+      success
+      message
+    }
+  }
+`;
+      var DELETE_IMAGE_LIBRARY_COLLECTION_MUTATION = `
+  mutation DeleteImageLibraryCollection($ownerId: ID!, $name: String!, $after: ID) {
+    deleteImageLibraryCollection(ownerId: $ownerId, name: $name, after: $after) {
+      code
+      success
+      message
+      updatedCount
+      continueAfter
+    }
+  }
+`;
+      var QUERIES3 = {
         USER_QUERY,
         PUBLIC_USER_QUERY,
         SEARCH_CONTENT_QUERY,
@@ -737,11 +858,18 @@
         REORDER_SCENARIO_SCRIPT_MUTATION,
         ACTION_REQUEST_MUTATION,
         CANCEL_ACTION_REQUEST_MUTATION,
-        CHECK_ACTION_REQUEST_MUTATION
+        CHECK_ACTION_REQUEST_MUTATION,
+        SAVE_SETTINGS_MUTATION,
+        IMAGE_LIBRARY_QUERY,
+        IMAGE_LIBRARY_FACETS_QUERY,
+        UPDATE_IMAGE_LIBRARY_IMAGES_MUTATION,
+        SET_IMAGE_LIBRARY_FAVORITE_MUTATION,
+        SET_IMAGE_LIBRARY_REMOVED_MUTATION,
+        DELETE_IMAGE_LIBRARY_COLLECTION_MUTATION
       };
       module.exports = {
-        QUERIES: QUERIES2,
-        ...QUERIES2
+        QUERIES: QUERIES3,
+        ...QUERIES3
       };
     }
   });
@@ -799,7 +927,7 @@
   var require_sdk = __commonJS({
     "../../submodules/aid-connector/src/sdk.js"(exports, module) {
       "use strict";
-      var QUERIES2 = require_queries();
+      var QUERIES3 = require_queries();
       var { stripAuthPrefix, formatFirebaseHeader, decodeBase64Url, isJwtExpired } = require_jwt();
       var AID_DEFAULT_ENDPOINT = "https://api.aidungeon.com/graphql";
       function assertPublishAllowed2(query, force = false, variables = {}) {
@@ -828,7 +956,7 @@
         }
         return payload;
       }
-      var AIDGraphQLClient2 = class {
+      var AIDGraphQLClient3 = class {
         /**
          * @param {Object} [options]
          * @param {string} [options.endpoint]
@@ -931,12 +1059,12 @@
           return result.data;
         }
         async getCurrentUser(signal) {
-          const data = await this.request("UserContextGetUser", QUERIES2.USER_QUERY, {}, signal);
+          const data = await this.request("UserContextGetUser", QUERIES3.USER_QUERY, {}, signal);
           return data.user;
         }
         async getUserByUsername(username, signal) {
           try {
-            const data = await this.request("GetPublicUser", QUERIES2.PUBLIC_USER_QUERY, { username }, signal);
+            const data = await this.request("GetPublicUser", QUERIES3.PUBLIC_USER_QUERY, { username }, signal);
             return data?.user || null;
           } catch (err) {
             const msg = err && err.message ? err.message : String(err);
@@ -947,15 +1075,15 @@
           }
         }
         async searchContent(input, signal) {
-          const data = await this.request("SearchMyContent", QUERIES2.SEARCH_CONTENT_QUERY, { input }, signal);
+          const data = await this.request("SearchMyContent", QUERIES3.SEARCH_CONTENT_QUERY, { input }, signal);
           return data.search;
         }
         async getAdventure(shortId, signal) {
-          const data = await this.request("GetGameplayAdventure", QUERIES2.GET_ADVENTURE_QUERY, { shortId }, signal);
+          const data = await this.request("GetGameplayAdventure", QUERIES3.GET_ADVENTURE_QUERY, { shortId }, signal);
           return data.adventure;
         }
         async getStoryCards(shortId, signal) {
-          const data = await this.request("GetStoryCards", QUERIES2.GET_STORY_CARDS_QUERY, { shortId }, signal);
+          const data = await this.request("GetStoryCards", QUERIES3.GET_STORY_CARDS_QUERY, { shortId }, signal);
           return data.adventure?.storyCards || [];
         }
         async createStoryCard(input, signal) {
@@ -981,7 +1109,7 @@
             temperature: typeof input.temperature === "number" ? input.temperature : 1,
             includeStorySummary: Boolean(input.includeStorySummary ?? false)
           };
-          const data = await this.request("CreateStoryCard", QUERIES2.CREATE_STORY_CARD_MUTATION, { input: fullInput }, signal);
+          const data = await this.request("CreateStoryCard", QUERIES3.CREATE_STORY_CARD_MUTATION, { input: fullInput }, signal);
           return unwrapMutationResult("CreateStoryCard", data.createStoryCard);
         }
         async updateStoryCard(shortId, card, updates = {}, signal) {
@@ -997,7 +1125,7 @@
             useForCharacterCreation: updates.useForCharacterCreation !== void 0 ? Boolean(updates.useForCharacterCreation) : Boolean(card.useForCharacterCreation),
             isPinned: updates.isPinned !== void 0 ? Boolean(updates.isPinned) : Boolean(card.isPinned)
           };
-          const data = await this.request("UpdateStoryCard", QUERIES2.UPDATE_STORY_CARD_MUTATION, { input }, signal);
+          const data = await this.request("UpdateStoryCard", QUERIES3.UPDATE_STORY_CARD_MUTATION, { input }, signal);
           return unwrapMutationResult("UpdateStoryCard", data.updateStoryCard);
         }
         async deleteStoryCard(shortId, cardId, contentType = "adventure", signal) {
@@ -1006,33 +1134,33 @@
             contentType,
             id: String(cardId)
           };
-          const data = await this.request("DeleteStoryCard", QUERIES2.DELETE_STORY_CARD_MUTATION, { input }, signal);
+          const data = await this.request("DeleteStoryCard", QUERIES3.DELETE_STORY_CARD_MUTATION, { input }, signal);
           return unwrapMutationResult("DeleteStoryCard", data.deleteStoryCard);
         }
         async updateAdventurePlot(input, signal) {
-          const data = await this.request("UpdateAdventurePlot", QUERIES2.UPDATE_ADVENTURE_PLOT_MUTATION, { input }, signal);
+          const data = await this.request("UpdateAdventurePlot", QUERIES3.UPDATE_ADVENTURE_PLOT_MUTATION, { input }, signal);
           return unwrapMutationResult("UpdateAdventurePlot", data.updateAdventurePlot);
         }
         async updateAdventureDetails(input, signal) {
-          const data = await this.request("UpdateAdventureDetails", QUERIES2.UPDATE_ADVENTURE_DETAILS_MUTATION, { input }, signal);
+          const data = await this.request("UpdateAdventureDetails", QUERIES3.UPDATE_ADVENTURE_DETAILS_MUTATION, { input }, signal);
           return unwrapMutationResult("UpdateAdventureDetails", data.updateAdventureDetails);
         }
         async updateAdventureState(input, signal) {
-          const data = await this.request("UpdateAdventureState", QUERIES2.UPDATE_ADVENTURE_STATE_MUTATION, { input }, signal);
+          const data = await this.request("UpdateAdventureState", QUERIES3.UPDATE_ADVENTURE_STATE_MUTATION, { input }, signal);
           return unwrapMutationResult("UpdateAdventureState", data.updateAdventureState);
         }
         async deleteAdventure(shortId, signal) {
-          const data = await this.request("DeleteAdventure", QUERIES2.DELETE_ADVENTURE_MUTATION, { shortId }, signal);
+          const data = await this.request("DeleteAdventure", QUERIES3.DELETE_ADVENTURE_MUTATION, { shortId }, signal);
           return unwrapMutationResult("DeleteAdventure", data.deleteAdventure);
         }
         async restoreAdventure(shortId, signal) {
-          const data = await this.request("RestoreAdventure", QUERIES2.RESTORE_ADVENTURE_MUTATION, { shortId }, signal);
+          const data = await this.request("RestoreAdventure", QUERIES3.RESTORE_ADVENTURE_MUTATION, { shortId }, signal);
           return unwrapMutationResult("RestoreAdventure", data.restoreAdventure);
         }
         async getScenario(shortId, viewPublished = true, signal) {
           const data = await this.request(
             "GetScenarioDetails",
-            QUERIES2.GET_SCENARIO_QUERY,
+            QUERIES3.GET_SCENARIO_QUERY,
             { shortId, viewPublished },
             signal
           );
@@ -1050,7 +1178,7 @@
           };
           const data = await this.request(
             "NewMenuCreateScenario",
-            QUERIES2.CREATE_SCENARIO_MUTATION,
+            QUERIES3.CREATE_SCENARIO_MUTATION,
             { input: scenarioInput },
             signal
           );
@@ -1082,7 +1210,7 @@
           return created;
         }
         async updateScenario(input, signal) {
-          const data = await this.request("UpdateScenario", QUERIES2.UPDATE_SCENARIO_MUTATION, { input }, signal);
+          const data = await this.request("UpdateScenario", QUERIES3.UPDATE_SCENARIO_MUTATION, { input }, signal);
           return unwrapMutationResult("UpdateScenario", data.updateScenario);
         }
         async updateScenarioScripts(shortId, scripts, signal) {
@@ -1094,22 +1222,22 @@
           };
           const data = await this.request(
             "UpdateScenarioScripts",
-            QUERIES2.UPDATE_SCENARIO_SCRIPTS_MUTATION,
+            QUERIES3.UPDATE_SCENARIO_SCRIPTS_MUTATION,
             { shortId, gameCode },
             signal
           );
           return unwrapMutationResult("UpdateScenarioScripts", data.updateScenarioScripts);
         }
         async deleteScenario(shortId, signal) {
-          const data = await this.request("DeleteScenario", QUERIES2.DELETE_SCENARIO_MUTATION, { shortId }, signal);
+          const data = await this.request("DeleteScenario", QUERIES3.DELETE_SCENARIO_MUTATION, { shortId }, signal);
           return unwrapMutationResult("DeleteScenario", data.deleteScenario);
         }
         async restoreScenario(shortId, signal) {
-          const data = await this.request("RestoreScenario", QUERIES2.RESTORE_SCENARIO_MUTATION, { shortId }, signal);
+          const data = await this.request("RestoreScenario", QUERIES3.RESTORE_SCENARIO_MUTATION, { shortId }, signal);
           return unwrapMutationResult("RestoreScenario", data.restoreScenario);
         }
         async publishScenario(shortId, publication = {}, options = {}) {
-          const data = await this.request("PublishScenario", QUERIES2.PUBLISH_SCENARIO_MUTATION, {
+          const data = await this.request("PublishScenario", QUERIES3.PUBLISH_SCENARIO_MUTATION, {
             shortId,
             pub: publication,
             force: options.force
@@ -1126,7 +1254,7 @@
           };
           const data = await this.request(
             "ScenarioVisibility",
-            QUERIES2.SCENARIO_VISIBILITY_MUTATION,
+            QUERIES3.SCENARIO_VISIBILITY_MUTATION,
             variables,
             { signal: reqOpts.signal, force: reqOpts.force }
           );
@@ -1135,7 +1263,7 @@
         async aiModerateScenario(input, signal) {
           const data = await this.request(
             "AiModerateScenario",
-            QUERIES2.AI_MODERATE_SCENARIO_MUTATION,
+            QUERIES3.AI_MODERATE_SCENARIO_MUTATION,
             { input },
             signal
           );
@@ -1144,7 +1272,7 @@
         async confirmAiModeration(input, signal) {
           const data = await this.request(
             "ConfirmAiModeration",
-            QUERIES2.CONFIRM_AI_MODERATION_MUTATION,
+            QUERIES3.CONFIRM_AI_MODERATION_MUTATION,
             { input },
             signal
           );
@@ -1166,7 +1294,7 @@
             } catch (_) {
             }
           }
-          const data = await this.request("SimpleStartAddAdventure", QUERIES2.PLAY_ADVENTURE_MUTATION, {
+          const data = await this.request("SimpleStartAddAdventure", QUERIES3.PLAY_ADVENTURE_MUTATION, {
             scenarioShortId,
             prompt,
             memory,
@@ -1197,7 +1325,7 @@
         async setAdventureScriptEnabled(adventureShortId, scriptShortId, enabled = true, signal) {
           const data = await this.request(
             "SetAdventureScriptEnabled",
-            QUERIES2.SET_ADVENTURE_SCRIPT_ENABLED_MUTATION,
+            QUERIES3.SET_ADVENTURE_SCRIPT_ENABLED_MUTATION,
             { adventureShortId, scriptShortId, enabled },
             signal
           );
@@ -1206,7 +1334,7 @@
         async attachAdventureScript(adventureShortId, scriptShortId, signal) {
           const data = await this.request(
             "AttachAdventureScript",
-            QUERIES2.ATTACH_ADVENTURE_SCRIPT_MUTATION,
+            QUERIES3.ATTACH_ADVENTURE_SCRIPT_MUTATION,
             { adventureShortId, scriptShortId },
             signal
           );
@@ -1215,7 +1343,7 @@
         async detachAdventureScript(adventureShortId, scriptShortId, signal) {
           const data = await this.request(
             "DetachAdventureScript",
-            QUERIES2.DETACH_ADVENTURE_SCRIPT_MUTATION,
+            QUERIES3.DETACH_ADVENTURE_SCRIPT_MUTATION,
             { adventureShortId, scriptShortId },
             signal
           );
@@ -1224,7 +1352,7 @@
         async reorderAdventureScript(adventureShortId, scriptShortId, direction, signal) {
           const data = await this.request(
             "ReorderAdventureScript",
-            QUERIES2.REORDER_ADVENTURE_SCRIPT_MUTATION,
+            QUERIES3.REORDER_ADVENTURE_SCRIPT_MUTATION,
             { adventureShortId, scriptShortId, direction },
             signal
           );
@@ -1233,7 +1361,7 @@
         async attachScenarioScript(scenarioShortId, scriptShortId, signal) {
           const data = await this.request(
             "AttachScenarioScript",
-            QUERIES2.ATTACH_SCENARIO_SCRIPT_MUTATION,
+            QUERIES3.ATTACH_SCENARIO_SCRIPT_MUTATION,
             { scenarioShortId, scriptShortId },
             signal
           );
@@ -1242,7 +1370,7 @@
         async detachScenarioScript(scenarioShortId, scriptShortId, signal) {
           const data = await this.request(
             "DetachScenarioScript",
-            QUERIES2.DETACH_SCENARIO_SCRIPT_MUTATION,
+            QUERIES3.DETACH_SCENARIO_SCRIPT_MUTATION,
             { scenarioShortId, scriptShortId },
             signal
           );
@@ -1251,7 +1379,7 @@
         async setScenarioScriptEnabled(scenarioShortId, scriptShortId, enabled = true, signal) {
           const data = await this.request(
             "SetScenarioScriptEnabled",
-            QUERIES2.SET_SCENARIO_SCRIPT_ENABLED_MUTATION,
+            QUERIES3.SET_SCENARIO_SCRIPT_ENABLED_MUTATION,
             { scenarioShortId, scriptShortId, enabled },
             signal
           );
@@ -1260,7 +1388,7 @@
         async reorderScenarioScript(scenarioShortId, scriptShortId, direction, signal) {
           const data = await this.request(
             "ReorderScenarioScript",
-            QUERIES2.REORDER_SCENARIO_SCRIPT_MUTATION,
+            QUERIES3.REORDER_SCENARIO_SCRIPT_MUTATION,
             { scenarioShortId, scriptShortId, direction },
             signal
           );
@@ -1269,7 +1397,7 @@
         async getScenarioScripts(scenarioShortId, signal) {
           const data = await this.request(
             "GetScenarioScripts",
-            QUERIES2.GET_SCENARIO_SCRIPTS_QUERY,
+            QUERIES3.GET_SCENARIO_SCRIPTS_QUERY,
             { scenarioShortId },
             signal
           );
@@ -1278,34 +1406,98 @@
         async getAdventureScripts(adventureShortId, signal) {
           const data = await this.request(
             "GetAdventureScripts",
-            QUERIES2.GET_ADVENTURE_SCRIPTS_QUERY,
+            QUERIES3.GET_ADVENTURE_SCRIPTS_QUERY,
             { adventureShortId },
             signal
           );
           return data.adventureScripts || [];
         }
         async actionRequest(input, signal) {
-          const data = await this.request("ActionRequest", QUERIES2.ACTION_REQUEST_MUTATION, { input }, signal);
+          const data = await this.request("ActionRequest", QUERIES3.ACTION_REQUEST_MUTATION, { input }, signal);
           return data.actionRequest;
         }
         async cancelActionRequest(input, signal) {
           const data = await this.request(
             "CancelActionRequest",
-            QUERIES2.CANCEL_ACTION_REQUEST_MUTATION,
+            QUERIES3.CANCEL_ACTION_REQUEST_MUTATION,
             { input },
             signal
           );
           return data.cancelActionRequest;
         }
         async checkActionRequest(input, signal) {
-          const data = await this.request("CheckActionRequest", QUERIES2.CHECK_ACTION_REQUEST_MUTATION, { input }, signal);
+          const data = await this.request("CheckActionRequest", QUERIES3.CHECK_ACTION_REQUEST_MUTATION, { input }, signal);
           return data.checkActionRequest;
+        }
+        async saveSettings(settings, adventureShortId = void 0, signal = void 0) {
+          const variables = { settings };
+          if (adventureShortId !== void 0) variables.adventureShortId = adventureShortId;
+          const data = await this.request("SaveUserSettings", QUERIES3.SAVE_SETTINGS_MUTATION, variables, signal);
+          return unwrapMutationResult("SaveUserSettings", data.saveSettings);
+        }
+        async getImageLibrary(ownerId, options = {}, signal = void 0) {
+          const variables = { ownerId };
+          if (options?.first !== void 0) variables.first = options.first;
+          if (options?.after) variables.after = options.after;
+          const data = await this.request("ImageLibrary", QUERIES3.IMAGE_LIBRARY_QUERY, variables, signal);
+          return data.imageLibrary || null;
+        }
+        async getImageLibraryFacets(ownerId, signal = void 0) {
+          const data = await this.request("ImageLibraryFacets", QUERIES3.IMAGE_LIBRARY_FACETS_QUERY, { ownerId }, signal);
+          return data.imageLibraryFacets || null;
+        }
+        async updateImageLibraryImages(input, signal = void 0) {
+          const variables = {
+            ownerId: input.ownerId,
+            ids: input.ids
+          };
+          if (input.removed !== void 0) variables.removed = input.removed;
+          if (input.favorite !== void 0) variables.favorite = input.favorite;
+          if (input.addToCollection !== void 0) variables.addToCollection = input.addToCollection;
+          if (input.removeFromCollection !== void 0) variables.removeFromCollection = input.removeFromCollection;
+          if (input.title !== void 0) variables.title = input.title;
+          const data = await this.request(
+            "UpdateImageLibraryImages",
+            QUERIES3.UPDATE_IMAGE_LIBRARY_IMAGES_MUTATION,
+            variables,
+            signal
+          );
+          return unwrapMutationResult("UpdateImageLibraryImages", data.updateImageLibraryImages);
+        }
+        async setImageLibraryFavorite(id, favorite, signal = void 0) {
+          const data = await this.request(
+            "SetImageLibraryFavorite",
+            QUERIES3.SET_IMAGE_LIBRARY_FAVORITE_MUTATION,
+            { id, favorite },
+            signal
+          );
+          return unwrapMutationResult("SetImageLibraryFavorite", data.setImageLibraryFavorite);
+        }
+        async setImageLibraryRemoved(id, ownerId, removed = true, signal = void 0) {
+          const data = await this.request(
+            "SetImageLibraryRemoved",
+            QUERIES3.SET_IMAGE_LIBRARY_REMOVED_MUTATION,
+            { id, ownerId, removed },
+            signal
+          );
+          return unwrapMutationResult("SetImageLibraryRemoved", data.setImageLibraryRemoved);
+        }
+        async deleteImageLibraryCollection(ownerId, name, after = void 0, signal = void 0) {
+          const variables = { ownerId, name };
+          if (after) variables.after = after;
+          const data = await this.request(
+            "DeleteImageLibraryCollection",
+            QUERIES3.DELETE_IMAGE_LIBRARY_COLLECTION_MUTATION,
+            variables,
+            signal
+          );
+          return unwrapMutationResult("DeleteImageLibraryCollection", data.deleteImageLibraryCollection);
         }
       };
       module.exports = {
         AID_DEFAULT_ENDPOINT,
-        QUERIES: QUERIES2,
-        AIDGraphQLClient: AIDGraphQLClient2,
+        QUERIES: QUERIES3,
+        AIDGraphQLClient: AIDGraphQLClient3,
         assertPublishAllowed: assertPublishAllowed2,
         generateStoryCardId,
         stripAuthPrefix,
@@ -14110,6 +14302,7 @@ WARNING: This link could potentially be dangerous`)) {
   var import_sdk = __toESM(require_sdk(), 1);
   var import_sdk2 = __toESM(require_sdk(), 1);
   var import_sdk3 = __toESM(require_sdk(), 1);
+  var import_sdk4 = __toESM(require_sdk(), 1);
   function sanitizeSegment(name, fallback = "Untitled") {
     if (!name || typeof name !== "string") return fallback;
     let cleaned = name.replace(/\0/g, "").replace(/\//g, "\u2215");
@@ -14175,114 +14368,12 @@ WARNING: This link could potentially be dangerous`)) {
     }
     return result;
   }
-  var QUERY_IMAGE_LIBRARY = `
-  query ImageLibrary($ownerId: ID!, $first: Int, $after: ID) {
-    imageLibrary(ownerId: $ownerId, first: $first, after: $after) {
-      endCursor
-      hasNextPage
-      items {
-        id
-        url
-        thumbnailUrl
-        fallbackUrls
-        title
-        description
-        createdAt
-        source
-        favorite
-        origin {
-          contentType
-          shortId
-          title
-          url
-        }
-        usageType
-        usageLabel
-        width
-        height
-        bytes
-        extension
-        model
-        collections
-        field
-      }
-    }
-  }
-`;
-  var QUERY_IMAGE_LIBRARY_FACETS = `
-  query ImageLibraryFacets($ownerId: ID!) {
-    imageLibraryFacets(ownerId: $ownerId) {
-      total
-      partial
-      origins { value label count recentRank }
-      usageTypes { value label count recentRank }
-      models { value label count recentRank }
-      extensions { value label count recentRank }
-      orientations { value label count recentRank }
-      collections { value label count recentRank }
-    }
-  }
-`;
-  var MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES = `
-  mutation UpdateImageLibraryImages(
-    $ownerId: ID!
-    $ids: [ID!]!
-    $removed: Boolean
-    $favorite: Boolean
-    $addToCollection: String
-    $removeFromCollection: String
-    $title: String
-  ) {
-    updateImageLibraryImages(
-      ownerId: $ownerId
-      ids: $ids
-      removed: $removed
-      favorite: $favorite
-      addToCollection: $addToCollection
-      removeFromCollection: $removeFromCollection
-      title: $title
-    ) {
-      code
-      success
-      message
-      updatedCount
-      continueAfter
-    }
-  }
-`;
-  var MUTATION_SET_IMAGE_LIBRARY_FAVORITE = `
-  mutation SetImageLibraryFavorite($id: ID!, $favorite: Boolean!) {
-    setImageLibraryFavorite(id: $id, favorite: $favorite) {
-      code
-      success
-      message
-      image {
-        id
-        favorite
-      }
-    }
-  }
-`;
-  var MUTATION_SET_IMAGE_LIBRARY_REMOVED = `
-  mutation SetImageLibraryRemoved($id: ID!, $ownerId: ID!, $removed: Boolean!) {
-    setImageLibraryRemoved(id: $id, ownerId: $ownerId, removed: $removed) {
-      code
-      success
-      message
-    }
-  }
-`;
-  var MUTATION_DELETE_IMAGE_LIBRARY_COLLECTION = `
-  mutation DeleteImageLibraryCollection($ownerId: ID!, $name: String!, $after: ID) {
-    deleteImageLibraryCollection(ownerId: $ownerId, name: $name, after: $after) {
-      code
-      success
-      message
-      updatedCount
-      continueAfter
-    }
-  }
-`;
+  var QUERY_IMAGE_LIBRARY = import_sdk2.QUERIES.IMAGE_LIBRARY_QUERY;
+  var QUERY_IMAGE_LIBRARY_FACETS = import_sdk2.QUERIES.IMAGE_LIBRARY_FACETS_QUERY;
+  var MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES = import_sdk2.QUERIES.UPDATE_IMAGE_LIBRARY_IMAGES_MUTATION;
+  var MUTATION_SET_IMAGE_LIBRARY_FAVORITE = import_sdk2.QUERIES.SET_IMAGE_LIBRARY_FAVORITE_MUTATION;
+  var MUTATION_SET_IMAGE_LIBRARY_REMOVED = import_sdk2.QUERIES.SET_IMAGE_LIBRARY_REMOVED_MUTATION;
+  var MUTATION_DELETE_IMAGE_LIBRARY_COLLECTION = import_sdk2.QUERIES.DELETE_IMAGE_LIBRARY_COLLECTION_MUTATION;
   var textEncoder2 = new TextEncoder();
   function byteLength(text) {
     return textEncoder2.encode(text).byteLength;
@@ -14383,13 +14474,13 @@ WARNING: This link could potentially be dangerous`)) {
     };
   }
   var AidImageLibraryService = class {
-    graphql;
+    sdk;
     http;
     cache;
     imageLibraryLimit;
     getWebOrigin;
     constructor(options) {
-      this.graphql = options.graphql;
+      this.sdk = options.sdk ?? new import_sdk2.AIDGraphQLClient({ transport: options.graphql });
       this.http = options.http;
       this.imageLibraryLimit = Math.max(1, options.imageLibraryLimit);
       this.getWebOrigin = options.getWebOrigin;
@@ -14407,13 +14498,11 @@ WARNING: This link could potentially be dangerous`)) {
         const pageSize = Math.min(100, this.imageLibraryLimit);
         const collected = await collectCursorPages(
           async (cursor) => {
-            const data = await this.graphql.request(
-              "ImageLibrary",
-              QUERY_IMAGE_LIBRARY,
-              { ownerId, first: pageSize, ...cursor ? { after: cursor } : {} },
+            const page = await this.sdk.getImageLibrary(
+              ownerId,
+              { first: pageSize, ...cursor ? { after: cursor } : {} },
               signal
             );
-            const page = data?.imageLibrary;
             return {
               items: page?.items ?? [],
               endCursor: page?.endCursor ?? null,
@@ -14432,13 +14521,8 @@ WARNING: This link could potentially be dangerous`)) {
     }
     async getFacets(ownerId, signal) {
       return this.cache.getOrLoad(`facets:${ownerId}`, async () => {
-        const data = await this.graphql.request(
-          "ImageLibraryFacets",
-          QUERY_IMAGE_LIBRARY_FACETS,
-          { ownerId },
-          signal
-        );
-        return data?.imageLibraryFacets ?? null;
+        const facets = await this.sdk.getImageLibraryFacets(ownerId, signal);
+        return facets ?? null;
       });
     }
     async loadImageBytes(item, virtualPath, signal) {
@@ -14459,9 +14543,7 @@ WARNING: This link could potentially be dangerous`)) {
     async updateImageMetadata(ownerId, item, patch, signal) {
       const hasTitleOrFav = patch.title !== void 0 || patch.favorite !== void 0;
       if (hasTitleOrFav) {
-        await this.graphql.request(
-          "UpdateImageLibraryImages",
-          MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES,
+        await this.sdk.updateImageLibraryImages(
           {
             ownerId,
             ids: [item.id],
@@ -14476,9 +14558,7 @@ WARNING: This link could potentially be dangerous`)) {
         const next = new Set(patch.collections);
         for (const col of next) {
           if (!prev.has(col)) {
-            await this.graphql.request(
-              "UpdateImageLibraryImages",
-              MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES,
+            await this.sdk.updateImageLibraryImages(
               { ownerId, ids: [item.id], addToCollection: col },
               signal
             );
@@ -14486,9 +14566,7 @@ WARNING: This link could potentially be dangerous`)) {
         }
         for (const col of prev) {
           if (!next.has(col)) {
-            await this.graphql.request(
-              "UpdateImageLibraryImages",
-              MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES,
+            await this.sdk.updateImageLibraryImages(
               { ownerId, ids: [item.id], removeFromCollection: col },
               signal
             );
@@ -14502,39 +14580,22 @@ WARNING: This link could potentially be dangerous`)) {
       if (!match) {
         throw VFSError.enoent(oldSegment);
       }
-      await this.graphql.request(
-        "UpdateImageLibraryImages",
-        MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES,
+      await this.sdk.updateImageLibraryImages(
         { ownerId, ids: [match.item.id], title: newTitle },
         signal
       );
       this.invalidateAll();
     }
     async setFavorite(id, favorite, signal) {
-      await this.graphql.request(
-        "SetImageLibraryFavorite",
-        MUTATION_SET_IMAGE_LIBRARY_FAVORITE,
-        { id, favorite },
-        signal
-      );
+      await this.sdk.setImageLibraryFavorite(id, favorite, signal);
       this.invalidateAll();
     }
     async softRemoveImage(ownerId, id, signal) {
-      await this.graphql.request(
-        "SetImageLibraryRemoved",
-        MUTATION_SET_IMAGE_LIBRARY_REMOVED,
-        { id, ownerId, removed: true },
-        signal
-      );
+      await this.sdk.setImageLibraryRemoved(id, ownerId, true, signal);
       this.invalidateAll();
     }
     async deleteCollection(ownerId, name, signal) {
-      await this.graphql.request(
-        "DeleteImageLibraryCollection",
-        MUTATION_DELETE_IMAGE_LIBRARY_COLLECTION,
-        { ownerId, name },
-        signal
-      );
+      await this.sdk.deleteImageLibraryCollection(ownerId, name, void 0, signal);
       this.invalidateAll();
     }
     async resolveNode(ownerId, ownerUsername, subSegments, fullPath, followFinalSymlink, signal) {
@@ -14769,17 +14830,6 @@ WARNING: This link could potentially be dangerous`)) {
       throw VFSError.enoent(fullPath);
     }
   };
-  var SAVE_USER_SETTINGS_MUTATION = `mutation SaveUserSettings($settings: JSONObject!, $adventureShortId: String) {
-  saveSettings(settings: $settings, adventureShortId: $adventureShortId) {
-    code
-    success
-    message
-    user {
-      id
-      settings
-    }
-  }
-}`;
   var SCHEMANIX_SETTINGS_TRANSPORT_KEY = "voyage_tts_engine";
   var SCHEMANIX_SETTINGS_MARKER = "__schemanix";
   var READONLY_USER_SETTINGS_KEYS = /* @__PURE__ */ new Set([
@@ -15137,7 +15187,7 @@ WARNING: This link could potentially be dangerous`)) {
     visitedSearchQueries = /* @__PURE__ */ new Set();
     constructor(options) {
       this.allowPublishOpt = Boolean(options.allowPublish);
-      this.sdk = new import_sdk2.AIDGraphQLClient({
+      this.sdk = new import_sdk3.AIDGraphQLClient({
         transport: options.transport,
         endpoint: options.endpoint,
         allowPublish: this.allowPublishOpt
@@ -15157,6 +15207,7 @@ WARNING: This link could potentially be dangerous`)) {
       this.now = options.now ?? (() => Date.now());
       this.imageService = new AidImageLibraryService({
         graphql: options.transport,
+        sdk: this.sdk,
         http: this.httpTransport,
         cacheTtlMs: this.cacheTtlMs,
         imageLibraryLimit: this.imageLibraryLimit,
@@ -17242,10 +17293,11 @@ WARNING: This link could potentially be dangerous`)) {
         if (Object.keys(patch).length === 0) {
           return;
         }
-        const res = await this.sdk.request("SaveUserSettings", SAVE_USER_SETTINGS_MUTATION, { settings: patch }, signal);
-        const outcome = res?.saveSettings;
-        if (outcome && outcome.success === false) {
-          throw VFSError.einval(path, outcome.message || "Failed to save settings");
+        let outcome;
+        try {
+          outcome = await this.sdk.saveSettings(patch, void 0, signal);
+        } catch (err) {
+          throw VFSError.einval(path, err instanceof Error ? err.message : "Failed to save settings");
         }
         if (this.userCache?.value) {
           const mergedSettings = isPlainRecord(outcome?.user?.settings) ? outcome.user.settings : { ...prevRaw, ...patch };

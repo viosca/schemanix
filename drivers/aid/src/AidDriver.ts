@@ -211,18 +211,6 @@ interface TimedEntry<T> {
   expiresAt: number;
 }
 
-const SAVE_USER_SETTINGS_MUTATION = `mutation SaveUserSettings($settings: JSONObject!, $adventureShortId: String) {
-  saveSettings(settings: $settings, adventureShortId: $adventureShortId) {
-    code
-    success
-    message
-    user {
-      id
-      settings
-    }
-  }
-}`;
-
 const SCHEMANIX_SETTINGS_TRANSPORT_KEY = "voyage_tts_engine";
 const SCHEMANIX_SETTINGS_MARKER = "__schemanix";
 const READONLY_USER_SETTINGS_KEYS = new Set([
@@ -813,6 +801,7 @@ export class AidDriver implements SchemanixDriver {
     this.now = options.now ?? (() => Date.now());
     this.imageService = new AidImageLibraryService({
       graphql: options.transport,
+      sdk: this.sdk,
       http: this.httpTransport,
       cacheTtlMs: this.cacheTtlMs,
       imageLibraryLimit: this.imageLibraryLimit,
@@ -3250,18 +3239,11 @@ export class AidDriver implements SchemanixDriver {
         return;
       }
 
-      const res = await this.sdk.request<{
-        saveSettings?: {
-          code?: string | null;
-          success?: boolean | null;
-          message?: string | null;
-          user?: { id?: string; settings?: Record<string, unknown> | null } | null;
-        } | null;
-      }>("SaveUserSettings", SAVE_USER_SETTINGS_MUTATION, { settings: patch }, signal);
-
-      const outcome = res?.saveSettings;
-      if (outcome && outcome.success === false) {
-        throw VFSError.einval(path, outcome.message || "Failed to save settings");
+      let outcome: { user?: { id?: string; settings?: Record<string, unknown> | null } | null } | undefined;
+      try {
+        outcome = await this.sdk.saveSettings(patch, undefined, signal);
+      } catch (err) {
+        throw VFSError.einval(path, err instanceof Error ? err.message : "Failed to save settings");
       }
 
       if (this.userCache?.value) {

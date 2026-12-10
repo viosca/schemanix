@@ -8,6 +8,7 @@ import {
   type VFSDirEntry,
   type VFSStat
 } from "@schemanix/core";
+import { AIDGraphQLClient, QUERIES } from "aid-connector/sdk";
 import { sanitizeSegment } from "./slug.js";
 
 export interface AidImageLibraryOrigin {
@@ -87,119 +88,12 @@ export type AidImageVirtualNode =
       entityId?: string;
     } & Pick<VFSStat, "modeTag" | "owner" | "metric" | "metadata">);
 
-export const QUERY_IMAGE_LIBRARY = `
-  query ImageLibrary($ownerId: ID!, $first: Int, $after: ID) {
-    imageLibrary(ownerId: $ownerId, first: $first, after: $after) {
-      endCursor
-      hasNextPage
-      items {
-        id
-        url
-        thumbnailUrl
-        fallbackUrls
-        title
-        description
-        createdAt
-        source
-        favorite
-        origin {
-          contentType
-          shortId
-          title
-          url
-        }
-        usageType
-        usageLabel
-        width
-        height
-        bytes
-        extension
-        model
-        collections
-        field
-      }
-    }
-  }
-`;
-
-export const QUERY_IMAGE_LIBRARY_FACETS = `
-  query ImageLibraryFacets($ownerId: ID!) {
-    imageLibraryFacets(ownerId: $ownerId) {
-      total
-      partial
-      origins { value label count recentRank }
-      usageTypes { value label count recentRank }
-      models { value label count recentRank }
-      extensions { value label count recentRank }
-      orientations { value label count recentRank }
-      collections { value label count recentRank }
-    }
-  }
-`;
-
-export const MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES = `
-  mutation UpdateImageLibraryImages(
-    $ownerId: ID!
-    $ids: [ID!]!
-    $removed: Boolean
-    $favorite: Boolean
-    $addToCollection: String
-    $removeFromCollection: String
-    $title: String
-  ) {
-    updateImageLibraryImages(
-      ownerId: $ownerId
-      ids: $ids
-      removed: $removed
-      favorite: $favorite
-      addToCollection: $addToCollection
-      removeFromCollection: $removeFromCollection
-      title: $title
-    ) {
-      code
-      success
-      message
-      updatedCount
-      continueAfter
-    }
-  }
-`;
-
-export const MUTATION_SET_IMAGE_LIBRARY_FAVORITE = `
-  mutation SetImageLibraryFavorite($id: ID!, $favorite: Boolean!) {
-    setImageLibraryFavorite(id: $id, favorite: $favorite) {
-      code
-      success
-      message
-      image {
-        id
-        favorite
-      }
-    }
-  }
-`;
-
-export const MUTATION_SET_IMAGE_LIBRARY_REMOVED = `
-  mutation SetImageLibraryRemoved($id: ID!, $ownerId: ID!, $removed: Boolean!) {
-    setImageLibraryRemoved(id: $id, ownerId: $ownerId, removed: $removed) {
-      code
-      success
-      message
-    }
-  }
-`;
-
-export const MUTATION_DELETE_IMAGE_LIBRARY_COLLECTION = `
-  mutation DeleteImageLibraryCollection($ownerId: ID!, $name: String!, $after: ID) {
-    deleteImageLibraryCollection(ownerId: $ownerId, name: $name, after: $after) {
-      code
-      success
-      message
-      updatedCount
-      continueAfter
-    }
-  }
-`;
+export const QUERY_IMAGE_LIBRARY = QUERIES.IMAGE_LIBRARY_QUERY;
+export const QUERY_IMAGE_LIBRARY_FACETS = QUERIES.IMAGE_LIBRARY_FACETS_QUERY;
+export const MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES = QUERIES.UPDATE_IMAGE_LIBRARY_IMAGES_MUTATION;
+export const MUTATION_SET_IMAGE_LIBRARY_FAVORITE = QUERIES.SET_IMAGE_LIBRARY_FAVORITE_MUTATION;
+export const MUTATION_SET_IMAGE_LIBRARY_REMOVED = QUERIES.SET_IMAGE_LIBRARY_REMOVED_MUTATION;
+export const MUTATION_DELETE_IMAGE_LIBRARY_COLLECTION = QUERIES.DELETE_IMAGE_LIBRARY_COLLECTION_MUTATION;
 
 const textEncoder = new TextEncoder();
 
@@ -325,6 +219,7 @@ export function projectImageJson(item: AidImageLibraryItem, webOrigin?: string):
 
 export interface AidImageLibraryServiceOptions {
   graphql: GraphQLTransport;
+  sdk?: AIDGraphQLClient;
   http: HttpTransport;
   cacheTtlMs: number;
   imageLibraryLimit: number;
@@ -337,14 +232,14 @@ export interface AidImageLibraryServiceOptions {
  * so `AidDriver` stays modular and binary fetches route cleanly through `HttpTransport`.
  */
 export class AidImageLibraryService {
-  private readonly graphql: GraphQLTransport;
+  private readonly sdk: AIDGraphQLClient;
   private readonly http: HttpTransport;
   private readonly cache: InodeCache;
   private readonly imageLibraryLimit: number;
   private readonly getWebOrigin?: () => string | undefined;
 
   constructor(options: AidImageLibraryServiceOptions) {
-    this.graphql = options.graphql;
+    this.sdk = options.sdk ?? new AIDGraphQLClient({ transport: options.graphql });
     this.http = options.http;
     this.imageLibraryLimit = Math.max(1, options.imageLibraryLimit);
     this.getWebOrigin = options.getWebOrigin;
@@ -364,21 +259,13 @@ export class AidImageLibraryService {
       const pageSize = Math.min(100, this.imageLibraryLimit);
       const collected = await collectCursorPages<AidImageLibraryItem>(
         async (cursor) => {
-          const data = await this.graphql.request<{
-            imageLibrary?: {
-              items?: AidImageLibraryItem[];
-              endCursor?: string | null;
-              hasNextPage?: boolean;
-            };
-          }>(
-            "ImageLibrary",
-            QUERY_IMAGE_LIBRARY,
-            { ownerId, first: pageSize, ...(cursor ? { after: cursor } : {}) },
+          const page = await this.sdk.getImageLibrary(
+            ownerId,
+            { first: pageSize, ...(cursor ? { after: cursor } : {}) },
             signal
           );
-          const page = data?.imageLibrary;
           return {
-            items: page?.items ?? [],
+            items: (page?.items ?? []) as AidImageLibraryItem[],
             endCursor: page?.endCursor ?? null,
             hasNextPage: Boolean(page?.hasNextPage)
           };
@@ -396,13 +283,8 @@ export class AidImageLibraryService {
 
   async getFacets(ownerId: string, signal?: AbortSignal): Promise<AidImageLibraryFacets | null> {
     return this.cache.getOrLoad(`facets:${ownerId}`, async () => {
-      const data = await this.graphql.request<{ imageLibraryFacets?: AidImageLibraryFacets | null }>(
-        "ImageLibraryFacets",
-        QUERY_IMAGE_LIBRARY_FACETS,
-        { ownerId },
-        signal
-      );
-      return data?.imageLibraryFacets ?? null;
+      const facets = await this.sdk.getImageLibraryFacets(ownerId, signal);
+      return (facets as AidImageLibraryFacets | null) ?? null;
     });
   }
 
@@ -439,9 +321,7 @@ export class AidImageLibraryService {
   ): Promise<void> {
     const hasTitleOrFav = patch.title !== undefined || patch.favorite !== undefined;
     if (hasTitleOrFav) {
-      await this.graphql.request(
-        "UpdateImageLibraryImages",
-        MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES,
+      await this.sdk.updateImageLibraryImages(
         {
           ownerId,
           ids: [item.id],
@@ -457,9 +337,7 @@ export class AidImageLibraryService {
       const next = new Set(patch.collections);
       for (const col of next) {
         if (!prev.has(col)) {
-          await this.graphql.request(
-            "UpdateImageLibraryImages",
-            MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES,
+          await this.sdk.updateImageLibraryImages(
             { ownerId, ids: [item.id], addToCollection: col },
             signal
           );
@@ -467,9 +345,7 @@ export class AidImageLibraryService {
       }
       for (const col of prev) {
         if (!next.has(col)) {
-          await this.graphql.request(
-            "UpdateImageLibraryImages",
-            MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES,
+          await this.sdk.updateImageLibraryImages(
             { ownerId, ids: [item.id], removeFromCollection: col },
             signal
           );
@@ -490,9 +366,7 @@ export class AidImageLibraryService {
     if (!match) {
       throw VFSError.enoent(oldSegment);
     }
-    await this.graphql.request(
-      "UpdateImageLibraryImages",
-      MUTATION_UPDATE_IMAGE_LIBRARY_IMAGES,
+    await this.sdk.updateImageLibraryImages(
       { ownerId, ids: [match.item.id], title: newTitle },
       signal
     );
@@ -500,32 +374,17 @@ export class AidImageLibraryService {
   }
 
   async setFavorite(id: string, favorite: boolean, signal?: AbortSignal): Promise<void> {
-    await this.graphql.request(
-      "SetImageLibraryFavorite",
-      MUTATION_SET_IMAGE_LIBRARY_FAVORITE,
-      { id, favorite },
-      signal
-    );
+    await this.sdk.setImageLibraryFavorite(id, favorite, signal);
     this.invalidateAll();
   }
 
   async softRemoveImage(ownerId: string, id: string, signal?: AbortSignal): Promise<void> {
-    await this.graphql.request(
-      "SetImageLibraryRemoved",
-      MUTATION_SET_IMAGE_LIBRARY_REMOVED,
-      { id, ownerId, removed: true },
-      signal
-    );
+    await this.sdk.setImageLibraryRemoved(id, ownerId, true, signal);
     this.invalidateAll();
   }
 
   async deleteCollection(ownerId: string, name: string, signal?: AbortSignal): Promise<void> {
-    await this.graphql.request(
-      "DeleteImageLibraryCollection",
-      MUTATION_DELETE_IMAGE_LIBRARY_COLLECTION,
-      { ownerId, name },
-      signal
-    );
+    await this.sdk.deleteImageLibraryCollection(ownerId, name, undefined, signal);
     this.invalidateAll();
   }
 
