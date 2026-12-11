@@ -247,8 +247,19 @@ registerCliDriver({
       return false;
     }
   },
-  createDriver: (ctx) =>
-    new MediaWikiDriver({
+  createDriver: (ctx) => {
+    const parseList = (raw?: string): string[] =>
+      (raw ?? "")
+        .split(/[,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const rawTtl = (ctx.env.SNX_MW_CACHE_TTL_MS ?? ctx.env.SNX_CACHE_TTL_MS)?.trim();
+    const parsedTtl = rawTtl !== undefined && rawTtl !== "" ? Number(rawTtl) : NaN;
+    const cacheTtlMs = Number.isFinite(parsedTtl) && parsedTtl >= 0 ? parsedTtl : undefined;
+    const extraPages = parseList(ctx.env.SNX_MW_PAGES);
+    const extraCategories = parseList(ctx.env.SNX_MW_CATEGORIES);
+    const extraUsers = parseList(ctx.env.SNX_MW_USERS);
+    return new MediaWikiDriver({
       site: ctx.site,
       endpoint: ctx.endpoint,
       activePage: ctx.page,
@@ -256,6 +267,11 @@ registerCliDriver({
       getEnv: (key) => ctx.env[key],
       oauthToken: ctx.token || ctx.env.MW_OAUTH_TOKEN?.trim() || undefined,
       username: ctx.env.MW_USERNAME?.trim() || undefined,
-      password: ctx.env.MW_PASSWORD?.trim() || undefined
-    })
+      password: ctx.env.MW_PASSWORD?.trim() || undefined,
+      ...(cacheTtlMs !== undefined ? { cacheTtlMs } : {}),
+      ...(extraPages.length > 0 ? { extraPages } : {}),
+      ...(extraCategories.length > 0 ? { extraCategories } : {}),
+      ...(extraUsers.length > 0 ? { extraUsers } : {})
+    });
+  }
 });

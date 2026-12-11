@@ -275,6 +275,15 @@ The WebDAV server automatically projects `metadata.extension` so desktop editors
 * `sections/01 Early life` -> `sections/01 Early life.wiki`
 * `wikidata` & `/wikidata/Q7251` -> `wikidata.json` / `Q7251.json`
 
+### Pinning Unvisited Pages, Categories & Users on WebDAV
+Because `rclone mount` only browses entries returned by directory listings, you can pre-seed or pin items cleanly:
+* In **`~/.config/schemanix/.env`**:
+  * `SNX_MW_PAGES=Alan Turing,Quantum mechanics` — pins mainspace articles (including `#REDIRECT` titles + targets) in `/pages/`
+  * `SNX_MW_CATEGORIES=Physics` — pins categories in `/categories/`
+  * `SNX_MW_USERS=Viosca` — pins contributor profiles under `/users/` (and its `/home/` alias)
+  * `SNX_MW_CACHE_TTL_MS=60000` — configures in-memory MediaWiki cache TTL in ms
+* At runtime (even when unauthenticated): run `mkdir W:\pages\Alan_Turing`, `mkdir W:\categories\Physics`, or `mkdir W:\users\Viosca` to pin validated entries immediately. When authenticated, mainspace (`ns=0`) watchlist pages also appear in `/pages/` automatically.
+
 ---
 
 ## 6. Authentication, Personal Sandboxes & Safe Editing (Golden Rule 7)

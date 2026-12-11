@@ -1,6 +1,6 @@
 {
   "name": "@schemanix/driver-mediawiki",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "Universal MediaWiki / Wikipedia + Wikibase schema driver for Schemanix",
   "type": "module",
   "main": "./dist/index.js",
@@ -38,7 +38,7 @@
     "vfs"
   ],
   "dependencies": {
-    "@schemanix/core": "^0.6.4"
+    "@schemanix/core": "^0.6.5"
   },
   "scripts": {
     "build": "tsup"

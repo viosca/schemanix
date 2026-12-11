@@ -1,6 +1,6 @@
 {
   "name": "@schemanix/cli",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "Standalone Node.js CLI and desktop REPL for Schemanix",
   "type": "module",
   "main": "./dist/index.js",
@@ -46,10 +46,10 @@
     "wikidata"
   ],
   "dependencies": {
-    "@schemanix/core": "^0.6.4",
-    "@schemanix/driver-aid": "^0.6.4",
-    "@schemanix/driver-mediawiki": "^0.6.4",
-    "@schemanix/shell": "^0.6.4",
+    "@schemanix/core": "^0.6.5",
+    "@schemanix/driver-aid": "^0.6.5",
+    "@schemanix/driver-mediawiki": "^0.6.5",
+    "@schemanix/shell": "^0.6.5",
     "aid-connector": "^0.2.3"
   },
   "scripts": {

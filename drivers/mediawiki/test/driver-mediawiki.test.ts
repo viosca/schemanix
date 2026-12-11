@@ -642,7 +642,8 @@ describe("@schemanix/driver-mediawiki (Milestone 1.1)", () => {
     await expect(vfs.stat("/pages/Alan Turing/sections/99 Nope")).rejects.toMatchObject({ code: "ENOENT" });
     await expect(vfs.writeFile("/pages/Alan Turing/source", "x")).rejects.toMatchObject({ code: "EROFS" });
     await expect(vfs.unlink("/pages/Alan Turing/source")).rejects.toMatchObject({ code: "EROFS" });
-    await expect(vfs.mkdir("/pages/NewDir")).rejects.toMatchObject({ code: "EROFS" });
+    await expect(vfs.mkdir("/pages/NewDir")).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(vfs.mkdir("/pages/NewDir/sub")).rejects.toMatchObject({ code: "EROFS" });
   });
 
   it("supports /categories, /namespaces, /search, completePath(), entity resolvers, and /home/<contributor>", async () => {
@@ -873,7 +874,7 @@ describe("@schemanix/driver-mediawiki (Milestone 1.1)", () => {
 
     // 1. Root & /categories traversal
     const rootLs = await session.execute("ls -1 /");
-    expect(rootLs.stdout).toBe("bin\ncategories\netc\nhome\nnamespaces\npages\nsearch\nsite\n");
+    expect(rootLs.stdout).toBe("bin\ncategories\netc\nhome\nnamespaces\npages\nsearch\nsite\nusers\n");
 
     expect((await session.execute('cat "/categories/Cryptographers/pages/Alan Turing/summary"')).stdout.trim()).toBe(
       "English mathematician."
@@ -2179,5 +2180,166 @@ describe("@schemanix/driver-mediawiki (Milestone 4.2 — Safe Mutations, Sandbox
     expect(rmRes.exitCode).toBe(0);
     expect(watchCalls).toContainEqual({ title: "Alan Turing", unwatch: true });
     expect((await session.execute("ls -1N ~/watchlist")).stdout).not.toContain("Alan Turing");
+  });
+
+  it("supports /users alias, mkdir pinning on /pages, /categories, /users, /home, #REDIRECT seeding, and watchlist ns=0 seeding", async () => {
+    const pages: Record<string, { pageid: number; ns: number; title: string; redirect?: boolean; missing?: boolean }> = {
+      "Quantum mechanics": { pageid: 10, ns: 0, title: "Quantum mechanics" },
+      USA: { pageid: 11, ns: 0, title: "USA", redirect: true },
+      "United States": { pageid: 12, ns: 0, title: "United States" },
+      "Alan Turing": { pageid: 13, ns: 0, title: "Alan Turing" },
+      "Category:Mathematics": { pageid: 14, ns: 14, title: "Category:Mathematics" }
+    };
+    const redirectTargets: Record<string, string> = { USA: "United States" };
+
+    const makeFetch = (authenticated: boolean) => async (input: string | URL | Request) => {
+      const u = new URL(String(input));
+      const action = u.searchParams.get("action");
+      const meta = u.searchParams.get("meta");
+      const list = u.searchParams.get("list");
+
+      if (meta === "siteinfo") {
+        return new Response(
+          JSON.stringify({
+            query: {
+              general: { sitename: "Wikipedia", dbname: "enwiki", lang: "en" },
+              namespaces: {
+                "0": { id: 0, name: "" },
+                "2": { id: 2, name: "User" },
+                "3": { id: 3, name: "User talk" },
+                "14": { id: 14, name: "Category" }
+              }
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      if (meta === "userinfo") {
+        return new Response(
+          JSON.stringify({
+            query: {
+              userinfo: authenticated ? { id: 1, name: "Viosca" } : { id: 0, name: "127.0.0.1", anon: true }
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      if (list === "watchlistraw") {
+        return new Response(
+          JSON.stringify({
+            query: {
+              watchlistraw: [
+                { ns: 0, title: "Black hole", changed: "2026-12-01T00:00:00Z" },
+                { ns: 1, title: "Talk:Black hole", changed: "2026-12-01T00:00:00Z" }
+              ]
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      if (list === "categorymembers") {
+        const cmtitle = u.searchParams.get("cmtitle") ?? "";
+        return new Response(
+          JSON.stringify({
+            query: {
+              categorymembers:
+                cmtitle === "Category:Mathematics" ? [{ pageid: 13, ns: 0, title: "Alan Turing", type: "page" }] : []
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      if (list === "users" || list === "users|usercontribs") {
+        const ususers = u.searchParams.get("ususers") ?? "";
+        const users =
+          ususers === "Viosca" || ususers === "Ada"
+            ? [{ userid: 1, name: ususers, editcount: 5 }]
+            : [{ name: ususers, missing: true }];
+        return new Response(JSON.stringify({ query: { users, usercontribs: [] } }), { status: 200 });
+      }
+      if (list === "usercontribs") {
+        return new Response(JSON.stringify({ query: { usercontribs: [] } }), { status: 200 });
+      }
+      if (action === "query") {
+        const titlesParam = u.searchParams.get("titles") ?? "";
+        const title = titlesParam.split("|")[0];
+        if (u.searchParams.get("redirects") === "1" && redirectTargets[title]) {
+          return new Response(
+            JSON.stringify({
+              query: {
+                redirects: [{ from: title, to: redirectTargets[title] }],
+                pages: [{ pageid: 12, ns: 0, title: redirectTargets[title] }]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+        const rec = pages[title];
+        return new Response(
+          JSON.stringify({
+            query: {
+              pages: [rec ? rec : { ns: 0, title, missing: true }]
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ query: {} }), { status: 200 });
+    };
+
+    const anonClient = new MediaWikiClient({
+      site: "wikipedia",
+      disableRateLimiting: true,
+      fetchImpl: makeFetch(false)
+    });
+    const anonDriver = new MediaWikiDriver({
+      client: anonClient,
+      extraPages: ["Quantum mechanics", "USA", "Missing Page"],
+      extraCategories: ["Physics"],
+      extraUsers: ["Ada"]
+    });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", anonDriver);
+
+    const rootNames = (await vfs.readdir("/")).map((e) => e.name);
+    expect(rootNames).toContain("users");
+    expect(rootNames).toContain("home");
+
+    const pageEntries = await vfs.readdir("/pages");
+    expect(pageEntries.map((e) => e.name)).toContain("Quantum mechanics");
+    expect(pageEntries.map((e) => e.name)).toContain("USA");
+    expect(pageEntries.map((e) => e.name)).toContain("United States");
+    expect(pageEntries.map((e) => e.name)).not.toContain("Missing Page");
+    expect(pageEntries.find((e) => e.name === "USA")?.type).toBe("symlink");
+
+    await vfs.mkdir("/pages/Alan_Turing");
+    expect((await vfs.readdir("/pages")).map((e) => e.name)).toContain("Alan Turing");
+    await expect(vfs.mkdir("/pages/Alan_Turing")).rejects.toMatchObject({ code: "EEXIST" });
+    await expect(vfs.mkdir("/pages/active")).rejects.toMatchObject({ code: "EEXIST" });
+    await expect(vfs.mkdir("/pages/NoSuchPage")).rejects.toMatchObject({ code: "ENOENT" });
+
+    await vfs.mkdir("/categories/Mathematics");
+    expect((await vfs.readdir("/categories")).map((e) => e.name)).toEqual(["Mathematics", "Physics"]);
+    await expect(vfs.mkdir("/categories/NoSuchCat")).rejects.toMatchObject({ code: "ENOENT" });
+
+    await vfs.mkdir("/users/Viosca");
+    expect((await vfs.readdir("/users")).map((e) => e.name)).toEqual(["Ada", "Viosca"]);
+    expect((await vfs.readdir("/home")).map((e) => e.name)).toEqual(["Ada", "Viosca"]);
+    await expect(vfs.mkdir("/home/NoSuchUser")).rejects.toMatchObject({ code: "ENOENT" });
+
+    // Authenticated mount auto-seeds ns=0 watchlist pages on /pages readdir
+    const authClient = new MediaWikiClient({
+      site: "wikipedia",
+      oauthToken: "test-token",
+      disableRateLimiting: true,
+      fetchImpl: makeFetch(true)
+    });
+    const authDriver = new MediaWikiDriver({ client: authClient });
+    const vfsAuth = new SchemanixVFS({ disableRateLimiting: true });
+    vfsAuth.mount("/", authDriver);
+
+    const authPages = (await vfsAuth.readdir("/pages")).map((e) => e.name);
+    expect(authPages).toContain("Black hole");
+    expect(authPages).not.toContain("Talk:Black hole");
   });
 });

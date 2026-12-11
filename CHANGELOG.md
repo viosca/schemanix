@@ -2,6 +2,18 @@
 
 All notable changes to Schemanix are documented in this file.
 
+## [0.6.5] - 2026-12-10
+
+### Added
+* **`/users` alias & `mkdir` autofs pinning** (`@schemanix/driver-mediawiki`):
+  * Added `/users` at the root alongside `/home` (both resolve the same contributor directory tree with case-insensitive deduplication).
+  * Enabled anonymous `mkdir` pinning on `/pages/<Title>`, `/categories/<Cat>`, `/users/<Username>`, and `/home/<Username>` (validating existence first and returning `ENOENT` if missing).
+  * Added `extraPages`, `extraCategories`, and `extraUsers` options; pinning a `#REDIRECT` page pins both the redirect symlink in `/pages` and its canonical target page.
+  * Automatically seeds mainspace (`ns === 0`) watchlist entries on `readdir("/pages")` when authenticated.
+* **CLI/WebDAV env vars & documentation** (`@schemanix/cli`, [MANUAL-MEDIAWIKI.md](./MANUAL-MEDIAWIKI.md)):
+  * Wired `SNX_MW_CACHE_TTL_MS` (falling back to `SNX_CACHE_TTL_MS`), `SNX_MW_PAGES`, `SNX_MW_CATEGORIES`, and `SNX_MW_USERS` into `MediaWikiDriver`.
+  * Documented WebDAV pinning and `SNX_MW_*` configuration in [MANUAL-MEDIAWIKI.md](./MANUAL-MEDIAWIKI.md).
+
 ## [0.6.4] - 2026-12-10
 
 ### Added

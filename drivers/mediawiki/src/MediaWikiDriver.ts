@@ -86,6 +86,9 @@ export interface MediaWikiDriverOptions extends MediaWikiClientOptions {
   cacheTtlMs?: number;
   maxVisitedPages?: number;
   randomSampleSize?: number;
+  extraPages?: ReadonlyArray<string>;
+  extraCategories?: ReadonlyArray<string>;
+  extraUsers?: ReadonlyArray<string>;
   now?: () => number;
 }
 
@@ -210,6 +213,9 @@ export class MediaWikiDriver implements SchemanixDriver {
     TimedEntry<Array<{ pageid: number; ns: number; title: string }>>
   >();
   private readonly visitedPages = new Map<string, MediaWikiPageSummary>();
+  private readonly pinnedRedirectPages = new Map<string, { target: string; summary: MediaWikiPageSummary }>();
+  private readonly pendingSeedPages = new Set<string>();
+  private watchlistPagesSeeded = false;
   private readonly visitedCategories = new Set<string>();
   private readonly visitedNamespacePages = new Map<number, Map<string, MediaWikiPageSummary>>();
   private readonly visitedSearchQueries = new Set<string>();
@@ -242,9 +248,21 @@ export class MediaWikiDriver implements SchemanixDriver {
       readOnly: !writable,
       supportsRename: writable,
       supportsSymlinks: writable,
-      supportsMkdir: writable,
+      supportsMkdir: true,
       maxRequestsPerSecond: 10
     };
+    for (const p of options.extraPages ?? []) {
+      const trimmed = p.trim();
+      if (trimmed) this.pendingSeedPages.add(trimmed);
+    }
+    for (const c of options.extraCategories ?? []) {
+      const trimmed = c.trim();
+      if (trimmed) this.visitedCategories.add(trimmed);
+    }
+    for (const u of options.extraUsers ?? []) {
+      const trimmed = u.trim();
+      if (trimmed) this.visitedUsers.add(trimmed);
+    }
   }
 
   bindEnv(getEnv: (key: string) => string | undefined): void {
@@ -424,6 +442,76 @@ export class MediaWikiDriver implements SchemanixDriver {
     };
   }
 
+  private async pinPageSummary(
+    summary: MediaWikiPageSummary,
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (summary.missing || summary.ns !== 0) return;
+    if (summary.redirect) {
+      const targetVfs = await this.resolveRedirectVfsTarget(summary.title, signal);
+      if (targetVfs) {
+        this.pinnedRedirectPages.set(summary.title, { target: targetVfs, summary });
+        if (targetVfs.startsWith("/pages/")) {
+          const targetSeg = targetVfs.slice("/pages/".length);
+          const targetTitle = decodeTitleSegment(targetSeg).replace(/_/g, " ");
+          const targetSummary = await this.getPageSummary(targetTitle, signal).catch(() => null);
+          if (targetSummary && !targetSummary.missing && !targetSummary.redirect && targetSummary.ns === 0) {
+            this.touchVisitedPage(targetSummary);
+          }
+        }
+      }
+      return;
+    }
+    this.touchVisitedPage(summary);
+  }
+
+  private async flushPendingPageSeeds(signal?: AbortSignal): Promise<void> {
+    if (this.client.mayHaveAuthSession && !this.watchlistPagesSeeded) {
+      await this.resolveHomeDirectory(signal).catch(() => null);
+      if (this.authenticatedUser) {
+        this.watchlistPagesSeeded = true;
+        const wl = await this.getWatchlistCached(signal).catch(() => []);
+        for (const item of wl) {
+          if (item.ns !== 0 || !item.title || this.visitedPages.has(item.title)) continue;
+          this.touchVisitedPage({
+            ns: 0,
+            title: item.title,
+            touched: item.changed,
+            redirect: false,
+            categories: [],
+            protection: [],
+            missing: false
+          });
+        }
+      }
+    }
+
+    if (this.pendingSeedPages.size === 0) return;
+    const seeds = Array.from(this.pendingSeedPages);
+    let idx = 0;
+    const concurrency = Math.min(4, seeds.length);
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (idx < seeds.length) {
+          if (signal?.aborted) return;
+          const title = seeds[idx++];
+          try {
+            const summary = await this.getPageSummary(title, signal);
+            await this.pinPageSummary(summary, signal);
+            this.pendingSeedPages.delete(title);
+          } catch (err) {
+            if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+              return;
+            }
+            if (err instanceof VFSError && (err.code === "ENOENT" || err.code === "EINVAL")) {
+              this.pendingSeedPages.delete(title);
+            }
+          }
+        }
+      })
+    );
+  }
+
   private touchVisitedPage(summary: MediaWikiPageSummary): void {
     if (summary.missing || summary.redirect || summary.ns !== 0) return;
     const key = summary.title;
@@ -451,6 +539,7 @@ export class MediaWikiDriver implements SchemanixDriver {
       this.revisionListCache.clear();
       this.wikibaseEntityCache.clear();
       this.authenticatedUser = null;
+      this.watchlistPagesSeeded = false;
       this.watchlistCache = undefined;
       this.client.invalidateCurrentUser();
       this.randomCache = undefined;
@@ -1309,7 +1398,8 @@ export class MediaWikiDriver implements SchemanixDriver {
         { name: "namespaces", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
         { name: "pages", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
         { name: "search", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" },
-        { name: "site", type: "file", size: 0, mtime: new Date(0), modeTag: "j:ro" }
+        { name: "site", type: "file", size: 0, mtime: new Date(0), modeTag: "j:ro" },
+        { name: "users", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" }
       ];
       if (await this.isWikibaseEnabled(signal)) {
         entries.push({ name: "wikidata", type: "directory", size: 0, mtime: new Date(0), modeTag: "d:dir" });
@@ -1348,6 +1438,7 @@ export class MediaWikiDriver implements SchemanixDriver {
 
     if (segments[0] === "pages") {
       if (segments.length === 1) {
+        await this.flushPendingPageSeeds(signal);
         const entries: VFSDirEntry[] = [];
         const active = this.getActivePage();
         if (active) {
@@ -1366,6 +1457,19 @@ export class MediaWikiDriver implements SchemanixDriver {
           mtime: new Date(0),
           modeTag: "d:dir"
         });
+        for (const [title, redir] of this.pinnedRedirectPages.entries()) {
+          if (this.visitedPages.has(title)) continue;
+          entries.push({
+            name: encodeTitleSegment(title),
+            type: "symlink",
+            target: redir.target,
+            mtime: parseDate(redir.summary.touched),
+            modeTag: "l:lnk",
+            owner: redir.summary.lastrevUser,
+            entityId: redir.summary.pageid ? String(redir.summary.pageid) : undefined,
+            metadata: this.buildPageNodeMetadata(redir.summary)
+          });
+        }
         for (const page of this.visitedPages.values()) {
           entries.push({
             name: encodeTitleSegment(page.title),
@@ -1908,14 +2012,22 @@ export class MediaWikiDriver implements SchemanixDriver {
       };
     }
 
-    if (segments[0] === "home") {
+    if (segments[0] === "home" || segments[0] === "users") {
       if (segments.length === 1) {
+        const seenLower = new Set<string>();
+        const users: string[] = [];
+        for (const u of this.visitedUsers) {
+          const lower = u.toLowerCase();
+          if (seenLower.has(lower)) continue;
+          seenLower.add(lower);
+          users.push(u);
+        }
         return {
           kind: "dir",
           mtime: new Date(0),
           modeTag: "d:dir",
           unbounded: true,
-          entries: Array.from(this.visitedUsers)
+          entries: users
             .sort((a, b) => a.localeCompare(b))
             .map((u) => ({
               name: encodeTitleSegment(u),
@@ -2664,9 +2776,63 @@ export class MediaWikiDriver implements SchemanixDriver {
 
   async mkdir(path: string, signal?: AbortSignal): Promise<void> {
     const norm = normalizePath(path);
+    const segments = splitPath(norm);
+
+    if (segments[0] === "pages" && segments.length === 2) {
+      const rawTitle = decodeTitleSegment(segments[1]).replace(/_/g, " ").trim();
+      if (!rawTitle || rawTitle === "active" || rawTitle === "random") {
+        throw VFSError.eexist(norm);
+      }
+      const summary = await this.getPageSummary(rawTitle, signal);
+      if (summary.missing || summary.ns !== 0) {
+        throw VFSError.enoent(norm);
+      }
+      if (this.visitedPages.has(summary.title) || this.pinnedRedirectPages.has(summary.title)) {
+        throw VFSError.eexist(norm);
+      }
+      await this.pinPageSummary(summary, signal);
+      return;
+    }
+
+    if (segments[0] === "categories" && segments.length === 2) {
+      const rawCatName = decodeTitleSegment(segments[1]).trim();
+      if (!rawCatName) throw VFSError.einval(norm);
+      const siteInfo = await this.client.getSiteInfo(signal);
+      const catNs = siteInfo.namespaces[14]?.name || "Category";
+      const [summary, members] = await Promise.all([
+        this.getPageSummary(`${catNs}:${rawCatName}`, signal),
+        this.getCategoryMembersCached(rawCatName, signal)
+      ]);
+      if (summary.missing && members.length === 0) {
+        throw VFSError.enoent(norm);
+      }
+      const canonicalCat = summary.missing
+        ? rawCatName
+        : stripNsPrefix(summary.title, catNs);
+      if (this.visitedCategories.has(canonicalCat)) {
+        throw VFSError.eexist(norm);
+      }
+      this.visitedCategories.add(canonicalCat);
+      return;
+    }
+
+    if ((segments[0] === "home" || segments[0] === "users") && segments.length === 2) {
+      const rawUser = decodeTitleSegment(segments[1]).replace(/_/g, " ").trim();
+      if (!rawUser) throw VFSError.einval(norm);
+      const lower = rawUser.toLowerCase();
+      if (Array.from(this.visitedUsers).some((u) => u.toLowerCase() === lower)) {
+        throw VFSError.eexist(norm);
+      }
+      const { user, contribs } = await this.getUserProfileCached(rawUser, signal);
+      if (user.missing && contribs.length === 0) {
+        throw VFSError.enoent(norm);
+      }
+      this.visitedUsers.add(user.name || rawUser);
+      return;
+    }
+
     const me = await this.requireAuthenticatedUser(norm, signal);
     const siteInfo = await this.client.getSiteInfo(signal);
-    const segments = splitPath(norm);
 
     if (
       segments.length < 4 ||

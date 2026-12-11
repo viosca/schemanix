@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Schemanix Terminal for Wikipedia & MediaWiki
-// @version      0.6.4
+// @version      0.6.5
 // @description  Lazy-loaded scoped Xterm.js POSIX & JSON-tree virtual filesystem shell over Wikipedia and MediaWiki sites.
 // @author       Randy Viosca
 // @match        https://*.wikipedia.org/*
@@ -11249,6 +11249,9 @@ WARNING: This link could potentially be dangerous`)) {
     userProfileCache = /* @__PURE__ */ new Map();
     userSubpagesCache = /* @__PURE__ */ new Map();
     visitedPages = /* @__PURE__ */ new Map();
+    pinnedRedirectPages = /* @__PURE__ */ new Map();
+    pendingSeedPages = /* @__PURE__ */ new Set();
+    watchlistPagesSeeded = false;
     visitedCategories = /* @__PURE__ */ new Set();
     visitedNamespacePages = /* @__PURE__ */ new Map();
     visitedSearchQueries = /* @__PURE__ */ new Set();
@@ -11278,9 +11281,21 @@ WARNING: This link could potentially be dangerous`)) {
         readOnly: !writable,
         supportsRename: writable,
         supportsSymlinks: writable,
-        supportsMkdir: writable,
+        supportsMkdir: true,
         maxRequestsPerSecond: 10
       };
+      for (const p of options.extraPages ?? []) {
+        const trimmed = p.trim();
+        if (trimmed) this.pendingSeedPages.add(trimmed);
+      }
+      for (const c of options.extraCategories ?? []) {
+        const trimmed = c.trim();
+        if (trimmed) this.visitedCategories.add(trimmed);
+      }
+      for (const u of options.extraUsers ?? []) {
+        const trimmed = u.trim();
+        if (trimmed) this.visitedUsers.add(trimmed);
+      }
     }
     bindEnv(getEnv) {
       this.shellGetEnv = getEnv;
@@ -11419,6 +11434,70 @@ WARNING: This link could potentially be dangerous`)) {
         expiresAt: this.now() + this.cacheTtlMs
       };
     }
+    async pinPageSummary(summary, signal) {
+      if (summary.missing || summary.ns !== 0) return;
+      if (summary.redirect) {
+        const targetVfs = await this.resolveRedirectVfsTarget(summary.title, signal);
+        if (targetVfs) {
+          this.pinnedRedirectPages.set(summary.title, { target: targetVfs, summary });
+          if (targetVfs.startsWith("/pages/")) {
+            const targetSeg = targetVfs.slice("/pages/".length);
+            const targetTitle = decodeTitleSegment(targetSeg).replace(/_/g, " ");
+            const targetSummary = await this.getPageSummary(targetTitle, signal).catch(() => null);
+            if (targetSummary && !targetSummary.missing && !targetSummary.redirect && targetSummary.ns === 0) {
+              this.touchVisitedPage(targetSummary);
+            }
+          }
+        }
+        return;
+      }
+      this.touchVisitedPage(summary);
+    }
+    async flushPendingPageSeeds(signal) {
+      if (this.client.mayHaveAuthSession && !this.watchlistPagesSeeded) {
+        await this.resolveHomeDirectory(signal).catch(() => null);
+        if (this.authenticatedUser) {
+          this.watchlistPagesSeeded = true;
+          const wl = await this.getWatchlistCached(signal).catch(() => []);
+          for (const item of wl) {
+            if (item.ns !== 0 || !item.title || this.visitedPages.has(item.title)) continue;
+            this.touchVisitedPage({
+              ns: 0,
+              title: item.title,
+              touched: item.changed,
+              redirect: false,
+              categories: [],
+              protection: [],
+              missing: false
+            });
+          }
+        }
+      }
+      if (this.pendingSeedPages.size === 0) return;
+      const seeds = Array.from(this.pendingSeedPages);
+      let idx = 0;
+      const concurrency = Math.min(4, seeds.length);
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (idx < seeds.length) {
+            if (signal?.aborted) return;
+            const title = seeds[idx++];
+            try {
+              const summary = await this.getPageSummary(title, signal);
+              await this.pinPageSummary(summary, signal);
+              this.pendingSeedPages.delete(title);
+            } catch (err) {
+              if (signal?.aborted || err instanceof Error && err.name === "AbortError") {
+                return;
+              }
+              if (err instanceof VFSError && (err.code === "ENOENT" || err.code === "EINVAL")) {
+                this.pendingSeedPages.delete(title);
+              }
+            }
+          }
+        })
+      );
+    }
     touchVisitedPage(summary) {
       if (summary.missing || summary.redirect || summary.ns !== 0) return;
       const key = summary.title;
@@ -11445,6 +11524,7 @@ WARNING: This link could potentially be dangerous`)) {
         this.revisionListCache.clear();
         this.wikibaseEntityCache.clear();
         this.authenticatedUser = null;
+        this.watchlistPagesSeeded = false;
         this.watchlistCache = void 0;
         this.client.invalidateCurrentUser();
         this.randomCache = void 0;
@@ -12173,7 +12253,8 @@ WARNING: This link could potentially be dangerous`)) {
           { name: "namespaces", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" },
           { name: "pages", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" },
           { name: "search", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" },
-          { name: "site", type: "file", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "j:ro" }
+          { name: "site", type: "file", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "j:ro" },
+          { name: "users", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" }
         ];
         if (await this.isWikibaseEnabled(signal)) {
           entries.push({ name: "wikidata", type: "directory", size: 0, mtime: /* @__PURE__ */ new Date(0), modeTag: "d:dir" });
@@ -12210,6 +12291,7 @@ WARNING: This link could potentially be dangerous`)) {
       }
       if (segments[0] === "pages") {
         if (segments.length === 1) {
+          await this.flushPendingPageSeeds(signal);
           const entries = [];
           const active = this.getActivePage();
           if (active) {
@@ -12228,6 +12310,19 @@ WARNING: This link could potentially be dangerous`)) {
             mtime: /* @__PURE__ */ new Date(0),
             modeTag: "d:dir"
           });
+          for (const [title, redir] of this.pinnedRedirectPages.entries()) {
+            if (this.visitedPages.has(title)) continue;
+            entries.push({
+              name: encodeTitleSegment(title),
+              type: "symlink",
+              target: redir.target,
+              mtime: parseDate(redir.summary.touched),
+              modeTag: "l:lnk",
+              owner: redir.summary.lastrevUser,
+              entityId: redir.summary.pageid ? String(redir.summary.pageid) : void 0,
+              metadata: this.buildPageNodeMetadata(redir.summary)
+            });
+          }
           for (const page of this.visitedPages.values()) {
             entries.push({
               name: encodeTitleSegment(page.title),
@@ -12725,14 +12820,22 @@ WARNING: This link could potentially be dangerous`)) {
           }
         };
       }
-      if (segments[0] === "home") {
+      if (segments[0] === "home" || segments[0] === "users") {
         if (segments.length === 1) {
+          const seenLower = /* @__PURE__ */ new Set();
+          const users = [];
+          for (const u of this.visitedUsers) {
+            const lower = u.toLowerCase();
+            if (seenLower.has(lower)) continue;
+            seenLower.add(lower);
+            users.push(u);
+          }
           return {
             kind: "dir",
             mtime: /* @__PURE__ */ new Date(0),
             modeTag: "d:dir",
             unbounded: true,
-            entries: Array.from(this.visitedUsers).sort((a, b) => a.localeCompare(b)).map((u) => ({
+            entries: users.sort((a, b) => a.localeCompare(b)).map((u) => ({
               name: encodeTitleSegment(u),
               type: "directory",
               size: 0,
@@ -13380,9 +13483,57 @@ WARNING: This link could potentially be dangerous`)) {
     }
     async mkdir(path, signal) {
       const norm = normalizePath(path);
+      const segments = splitPath(norm);
+      if (segments[0] === "pages" && segments.length === 2) {
+        const rawTitle = decodeTitleSegment(segments[1]).replace(/_/g, " ").trim();
+        if (!rawTitle || rawTitle === "active" || rawTitle === "random") {
+          throw VFSError.eexist(norm);
+        }
+        const summary = await this.getPageSummary(rawTitle, signal);
+        if (summary.missing || summary.ns !== 0) {
+          throw VFSError.enoent(norm);
+        }
+        if (this.visitedPages.has(summary.title) || this.pinnedRedirectPages.has(summary.title)) {
+          throw VFSError.eexist(norm);
+        }
+        await this.pinPageSummary(summary, signal);
+        return;
+      }
+      if (segments[0] === "categories" && segments.length === 2) {
+        const rawCatName = decodeTitleSegment(segments[1]).trim();
+        if (!rawCatName) throw VFSError.einval(norm);
+        const siteInfo2 = await this.client.getSiteInfo(signal);
+        const catNs = siteInfo2.namespaces[14]?.name || "Category";
+        const [summary, members] = await Promise.all([
+          this.getPageSummary(`${catNs}:${rawCatName}`, signal),
+          this.getCategoryMembersCached(rawCatName, signal)
+        ]);
+        if (summary.missing && members.length === 0) {
+          throw VFSError.enoent(norm);
+        }
+        const canonicalCat = summary.missing ? rawCatName : stripNsPrefix(summary.title, catNs);
+        if (this.visitedCategories.has(canonicalCat)) {
+          throw VFSError.eexist(norm);
+        }
+        this.visitedCategories.add(canonicalCat);
+        return;
+      }
+      if ((segments[0] === "home" || segments[0] === "users") && segments.length === 2) {
+        const rawUser = decodeTitleSegment(segments[1]).replace(/_/g, " ").trim();
+        if (!rawUser) throw VFSError.einval(norm);
+        const lower = rawUser.toLowerCase();
+        if (Array.from(this.visitedUsers).some((u) => u.toLowerCase() === lower)) {
+          throw VFSError.eexist(norm);
+        }
+        const { user, contribs } = await this.getUserProfileCached(rawUser, signal);
+        if (user.missing && contribs.length === 0) {
+          throw VFSError.enoent(norm);
+        }
+        this.visitedUsers.add(user.name || rawUser);
+        return;
+      }
       const me = await this.requireAuthenticatedUser(norm, signal);
       const siteInfo = await this.client.getSiteInfo(signal);
-      const segments = splitPath(norm);
       if (segments.length < 4 || segments[0] !== "home" || decodeTitleSegment(segments[1]).replace(/_/g, " ").toLowerCase() !== me.name.toLowerCase() || segments[2] !== "subpages" && segments[2] !== "sandbox") {
         throw VFSError.erofs(
           norm,
@@ -33816,7 +33967,7 @@ ${completions.join("  ")}\r
   };
 
   // src/index.ts
-  var SCHEMANIX_WEB_VERSION = "0.6.4";
+  var SCHEMANIX_WEB_VERSION = "0.6.5";
   var DEFAULT_TOGGLE_HOTKEY = "Alt+Ctrl+`";
   function resolveWebConfig(config = {}) {
     return {

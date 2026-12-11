@@ -1,6 +1,6 @@
 {
   "name": "@schemanix/core",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "Schemanix VFS kernel, POSIX syscall contracts, mount registry, inode cache, and transport abstractions",
   "type": "module",
   "main": "./dist/index.js",

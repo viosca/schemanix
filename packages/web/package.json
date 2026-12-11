@@ -1,6 +1,6 @@
 {
   "name": "@schemanix/web",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "Xterm.js browser terminal UI and floating modal host for Schemanix",
   "type": "module",
   "main": "./dist/index.js",
@@ -47,15 +47,15 @@
     "posix-shell"
   ],
   "dependencies": {
-    "@schemanix/core": "^0.6.4",
-    "@schemanix/shell": "^0.6.4",
+    "@schemanix/core": "^0.6.5",
+    "@schemanix/shell": "^0.6.5",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-web-links": "^0.11.0",
     "@xterm/xterm": "^5.5.0"
   },
   "peerDependencies": {
-    "@schemanix/driver-aid": "^0.6.4",
-    "@schemanix/driver-mediawiki": "^0.6.4",
+    "@schemanix/driver-aid": "^0.6.5",
+    "@schemanix/driver-mediawiki": "^0.6.5",
     "aid-connector": "^0.2.3"
   },
   "peerDependenciesMeta": {
@@ -70,8 +70,8 @@
     }
   },
   "devDependencies": {
-    "@schemanix/driver-aid": "^0.6.4",
-    "@schemanix/driver-mediawiki": "^0.6.4",
+    "@schemanix/driver-aid": "^0.6.5",
+    "@schemanix/driver-mediawiki": "^0.6.5",
     "aid-connector": "^0.2.3"
   },
   "scripts": {

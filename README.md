@@ -2,7 +2,7 @@
 
 ![Schemanix Hero Banner](assets/schemanix-banner.jpg)
 
-[![Version](https://img.shields.io/badge/version-v0.6.4-blue.svg)]()
+[![Version](https://img.shields.io/badge/version-v0.6.5-blue.svg)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![TypeScript ESM](https://img.shields.io/badge/TypeScript-ESM_Monorepo-3178c6.svg)]()
 [![Tests](https://img.shields.io/badge/tests-100%25_passing-brightgreen.svg)]()
