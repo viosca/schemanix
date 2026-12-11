@@ -1,7 +1,7 @@
 {
   "name": "@schemanix/mcp",
   "mcpName": "io.github.viosca/schemanix",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Model Context Protocol (MCP) server for Schemanix POSIX & JSON-tree VFS",
   "type": "module",
   "main": "./dist/index.js",
@@ -49,11 +49,11 @@
   ],
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@schemanix/cli": "^0.6.3",
-    "@schemanix/core": "^0.6.3",
-    "@schemanix/driver-aid": "^0.6.3",
-    "@schemanix/driver-mediawiki": "^0.6.3",
-    "@schemanix/shell": "^0.6.3",
+    "@schemanix/cli": "^0.6.4",
+    "@schemanix/core": "^0.6.4",
+    "@schemanix/driver-aid": "^0.6.4",
+    "@schemanix/driver-mediawiki": "^0.6.4",
+    "@schemanix/shell": "^0.6.4",
     "zod": "^3.25.0"
   },
   "scripts": {

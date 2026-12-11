@@ -1,6 +1,6 @@
 {
   "name": "@schemanix/shell",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Pluggable POSIX shell interpreter, IR adapters, globbing, and option parsing for Schemanix",
   "type": "module",
   "main": "./dist/index.js",
@@ -38,7 +38,7 @@
     "ungetopt"
   ],
   "dependencies": {
-    "@schemanix/core": "^0.6.3",
+    "@schemanix/core": "^0.6.4",
     "js-yaml": "^4.1.0",
     "picomatch": "^4.0.7",
     "unbash": "^6.0.5",

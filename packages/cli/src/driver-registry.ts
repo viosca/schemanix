@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { FetchHttpTransport, type SchemanixDriver } from "@schemanix/core";
+import { type SchemanixDriver } from "@schemanix/core";
 import { AidDriver } from "@schemanix/driver-aid";
 import { MediaWikiDriver, resolveSiteEndpointCandidates } from "@schemanix/driver-mediawiki";
 import { createAidClient } from "./aid-auth.js";
 import { loadCliEnv } from "./env.js";
+import { createCliHttpTransport } from "./image-cache.js";
 
 export interface CliDriverFactoryContext {
   driverId: string;
@@ -193,12 +194,38 @@ registerCliDriver({
       token: ctx.token,
       allowPublish
     });
+    const rawTtl = ctx.env.SNX_AID_CACHE_TTL_MS?.trim();
+    const parsedTtl = rawTtl !== undefined && rawTtl !== "" ? Number(rawTtl) : NaN;
+    const cacheTtlMs = Number.isFinite(parsedTtl) && parsedTtl >= 0 ? parsedTtl : undefined;
+    const rawMaxEntries = ctx.env.SNX_AID_CACHE_MAX_ENTRIES?.trim();
+    const parsedMaxEntries =
+      rawMaxEntries !== undefined && rawMaxEntries !== "" ? Number(rawMaxEntries) : NaN;
+    const cacheMaxEntries =
+      Number.isFinite(parsedMaxEntries) && parsedMaxEntries >= 64
+        ? parsedMaxEntries
+        : undefined;
+    const extraCreators = (ctx.env.SNX_AID_CREATORS ?? "")
+      .split(/[,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const contentRatingFilters = (
+      ctx.env.SNX_AID_CONTENT_RATINGS ??
+      ctx.env.AID_CONTENT_RATINGS ??
+      ""
+    )
+      .split(/[,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     return new AidDriver({
       transport: client,
-      httpTransport: new FetchHttpTransport(),
+      httpTransport: createCliHttpTransport(ctx.env),
       endpoint: client.endpoint,
       activeAdventureShortId: ctx.activeAdventureShortId,
-      allowPublish
+      allowPublish,
+      ...(cacheTtlMs !== undefined ? { cacheTtlMs } : {}),
+      ...(cacheMaxEntries !== undefined ? { cacheMaxEntries } : {}),
+      ...(extraCreators.length > 0 ? { extraCreators } : {}),
+      ...(contentRatingFilters.length > 0 ? { contentRatingFilters } : {})
     });
   }
 });

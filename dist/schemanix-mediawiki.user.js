@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Schemanix Terminal for Wikipedia & MediaWiki
-// @version      0.6.3
+// @version      0.6.4
 // @description  Lazy-loaded scoped Xterm.js POSIX & JSON-tree virtual filesystem shell over Wikipedia and MediaWiki sites.
 // @author       Randy Viosca
 // @match        https://*.wikipedia.org/*
@@ -33816,7 +33816,7 @@ ${completions.join("  ")}\r
   };
 
   // src/index.ts
-  var SCHEMANIX_WEB_VERSION = "0.6.3";
+  var SCHEMANIX_WEB_VERSION = "0.6.4";
   var DEFAULT_TOGGLE_HOTKEY = "Alt+Ctrl+`";
   function resolveWebConfig(config = {}) {
     return {

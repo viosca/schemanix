@@ -28,10 +28,11 @@ import {
 export * from "./aid-auth.js";
 export * from "./env.js";
 export * from "./driver-registry.js";
+export * from "./image-cache.js";
 export * from "./local-fs-driver.js";
 export * from "./webdav/index.js";
 
-export const CLI_VERSION = "0.6.3";
+export const CLI_VERSION = "0.6.4";
 
 export interface CliRunResult {
   exitCode: number;

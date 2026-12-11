@@ -24,7 +24,7 @@ import { ShellSession } from "@schemanix/shell";
 
 describe("@schemanix/mcp Milestone 1.1", () => {
   it("supports full POSIX CRUD, symlinks, JSON-tree traversal, and quota bounds in InMemoryLocalFsDriver", async () => {
-    expect(MCP_SERVER_VERSION).toBe("0.6.3");
+    expect(MCP_SERVER_VERSION).toBe("0.6.4");
 
     const local = new InMemoryLocalFsDriver({ maxBytes: 128 });
     const vfs = new SchemanixVFS();

@@ -25,7 +25,12 @@ import {
   parseStoryCardJson,
   serializeStoryCardJson
 } from "./index.js";
-import { AidImageLibraryService, detectImageBytes } from "./images.js";
+import {
+  AidImageLibraryService,
+  detectImageBytes,
+  inferImageMimeType,
+  resolveImageOriginUrl
+} from "./images.js";
 import {
   buildCardFileMap,
   buildContainerDirMap,
@@ -53,6 +58,9 @@ export interface AidDriverOptions {
   onMutation?: (event: AidMutationEvent) => void;
   allowPublish?: boolean;
   cacheTtlMs?: number;
+  cacheMaxEntries?: number;
+  extraCreators?: ReadonlyArray<string>;
+  contentRatingFilters?: ReadonlyArray<string>;
   searchLimit?: number;
   imageLibraryLimit?: number;
   actionPollIntervalMs?: number;
@@ -75,6 +83,11 @@ export interface AidUserRecord {
     shortId: string;
     title?: string | null;
   } | null;
+  followingUsernames?: string[] | null;
+  followers?: Array<{
+    id?: string;
+    title?: string | null;
+  }> | null;
 }
 
 export interface AidSearchItem {
@@ -82,6 +95,7 @@ export interface AidSearchItem {
   shortId: string;
   title?: string | null;
   description?: string | null;
+  image?: string | null;
   contentType?: string | null;
   createdAt?: string | null;
   updatedAt?: string | null;
@@ -292,6 +306,7 @@ type VirtualNode =
   | ({
       kind: "file";
       content: string;
+      size?: number;
       loadBinary?: () => Promise<Uint8Array>;
       mtime?: Date;
       entityId?: string;
@@ -410,6 +425,11 @@ type ParsedTarget =
   | {
       kind: "imageItem";
       segment: string;
+    }
+  | {
+      kind: "imageFile";
+      segment: string;
+      uploadAllowed: boolean;
     }
   | {
       kind: "imageItemField";
@@ -734,6 +754,7 @@ export class AidDriver implements SchemanixDriver {
   private readonly getActiveAdventureShortIdFn?: () => string | null | undefined;
   private readonly onMutation?: (event: AidMutationEvent) => void;
   private readonly allowPublishOpt: boolean;
+  private readonly contentRatingFiltersOpt?: string[];
   private envGetter?: (key: string) => string | undefined;
   private readonly cacheTtlMs: number;
   private readonly searchLimit: number;
@@ -815,10 +836,21 @@ export class AidDriver implements SchemanixDriver {
       sdk: this.sdk,
       http: this.httpTransport,
       cacheTtlMs: this.cacheTtlMs,
+      cacheMaxEntries: options.cacheMaxEntries,
       imageLibraryLimit: this.imageLibraryLimit,
       getWebOrigin: this.getWebOriginFn,
       now: this.now
     });
+    for (const raw of options.extraCreators ?? []) {
+      const trimmed = raw.trim();
+      if (trimmed) this.visitedCreators.add(trimmed);
+    }
+    const explicitRatings = (options.contentRatingFilters ?? [])
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (explicitRatings.length > 0) {
+      this.contentRatingFiltersOpt = Array.from(new Set(explicitRatings));
+    }
   }
 
   bindEnv(getEnv: (key: string) => string | undefined): void {
@@ -1086,6 +1118,16 @@ export class AidDriver implements SchemanixDriver {
     const hit = this.getCached(this.userCache);
     if (hit !== undefined) return hit;
     const user = (await this.sdk.getCurrentUser(signal)) as AidUserRecord | null;
+    if (user) {
+      for (const name of user.followingUsernames ?? []) {
+        const trimmed = name?.trim();
+        if (trimmed) this.visitedCreators.add(trimmed);
+      }
+      for (const follower of user.followers ?? []) {
+        const trimmed = follower?.title?.trim();
+        if (trimmed) this.visitedCreators.add(trimmed);
+      }
+    }
     this.userCache = this.makeTimed(user ?? null);
     return user ?? null;
   }
@@ -1224,6 +1266,53 @@ export class AidDriver implements SchemanixDriver {
     return items;
   }
 
+  private async resolveContentRatingFilters(signal?: AbortSignal): Promise<string[] | undefined> {
+    if (this.contentRatingFiltersOpt && this.contentRatingFiltersOpt.length > 0) {
+      return this.contentRatingFiltersOpt;
+    }
+    const envRaw =
+      this.envGetter?.("SNX_AID_CONTENT_RATINGS") ?? this.envGetter?.("AID_CONTENT_RATINGS");
+    if (envRaw && envRaw.trim()) {
+      const parsed = envRaw
+        .split(/[,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parsed.length > 0) {
+        return Array.from(new Set(parsed));
+      }
+    }
+
+    const user = await this.getUser(signal).catch(() => null);
+    const settings = user?.settings;
+    if (!settings || typeof settings !== "object") {
+      return undefined;
+    }
+
+    const rawFilters = Array.isArray(settings.contentRatingFilters)
+      ? settings.contentRatingFilters.map((v) => String(v).trim()).filter(Boolean)
+      : [];
+    const safeMode = typeof settings.safeModeSetting === "string" ? settings.safeModeSetting.toLowerCase() : "";
+    const pref =
+      typeof settings.contentRatingPreference === "string"
+        ? settings.contentRatingPreference.toLowerCase()
+        : "";
+    const safeSearch = settings.safeSearch;
+
+    if (rawFilters.length === 0 && safeMode !== "mature" && safeSearch !== false && pref !== "unrated") {
+      return undefined;
+    }
+
+    const out = new Set<string>(["Everyone", "Teen"]);
+    for (const r of rawFilters) out.add(r);
+    if (safeMode === "mature" || safeSearch === false || pref === "unrated") {
+      out.add("Mature");
+    }
+    if (safeSearch === false || pref === "unrated") {
+      out.add("Unrated");
+    }
+    return Array.from(out);
+  }
+
   private async listCreatorCatalog(
     username: string,
     contentType: "adventure" | "scenario",
@@ -1233,6 +1322,7 @@ export class AidDriver implements SchemanixDriver {
     const hit = this.getCached(this.creatorCatalogCache.get(cacheKey));
     if (hit !== undefined) return hit;
 
+    const contentRatingFilters = await this.resolveContentRatingFilters(signal);
     const searchRes = (await this.sdk.searchContent(
       {
         username,
@@ -1240,7 +1330,8 @@ export class AidDriver implements SchemanixDriver {
         published: true,
         contentType,
         limit: this.searchLimit,
-        offset: 0
+        offset: 0,
+        ...(contentRatingFilters ? { contentRatingFilters } : {})
       },
       signal
     )) as { items?: AidSearchItem[] | null } | null;
@@ -1260,12 +1351,14 @@ export class AidDriver implements SchemanixDriver {
     const hit = this.getCached(this.searchLaneCache.get(cacheKey));
     if (hit !== undefined) return hit;
 
+    const contentRatingFilters = await this.resolveContentRatingFilters(signal);
     const searchRes = (await this.sdk.searchContent(
       {
         contentType: "scenario",
         published: true,
         limit: this.searchLimit,
         offset: 0,
+        ...(contentRatingFilters ? { contentRatingFilters } : {}),
         ...input
       },
       signal
@@ -1464,7 +1557,8 @@ export class AidDriver implements SchemanixDriver {
           saves: item.saveCount ?? undefined,
           comments: item.commentCount ?? undefined,
           deletedAt: item.deletedAt ?? undefined,
-          tags: item.tags && item.tags.length > 0 ? item.tags : undefined
+          tags: item.tags && item.tags.length > 0 ? item.tags : undefined,
+          ...(item.image !== undefined ? { folderCover: Boolean(item.image?.trim()) } : {})
         },
         entityId: item.shortId
       };
@@ -1505,7 +1599,8 @@ export class AidDriver implements SchemanixDriver {
         saves: item?.saveCount ?? undefined,
         comments: item?.commentCount ?? undefined,
         deletedAt: item?.deletedAt ?? undefined,
-        tags: item?.tags && item.tags.length > 0 ? item.tags : undefined
+        tags: item?.tags && item.tags.length > 0 ? item.tags : undefined,
+        ...(item?.image !== undefined ? { folderCover: Boolean(item.image?.trim()) } : {})
       }
     };
   }
@@ -1728,6 +1823,66 @@ export class AidDriver implements SchemanixDriver {
     throw VFSError.enoent(fullPath);
   }
 
+  private buildCoverCacheKey(rawImageUrl: string): { resolvedUrl: string; cacheKey: string; mimeType: string } {
+    const resolvedUrl = resolveImageOriginUrl(rawImageUrl.trim(), this.getWebOriginFn?.());
+    const mimeType = inferImageMimeType(undefined, resolvedUrl).mimeType;
+    return {
+      resolvedUrl,
+      cacheKey: `cover:${resolvedUrl}`,
+      mimeType
+    };
+  }
+
+  private async buildFolderCoverEntry(
+    rawImageUrl: string,
+    fullPath: string,
+    owner: string | undefined,
+    mtime: Date,
+    skipDirEntrySizes: boolean,
+    signal?: AbortSignal
+  ): Promise<VFSDirEntry> {
+    const { resolvedUrl, cacheKey, mimeType } = this.buildCoverCacheKey(rawImageUrl);
+    const size = skipDirEntrySizes
+      ? 0
+      : await this.imageService.getUrlByteLength(
+          [resolvedUrl],
+          cacheKey,
+          `${fullPath.replace(/\/+$/, "")}/folder.jpg`,
+          signal,
+          { headOnly: true }
+        );
+    return {
+      name: "folder.jpg",
+      type: "file",
+      size,
+      mtime,
+      modeTag: "f:ro",
+      owner,
+      metadata: { extension: "jpg", mimeType, binary: true }
+    };
+  }
+
+  private async buildFolderCoverNode(
+    rawImageUrl: string,
+    fullPath: string,
+    owner: string | undefined,
+    mtime: Date,
+    signal?: AbortSignal
+  ): Promise<VirtualNode> {
+    const { resolvedUrl, cacheKey, mimeType } = this.buildCoverCacheKey(rawImageUrl);
+    const size = await this.imageService.getUrlByteLength([resolvedUrl], cacheKey, fullPath, signal);
+    return {
+      kind: "file",
+      content: "",
+      size,
+      loadBinary: () => this.imageService.loadUrlBytes([resolvedUrl], cacheKey, fullPath, signal),
+      mtime,
+      modeTag: "f:ro",
+      owner,
+      metadata: { extension: "jpg", mimeType, binary: true }
+    };
+  }
+
   private async resolveAdventureSubtreeByShortId(
     shortId: string,
     subSegments: string[],
@@ -1735,8 +1890,43 @@ export class AidDriver implements SchemanixDriver {
     readOnly: boolean,
     catalogItem?: AidSearchItem,
     signal?: AbortSignal,
-    fallbackOwner?: string
+    fallbackOwner?: string,
+    skipDirEntrySizes = false,
+    shallowContainerDir = false
   ): Promise<VirtualNode> {
+    if (subSegments.length === 0 && shallowContainerDir && catalogItem) {
+      const owner = catalogItem.user?.username ?? fallbackOwner;
+      return {
+        kind: "dir",
+        mtime: parseDate(catalogItem.deletedAt ?? catalogItem.editedAt ?? catalogItem.createdAt),
+        entityId: catalogItem.shortId,
+        ...this.buildContainerNodeMeta(
+          catalogItem,
+          catalogItem.shortId,
+          false,
+          catalogItem.published,
+          catalogItem.unlisted,
+          owner
+        ),
+        entries: []
+      };
+    }
+
+    if (
+      subSegments.length === 1 &&
+      subSegments[0] === "folder.jpg" &&
+      catalogItem &&
+      "image" in catalogItem
+    ) {
+      const catCover = (catalogItem.image ?? "").trim();
+      if (!catCover) {
+        throw VFSError.enoent(fullPath);
+      }
+      const catOwner = catalogItem.user?.username ?? fallbackOwner;
+      const catMtime = parseDate(catalogItem.editedAt ?? catalogItem.updatedAt ?? catalogItem.createdAt);
+      return this.buildFolderCoverNode(catCover, fullPath, catOwner, catMtime, signal);
+    }
+
     const adv = await this.getAdventure(shortId, signal);
     if (!adv) {
       throw VFSError.enoent(fullPath);
@@ -1769,7 +1959,8 @@ export class AidDriver implements SchemanixDriver {
     metaProps.metadata = {
       ...metaProps.metadata,
       canonicalPath: advCanonicalPath,
-      originId: adv.scenario?.shortId ?? undefined
+      originId: adv.scenario?.shortId ?? undefined,
+      folderCover: Boolean(adv.image?.trim())
     };
 
     const instructionsText = extractInstructionsText(adv.state?.instructions, adv.instructions);
@@ -1815,27 +2006,35 @@ export class AidDriver implements SchemanixDriver {
         tags: adv.tags ?? []
       });
 
+      const coverUrl = (adv.image ?? "").trim();
+      const entries: VFSDirEntry[] = [
+        ...Object.entries(scalarFiles).map(([name, text]) => ({
+          name,
+          type: "file" as const,
+          size: byteLength(text),
+          mtime,
+          modeTag: scalarMode,
+          owner
+        })),
+        { name: "act", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
+        { name: "gameState", type: "file", size: byteLength(gameStateText), mtime, modeTag: jsonMode, owner },
+        { name: "storyCards", type: "directory", size: 0, mtime, modeTag: jsonMode, owner },
+        { name: "scripts", type: "file", size: 0, mtime, modeTag: jsonMode, owner },
+        { name: "actionWindow", type: "file", size: byteLength(actionWindowText), mtime, modeTag: "j:ro", owner }
+      ];
+      if (coverUrl) {
+        entries.push(
+          await this.buildFolderCoverEntry(coverUrl, fullPath, owner, mtime, skipDirEntrySizes, signal)
+        );
+      }
+
       return {
         kind: "dir",
         mtime,
         entityId: adv.shortId,
         jsonContent: adventureJson,
         ...metaProps,
-        entries: [
-          ...Object.entries(scalarFiles).map(([name, text]) => ({
-            name,
-            type: "file" as const,
-            size: byteLength(text),
-            mtime,
-            modeTag: scalarMode,
-            owner
-          })),
-          { name: "act", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
-          { name: "gameState", type: "file", size: byteLength(gameStateText), mtime, modeTag: jsonMode, owner },
-          { name: "storyCards", type: "directory", size: 0, mtime, modeTag: jsonMode, owner },
-          { name: "scripts", type: "file", size: 0, mtime, modeTag: jsonMode, owner },
-          { name: "actionWindow", type: "file", size: byteLength(actionWindowText), mtime, modeTag: "j:ro", owner }
-        ]
+        entries
       };
     }
 
@@ -1941,6 +2140,14 @@ export class AidDriver implements SchemanixDriver {
       throw VFSError.enotdir(fullPath);
     }
 
+    if (section === "folder.jpg" && subSegments.length === 1) {
+      const coverUrl = (adv.image ?? "").trim();
+      if (!coverUrl) {
+        throw VFSError.enoent(fullPath);
+      }
+      return this.buildFolderCoverNode(coverUrl, fullPath, owner, mtime, signal);
+    }
+
     if (section === "gameState" && subSegments.length === 1) {
       return { kind: "file", content: gameStateText, mtime, modeTag: jsonMode, owner };
     }
@@ -1971,8 +2178,44 @@ export class AidDriver implements SchemanixDriver {
     viewPublished: boolean,
     catalogItem?: AidSearchItem,
     signal?: AbortSignal,
-    fallbackOwner?: string
+    fallbackOwner?: string,
+    skipDirEntrySizes = false,
+    shallowContainerDir = false
   ): Promise<VirtualNode> {
+    if (subSegments.length === 0 && shallowContainerDir && !viewPublished && catalogItem) {
+      const owner = catalogItem.user?.username ?? fallbackOwner;
+      return {
+        kind: "dir",
+        mtime: parseDate(catalogItem.deletedAt ?? catalogItem.updatedAt ?? catalogItem.editedAt ?? catalogItem.createdAt),
+        entityId: catalogItem.shortId,
+        ...this.buildContainerNodeMeta(
+          catalogItem,
+          catalogItem.shortId,
+          true,
+          catalogItem.published,
+          catalogItem.unlisted,
+          owner
+        ),
+        entries: []
+      };
+    }
+
+    if (
+      subSegments.length === 1 &&
+      subSegments[0] === "folder.jpg" &&
+      !viewPublished &&
+      catalogItem &&
+      "image" in catalogItem
+    ) {
+      const catCover = (catalogItem.image ?? "").trim();
+      if (!catCover) {
+        throw VFSError.enoent(fullPath);
+      }
+      const catOwner = catalogItem.user?.username ?? fallbackOwner;
+      const catMtime = parseDate(catalogItem.updatedAt ?? catalogItem.editedAt ?? catalogItem.createdAt);
+      return this.buildFolderCoverNode(catCover, fullPath, catOwner, catMtime, signal);
+    }
+
     const scn = await this.getScenario(shortId, viewPublished, signal);
     if (!scn) {
       throw VFSError.enoent(fullPath);
@@ -2003,7 +2246,8 @@ export class AidDriver implements SchemanixDriver {
       ...metaProps.metadata,
       canonicalPath: scnCanonicalPath,
       isScript: scn.isScript ?? undefined,
-      hasUnpublishedChanges: scn.hasUnpublishedChanges ?? undefined
+      hasUnpublishedChanges: scn.hasUnpublishedChanges ?? undefined,
+      folderCover: Boolean(scn.image?.trim())
     };
 
     const instructionsText = extractInstructionsText(state.instructions);
@@ -2088,6 +2332,12 @@ export class AidDriver implements SchemanixDriver {
         { name: "storyCards", type: "directory", size: 0, mtime, modeTag: jsonMode, owner },
         { name: "scripts", type: "directory", size: 0, mtime, modeTag: jsonMode, owner }
       ];
+      const coverUrl = (scn.image ?? "").trim();
+      if (coverUrl) {
+        dirEntries.push(
+          await this.buildFolderCoverEntry(coverUrl, fullPath, owner, mtime, skipDirEntrySizes, signal)
+        );
+      }
 
       if (!viewPublished) {
         dirEntries.push({
@@ -2141,8 +2391,17 @@ export class AidDriver implements SchemanixDriver {
         true,
         catalogItem,
         signal,
-        fallbackOwner
+        fallbackOwner,
+        skipDirEntrySizes
       );
+    }
+
+    if (section === "folder.jpg" && subSegments.length === 1) {
+      const coverUrl = (scn.image ?? "").trim();
+      if (!coverUrl) {
+        throw VFSError.enoent(fullPath);
+      }
+      return this.buildFolderCoverNode(coverUrl, fullPath, owner, mtime, signal);
     }
 
     if (section === "attachedScripts" && subSegments.length === 1) {
@@ -2248,7 +2507,9 @@ export class AidDriver implements SchemanixDriver {
     rawPath: string,
     followFinalSymlink: boolean,
     signal?: AbortSignal,
-    depth = 0
+    depth = 0,
+    skipDirEntrySizes = false,
+    shallowContainerDir = false
   ): Promise<VirtualNode> {
     if (depth > 16) {
       throw VFSError.eloop(rawPath);
@@ -2274,13 +2535,20 @@ export class AidDriver implements SchemanixDriver {
     if (rootSection === "home") {
       const currentUsername = await this.getCurrentUsername(signal);
       if (segments.length === 1) {
-        const names = new Set<string>([currentUsername, ...this.visitedCreators]);
+        const seenLower = new Set<string>([currentUsername.toLowerCase()]);
+        const names: string[] = [currentUsername];
+        for (const creator of this.visitedCreators) {
+          const lower = creator.toLowerCase();
+          if (seenLower.has(lower)) continue;
+          seenLower.add(lower);
+          names.push(creator);
+        }
         return {
           kind: "dir",
           modeTag: "d:dir",
           unbounded: true,
           owner: "root",
-          entries: Array.from(names)
+          entries: names
             .sort((a, b) => a.localeCompare(b))
             .map((name) => ({ name, type: "directory", size: 0, modeTag: "d:dir", owner: name }))
         };
@@ -2343,7 +2611,8 @@ export class AidDriver implements SchemanixDriver {
             segments.slice(3),
             norm,
             followFinalSymlink,
-            signal
+            signal,
+            skipDirEntrySizes
           );
         }
         if (area === "trash") {
@@ -2451,7 +2720,9 @@ export class AidDriver implements SchemanixDriver {
                   false,
                   catItem,
                   signal,
-                  currentUsername
+                  currentUsername,
+                  skipDirEntrySizes,
+                  shallowContainerDir
                 )
               : await this.resolveAdventureSubtreeByShortId(
                   shortId,
@@ -2460,13 +2731,22 @@ export class AidDriver implements SchemanixDriver {
                   false,
                   catItem,
                   signal,
-                  currentUsername
+                  currentUsername,
+                  skipDirEntrySizes,
+                  shallowContainerDir
                 );
             if (resolvedSub.kind === "symlink" && followFinalSymlink) {
               const targetAbs = resolvedSub.target.startsWith("/")
                 ? normalizePath(resolvedSub.target)
                 : joinPath(dirname(norm), resolvedSub.target);
-              return this.resolveNode(targetAbs, true, signal, depth + 1);
+              return this.resolveNode(
+                targetAbs,
+                true,
+                signal,
+                depth + 1,
+                skipDirEntrySizes,
+                shallowContainerDir
+              );
             }
             return resolvedSub;
           }
@@ -2539,7 +2819,9 @@ export class AidDriver implements SchemanixDriver {
                 false,
                 catItem,
                 signal,
-                currentUsername
+                currentUsername,
+                skipDirEntrySizes,
+                shallowContainerDir
               )
             : await this.resolveAdventureSubtreeByShortId(
                 shortId,
@@ -2548,13 +2830,22 @@ export class AidDriver implements SchemanixDriver {
                 false,
                 catItem,
                 signal,
-                currentUsername
+                currentUsername,
+                skipDirEntrySizes,
+                shallowContainerDir
               );
           if (resolvedSub.kind === "symlink" && followFinalSymlink) {
             const targetAbs = resolvedSub.target.startsWith("/")
               ? normalizePath(resolvedSub.target)
               : joinPath(dirname(norm), resolvedSub.target);
-            return this.resolveNode(targetAbs, true, signal, depth + 1);
+            return this.resolveNode(
+              targetAbs,
+              true,
+              signal,
+              depth + 1,
+              skipDirEntrySizes,
+              shallowContainerDir
+            );
           }
           return resolvedSub;
         }
@@ -2627,7 +2918,8 @@ export class AidDriver implements SchemanixDriver {
               true,
               catItem,
               signal,
-              canonicalUser
+              canonicalUser,
+              skipDirEntrySizes
             )
           : await this.resolveAdventureSubtreeByShortId(
               shortId,
@@ -2636,7 +2928,8 @@ export class AidDriver implements SchemanixDriver {
               true,
               catItem,
               signal,
-              canonicalUser
+              canonicalUser,
+              skipDirEntrySizes
             );
         if (resolvedSub.kind === "symlink" && followFinalSymlink) {
           const targetAbs = resolvedSub.target.startsWith("/")
@@ -2679,7 +2972,9 @@ export class AidDriver implements SchemanixDriver {
             true,
             true,
             undefined,
-            signal
+            signal,
+            undefined,
+            skipDirEntrySizes
           );
           if (resolved.kind === "symlink" && followFinalSymlink) {
             const targetAbs = resolved.target.startsWith("/")
@@ -2697,7 +2992,9 @@ export class AidDriver implements SchemanixDriver {
             norm,
             true,
             undefined,
-            signal
+            signal,
+            undefined,
+            skipDirEntrySizes
           );
           if (resolved.kind === "symlink" && followFinalSymlink) {
             const targetAbs = resolved.target.startsWith("/")
@@ -2795,7 +3092,9 @@ export class AidDriver implements SchemanixDriver {
           true,
           true,
           catItem,
-          signal
+          signal,
+          undefined,
+          skipDirEntrySizes
         );
         if (resolved.kind === "symlink" && followFinalSymlink) {
           const targetAbs = resolved.target.startsWith("/")
@@ -2850,26 +3149,78 @@ export class AidDriver implements SchemanixDriver {
       if (imgSeg === "facets") {
         throw VFSError.erofs(rawPath);
       }
-      if (imgSeg === "favorites") {
+      if (imgSeg === "meta") {
+        if (segments.length === 4) {
+          throw VFSError.enotsup("mutate images meta", rawPath);
+        }
         if (segments.length === 5) {
-          return { kind: "imageFavorite", segment: segments[4] };
+          return { kind: "imageItem", segment: segments[4] };
+        }
+        if (segments.length === 6) {
+          if (segments[5] === "folder.jpg" || segments[5] === "file") {
+            throw VFSError.erofs(rawPath);
+          }
+          return { kind: "imageItemField", segment: segments[4], field: segments[5] };
+        }
+        throw VFSError.enotsup("mutate images meta", rawPath);
+      }
+      if (imgSeg === "files") {
+        if (segments.length === 5) {
+          return { kind: "imageFile", segment: segments[4], uploadAllowed: true };
+        }
+        throw VFSError.enotsup("mutate images files", rawPath);
+      }
+      if (imgSeg === "favorites") {
+        if (segments.length === 6 && (segments[4] === "meta" || segments[4] === "files")) {
+          return { kind: "imageFavorite", segment: segments[5] };
+        }
+        if (segments.length === 7 && segments[4] === "meta") {
+          if (segments[6] === "folder.jpg" || segments[6] === "file") {
+            throw VFSError.erofs(rawPath);
+          }
+          return { kind: "imageItemField", segment: segments[5], field: segments[6] };
         }
         throw VFSError.enotsup("mutate images favorites", rawPath);
+      }
+      if (imgSeg === "generated" || imgSeg === "uploaded") {
+        if (segments.length === 6 && segments[4] === "meta") {
+          return { kind: "imageItem", segment: segments[5] };
+        }
+        if (segments.length === 7 && segments[4] === "meta") {
+          if (segments[6] === "folder.jpg" || segments[6] === "file") {
+            throw VFSError.erofs(rawPath);
+          }
+          return { kind: "imageItemField", segment: segments[5], field: segments[6] };
+        }
+        if (segments.length === 6 && segments[4] === "files") {
+          return {
+            kind: "imageFile",
+            segment: segments[5],
+            uploadAllowed: imgSeg === "uploaded"
+          };
+        }
+        throw VFSError.enotsup(`mutate images ${imgSeg}`, rawPath);
       }
       if (imgSeg === "collections") {
         if (segments.length === 5) {
           return { kind: "imageCollection", collection: segments[4] };
         }
+        if (segments.length === 7 && segments[5] === "meta") {
+          return { kind: "imageItem", segment: segments[6] };
+        }
+        if (segments.length === 8 && segments[5] === "meta") {
+          if (segments[7] === "folder.jpg" || segments[7] === "file") {
+            throw VFSError.erofs(rawPath);
+          }
+          return { kind: "imageItemField", segment: segments[6], field: segments[7] };
+        }
+        if (segments.length === 7 && segments[5] === "files") {
+          return { kind: "imageFile", segment: segments[6], uploadAllowed: false };
+        }
         throw VFSError.enotsup("mutate images collections", rawPath);
       }
-      if (imgSeg === "generated" || imgSeg === "uploaded") {
-        throw VFSError.enotsup(`mutate images ${imgSeg}`, rawPath);
-      }
       if (segments.length === 4) {
-        return { kind: "imageItem", segment: imgSeg };
-      }
-      if (segments.length === 5) {
-        return { kind: "imageItemField", segment: imgSeg, field: segments[4] };
+        return { kind: "imageFile", segment: imgSeg, uploadAllowed: true };
       }
       throw VFSError.enotsup("mutate images", rawPath);
     }
@@ -2930,6 +3281,10 @@ export class AidDriver implements SchemanixDriver {
     }
 
     const section = rest[0];
+
+    if (section === "folder.jpg") {
+      throw VFSError.erofs(rawPath);
+    }
 
     if (contentType === "adventure" && section === "actionWindow") {
       throw VFSError.erofs(rawPath);
@@ -3134,7 +3489,7 @@ export class AidDriver implements SchemanixDriver {
     }
     return {
       type: "file",
-      size: byteLength(node.content),
+      size: node.size ?? byteLength(node.content),
       mtime,
       entityId: node.entityId,
       ...extra
@@ -3142,17 +3497,17 @@ export class AidDriver implements SchemanixDriver {
   }
 
   async stat(path: string, signal?: AbortSignal): Promise<VFSStat> {
-    const node = await this.resolveNode(path, true, signal);
+    const node = await this.resolveNode(path, true, signal, 0, true, false);
     return this.nodeToStat(node);
   }
 
   async lstat(path: string, signal?: AbortSignal): Promise<VFSStat> {
-    const node = await this.resolveNode(path, false, signal);
+    const node = await this.resolveNode(path, false, signal, 0, true, true);
     return this.nodeToStat(node);
   }
 
   async readdir(path: string, signal?: AbortSignal): Promise<VFSDirEntry[]> {
-    const node = await this.resolveNode(path, true, signal);
+    const node = await this.resolveNode(path, true, signal, 0, false, false);
     if (node.kind !== "dir") {
       throw VFSError.enotdir(path);
     }
@@ -3164,7 +3519,7 @@ export class AidDriver implements SchemanixDriver {
     encoding: VFSEncoding = "utf-8",
     signal?: AbortSignal
   ): Promise<string | Uint8Array> {
-    const node = await this.resolveNode(path, true, signal);
+    const node = await this.resolveNode(path, true, signal, 0, true, false);
     if (node.kind === "dir") {
       if (node.jsonContent !== undefined) {
         return encoding === "binary" ? textEncoder.encode(node.jsonContent) : node.jsonContent;
@@ -3292,17 +3647,26 @@ export class AidDriver implements SchemanixDriver {
       return;
     }
 
-    if (target.kind === "imageItem") {
+    if (target.kind === "imageFile") {
       const user = await this.getUser(signal);
       if (!user?.id) throw VFSError.eacces(path);
       if (
         content instanceof Uint8Array &&
         (detectImageBytes(content) !== null || !text.trim().startsWith("{"))
       ) {
+        if (!target.uploadAllowed) {
+          throw VFSError.erofs(path);
+        }
         const uploaded = await this.imageService.uploadBinaryImage(content, target.segment, path, signal);
         this.imageService.recordUploadedImage(target.segment, uploaded, content);
         return;
       }
+      throw VFSError.erofs(path);
+    }
+
+    if (target.kind === "imageItem") {
+      const user = await this.getUser(signal);
+      if (!user?.id) throw VFSError.eacces(path);
       const match = await this.imageService.resolveItemBySegment(user.id, target.segment, signal);
       if (!match) throw VFSError.enoent(path);
       let parsed: Record<string, unknown>;
@@ -4029,7 +4393,7 @@ export class AidDriver implements SchemanixDriver {
       return;
     }
 
-    if (target.kind === "imageItem") {
+    if (target.kind === "imageItem" || target.kind === "imageFile") {
       const user = await this.getUser(signal);
       if (!user?.id) throw VFSError.eacces(path);
       const match = await this.imageService.resolveItemBySegment(user.id, target.segment, signal);
@@ -4073,6 +4437,10 @@ export class AidDriver implements SchemanixDriver {
       await this.imageService.deleteCollection(user.id, unsanitizeSegment(target.collection), signal);
       return;
     }
+    if (target.kind === "imageItem") {
+      await this.unlink(path, signal);
+      return;
+    }
     if (target.kind === "container" && !target.inTrash) {
       await this.unlink(path, signal);
       return;
@@ -4089,6 +4457,25 @@ export class AidDriver implements SchemanixDriver {
     }
     if (segments.length >= 2 && segments[0] === "home") {
       const currentUsername = await this.getCurrentUsername(signal);
+      if (segments.length === 2) {
+        const rawUser = unsanitizeSegment(segments[1]).trim();
+        if (!rawUser) {
+          throw VFSError.einval(rawPath, "EINVAL: expected non-empty creator username");
+        }
+        const lower = rawUser.toLowerCase();
+        if (
+          lower === currentUsername.toLowerCase() ||
+          Array.from(this.visitedCreators).some((c) => c.toLowerCase() === lower)
+        ) {
+          throw VFSError.eexist(rawPath);
+        }
+        const pubUser = await this.getPublicUser(rawUser, signal);
+        if (!pubUser) {
+          throw VFSError.enoent(rawPath, `ENOENT: AI Dungeon user '${rawUser}' not found`);
+        }
+        this.visitedCreators.add(pubUser.username?.trim() || rawUser);
+        return;
+      }
       if (segments[1].toLowerCase() !== currentUsername.toLowerCase()) {
         throw VFSError.erofs(rawPath);
       }

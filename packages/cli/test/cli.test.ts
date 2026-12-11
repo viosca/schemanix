@@ -9,6 +9,7 @@ import { MediaWikiDriver } from "@schemanix/driver-mediawiki";
 import { ShellSession } from "@schemanix/shell";
 import {
   CLI_VERSION,
+  DiskCachedHttpTransport,
   NodeLocalFsDriver,
   buildRcloneMountArgs,
   createCliSession,
@@ -16,7 +17,9 @@ import {
   normalizeMountTarget,
   registerCliDriver,
   resolveCliDriver,
+  resolveImageCacheConfig,
   resolveMountVolumeName,
+  resolveRcloneCacheMode,
   runCli,
   unregisterCliDriver,
   type SpawnedMountProcess
@@ -231,6 +234,11 @@ describe("@schemanix/cli", () => {
   });
 
   it("handles snx mount with rclone spawn + clean unmount and missing-rclone fallback guidance", async () => {
+    const prevCacheMode = process.env.SNX_RCLONE_CACHE_MODE;
+    const prevDirCacheTime = process.env.SNX_RCLONE_DIR_CACHE_TIME;
+    delete process.env.SNX_RCLONE_CACHE_MODE;
+    delete process.env.SNX_RCLONE_DIR_CACHE_TIME;
+    try {
     const session = createMockSession();
     expect(normalizeMountTarget(undefined, "win32")).toBe("S:");
     expect(normalizeMountTarget("z", "win32")).toBe("Z:");
@@ -339,6 +347,12 @@ describe("@schemanix/cli", () => {
     });
     expect(mwMountRes.exitCode).toBe(0);
     expect(mwMountArgs).toContain("Schemanix-Wikipedia");
+    } finally {
+      if (prevCacheMode !== undefined) process.env.SNX_RCLONE_CACHE_MODE = prevCacheMode;
+      else delete process.env.SNX_RCLONE_CACHE_MODE;
+      if (prevDirCacheTime !== undefined) process.env.SNX_RCLONE_DIR_CACHE_TIME = prevDirCacheTime;
+      else delete process.env.SNX_RCLONE_DIR_CACHE_TIME;
+    }
   });
 
   it("supports pluggable CLI Driver Registry (--driver / --site), anonymous home resolution, and --records-as", async () => {
@@ -525,5 +539,112 @@ describe("@schemanix/cli", () => {
       env: { SNX_AID_ALLOW_PUBLISH: "1" }
     });
     expect((explicitLocked.driver as any).sdk.allowPublish).toBe(false);
+  });
+
+  it("caches CDN image HEAD metadata and bytes on disk across restarts and configures rclone cache options", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "snx-img-cache-"));
+    try {
+      expect(resolveImageCacheConfig({ SNX_IMAGE_CACHE: "meta", SNX_IMAGE_CACHE_DIR: tmpDir })).toEqual({
+        mode: "meta",
+        cacheDir: path.resolve(tmpDir),
+        ttlMs: 0,
+        negativeTtlMs: 3_600_000
+      });
+      expect(
+        resolveImageCacheConfig({ SNX_IMAGE_CACHE: "full", SNX_IMAGE_CACHE_NEGATIVE_TTL_MS: "0" })
+          .negativeTtlMs
+      ).toBe(0);
+      expect(resolveRcloneCacheMode("full")).toBe("full");
+      expect(resolveRcloneCacheMode("invalid")).toBe("writes");
+      expect(
+        buildRcloneMountArgs("http://127.0.0.1:8765", "S:", {
+          cacheMode: "full",
+          dirCacheTime: "30s"
+        })
+      ).toEqual([
+        "mount",
+        ":webdav:",
+        "S:",
+        "--webdav-url",
+        "http://127.0.0.1:8765",
+        "--webdav-vendor",
+        "other",
+        "--vfs-cache-mode",
+        "full",
+        "--volname",
+        "Schemanix",
+        "--dir-cache-time",
+        "30s"
+      ]);
+
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const calls: Array<{ method: string; url: string }> = [];
+      const mockInner = {
+        async fetch(url: string, init?: RequestInit): Promise<Response> {
+          const method = (init?.method ?? "GET").toUpperCase();
+          calls.push({ method, url });
+          if (url.includes("missing")) {
+            return new Response(null, { status: 404 });
+          }
+          if (method === "HEAD") {
+            return new Response(null, {
+              status: 200,
+              headers: { "content-type": "image/png", "content-length": String(pngBytes.byteLength) }
+            });
+          }
+          return new Response(pngBytes, {
+            status: 200,
+            headers: { "content-type": "image/png", "content-length": String(pngBytes.byteLength) }
+          });
+        }
+      };
+
+      const metaDir = path.join(tmpDir, "meta-only");
+      const metaTransport = new DiskCachedHttpTransport({ mode: "meta", cacheDir: metaDir, inner: mockInner });
+      const head1 = await metaTransport.fetch("https://images.aidungeon.com/u/1.png", { method: "HEAD" });
+      expect(head1.status).toBe(200);
+      const getMeta1 = await metaTransport.fetch("https://images.aidungeon.com/u/1.png");
+      expect(new Uint8Array(await getMeta1.arrayBuffer())).toEqual(pngBytes);
+      // 404 is cached for negativeTtlMs when enabled, or bypassed when negativeTtlMs === 0
+      await metaTransport.fetch("https://images.aidungeon.com/u/missing.png", { method: "HEAD" });
+      await metaTransport.fetch("https://images.aidungeon.com/u/missing.png", { method: "HEAD" });
+      expect(calls.filter((c) => c.url.includes("missing"))).toHaveLength(1);
+
+      const noNegDir = path.join(tmpDir, "no-neg");
+      const noNegTransport = new DiskCachedHttpTransport({
+        mode: "meta",
+        cacheDir: noNegDir,
+        negativeTtlMs: 0,
+        inner: mockInner
+      });
+      await noNegTransport.fetch("https://images.aidungeon.com/u/missing2.png", { method: "HEAD" });
+      await noNegTransport.fetch("https://images.aidungeon.com/u/missing2.png", { method: "HEAD" });
+      expect(calls.filter((c) => c.url.includes("missing2"))).toHaveLength(2);
+
+      // Fresh instance in "meta" mode hits cached HEAD, misses GET (no .bin written)
+      const metaRestarted = new DiskCachedHttpTransport({ mode: "meta", cacheDir: metaDir, inner: mockInner });
+      const callsBeforeMetaRestart = calls.length;
+      const head2 = await metaRestarted.fetch("https://images.aidungeon.com/u/1.png", { method: "HEAD" });
+      expect(head2.headers.get("content-length")).toBe(String(pngBytes.byteLength));
+      expect(calls.length).toBe(callsBeforeMetaRestart);
+      await metaRestarted.fetch("https://images.aidungeon.com/u/1.png");
+      expect(calls.length).toBe(callsBeforeMetaRestart + 1);
+
+      // "full" mode persists bytes across restarts for both HEAD and GET
+      const fullDir = path.join(tmpDir, "full-cache");
+      const full1 = new DiskCachedHttpTransport({ mode: "full", cacheDir: fullDir, inner: mockInner });
+      const getFull1 = await full1.fetch("https://images.aidungeon.com/u/2.png");
+      expect(new Uint8Array(await getFull1.arrayBuffer())).toEqual(pngBytes);
+
+      const fullRestarted = new DiskCachedHttpTransport({ mode: "full", cacheDir: fullDir, inner: mockInner });
+      const callsBeforeFullRestart = calls.length;
+      const headFull2 = await fullRestarted.fetch("https://images.aidungeon.com/u/2.png", { method: "HEAD" });
+      expect(headFull2.headers.get("content-length")).toBe(String(pngBytes.byteLength));
+      const getFull2 = await fullRestarted.fetch("https://images.aidungeon.com/u/2.png");
+      expect(new Uint8Array(await getFull2.arrayBuffer())).toEqual(pngBytes);
+      expect(calls.length).toBe(callsBeforeFullRestart);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

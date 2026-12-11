@@ -32,6 +32,8 @@ export interface MountWithRcloneOptions {
   jsonAs?: JsonProjectionMode;
   showFields?: boolean;
   volname?: string;
+  cacheMode?: string;
+  dirCacheTime?: string;
   rcloneBin?: string;
   platform?: NodeJS.Platform;
   signal?: AbortSignal;
@@ -150,16 +152,37 @@ export function resolveMountVolumeName(info: { driverId?: string; site?: string 
   return "Schemanix";
 }
 
+const VALID_RCLONE_CACHE_MODES = new Set(["off", "minimal", "writes", "full"]);
+
+/**
+ * Resolves `SNX_RCLONE_CACHE_MODE` (`off` | `minimal` | `writes` | `full`), defaulting to `"writes"`.
+ */
+export function resolveRcloneCacheMode(raw?: string | null): string {
+  const val = raw?.trim().toLowerCase() ?? "";
+  if (VALID_RCLONE_CACHE_MODES.has(val)) {
+    return val;
+  }
+  return "writes";
+}
+
 /**
  * Builds `rclone mount` arguments targeting the loopback WebDAV server with
- * `--vfs-cache-mode writes` (WinFsp backend on Windows).
+ * `--vfs-cache-mode` (default `writes`, or `SNX_RCLONE_CACHE_MODE`) and `--dir-cache-time`.
  */
 export function buildRcloneMountArgs(
   serverUrl: string,
   target: string,
-  options: { readOnly?: boolean; volname?: string } = {}
+  options: {
+    readOnly?: boolean;
+    volname?: string;
+    cacheMode?: string;
+    dirCacheTime?: string;
+  } = {}
 ): string[] {
   const volname = options.volname?.trim() || "Schemanix";
+  const cacheMode = resolveRcloneCacheMode(options.cacheMode ?? process.env.SNX_RCLONE_CACHE_MODE);
+  const dirCacheTime =
+    options.dirCacheTime?.trim() || process.env.SNX_RCLONE_DIR_CACHE_TIME?.trim() || "5s";
   const args = [
     "mount",
     ":webdav:",
@@ -169,11 +192,11 @@ export function buildRcloneMountArgs(
     "--webdav-vendor",
     "other",
     "--vfs-cache-mode",
-    "writes",
+    cacheMode,
     "--volname",
     volname,
     "--dir-cache-time",
-    "5s"
+    dirCacheTime
   ];
   if (options.readOnly) {
     args.push("--read-only");
@@ -277,7 +300,9 @@ export async function mountWithRclone(options: MountWithRcloneOptions): Promise<
 
   const rcloneArgs = buildRcloneMountArgs(server.url, target, {
     readOnly: options.readOnly,
-    volname: options.volname
+    volname: options.volname,
+    cacheMode: options.cacheMode,
+    dirCacheTime: options.dirCacheTime
   });
   writeOut(`Schemanix WebDAV listening on ${server.url}\n`);
   writeOut(`Mounting ${target} via ${rcloneInfo.bin} (${rcloneArgs.join(" ")})...\n`);

@@ -7,7 +7,11 @@ import {
   type VFSStat
 } from "@schemanix/core";
 import { decodeWinSegment, encodeHrefPath, encodeWinSegment } from "./codec.js";
-import { hasOsProbeSegment, isTempSaveFilename } from "./shield.js";
+import {
+  hasOsProbeSegment,
+  isFolderCoverProbeFilename,
+  isTempSaveFilename
+} from "./shield.js";
 
 export type RecordsProjectionMode = "files" | "dirs";
 export type JsonProjectionMode = "files" | "dirs";
@@ -221,7 +225,7 @@ export async function listProjectedDirectory(
     const needsStat =
       entry.type === "symlink" ||
       (entry.type === "file" &&
-        isJsonModeTag(entry.modeTag) &&
+        (isJsonModeTag(entry.modeTag) || entry.metadata?.binary === true) &&
         (entry.size === undefined || entry.size <= 0));
 
     if (needsStat) {
@@ -336,7 +340,7 @@ export async function resolveOsPath(
   opts: NormalizedProjectionOptions,
   signal?: AbortSignal
 ): Promise<ResolvedOsResource> {
-  if (hasOsProbeSegment(osSegments)) {
+  if (hasOsProbeSegment(osSegments, { allowFolderCover: true })) {
     return { kind: "probe" };
   }
 
@@ -388,6 +392,50 @@ export async function resolveOsPath(
         fileName: seg,
         parentViaFieldsView: viaFieldsView || insideJsonDoc
       };
+    }
+
+    if (isFolderCoverProbeFilename(seg)) {
+      if (!isLast || inFieldsRoot || viaFieldsView || insideJsonDoc || curStat.type === "file") {
+        return { kind: "probe" };
+      }
+      if (curStat.metadata?.folderCover === false) {
+        return { kind: "probe" };
+      }
+      if (curStat.metadata?.folderCover === true) {
+        const directCandidate = joinPath(curVfsPath, decodeWinSegment(seg));
+        let directStat: VFSStat | null = null;
+        try {
+          directStat = await vfs.stat(directCandidate, signal);
+        } catch (err) {
+          if (
+            !(
+              err instanceof VFSError &&
+              (err.code === "ENOENT" || err.code === "ENOTDIR")
+            )
+          ) {
+            throw err;
+          }
+        }
+        if (directStat && directStat.type === "file") {
+          const projected = projectNode(
+            decodeWinSegment(seg),
+            directCandidate,
+            curVfsPath,
+            directStat,
+            viaFieldsView,
+            insideJsonDoc,
+            opts
+          );
+          if (projected.osName.toLowerCase() === seg.toLowerCase()) {
+            curVfsPath = projected.vfsPath;
+            curStat = projected.stat;
+            curIsCollection = projected.isCollection;
+            curSyntheticExt = projected.syntheticExt;
+            continue;
+          }
+        }
+        return { kind: "probe" };
+      }
     }
 
     if (inFieldsRoot) {
@@ -450,6 +498,11 @@ export async function resolveOsPath(
         hasJsonCollectionAncestor = true;
       }
       continue;
+    }
+
+    // Never fall through to unenumerated vfs.stat() probes for folder.jpg / folder.gif
+    if (isFolderCoverProbeFilename(seg)) {
+      return { kind: "probe" };
     }
 
     // Virtual `.fields/` directory fallback (only if no real `.fields` entry matched above)
@@ -581,7 +634,12 @@ export async function resolveOsPath(
     };
   }
 
-  if (!curIsCollection && curStat.size < 0) {
+  if (
+    !curIsCollection &&
+    (curStat.size < 0 ||
+      (curStat.size === 0 &&
+        (isJsonModeTag(curStat.modeTag) || curStat.metadata?.binary === true)))
+  ) {
     curStat = await vfs.stat(curVfsPath, signal);
   }
 

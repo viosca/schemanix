@@ -1,6 +1,6 @@
 {
   "name": "@schemanix/web",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Xterm.js browser terminal UI and floating modal host for Schemanix",
   "type": "module",
   "main": "./dist/index.js",
@@ -47,16 +47,16 @@
     "posix-shell"
   ],
   "dependencies": {
-    "@schemanix/core": "^0.6.3",
-    "@schemanix/shell": "^0.6.3",
+    "@schemanix/core": "^0.6.4",
+    "@schemanix/shell": "^0.6.4",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-web-links": "^0.11.0",
     "@xterm/xterm": "^5.5.0"
   },
   "peerDependencies": {
-    "@schemanix/driver-aid": "^0.6.3",
-    "@schemanix/driver-mediawiki": "^0.6.3",
-    "aid-connector": "^0.2.0"
+    "@schemanix/driver-aid": "^0.6.4",
+    "@schemanix/driver-mediawiki": "^0.6.4",
+    "aid-connector": "^0.2.3"
   },
   "peerDependenciesMeta": {
     "@schemanix/driver-aid": {
@@ -70,9 +70,9 @@
     }
   },
   "devDependencies": {
-    "@schemanix/driver-aid": "^0.6.3",
-    "@schemanix/driver-mediawiki": "^0.6.3",
-    "aid-connector": "^0.2.0"
+    "@schemanix/driver-aid": "^0.6.4",
+    "@schemanix/driver-mediawiki": "^0.6.4",
+    "aid-connector": "^0.2.3"
   },
   "scripts": {
     "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsup && node -e \"const fs=require('fs');fs.mkdirSync('../../dist',{recursive:true});fs.copyFileSync('dist/schemanix-aid.user.js','../../dist/schemanix-aid.user.js');fs.copyFileSync('dist/schemanix-mediawiki.user.js','../../dist/schemanix-mediawiki.user.js')\""

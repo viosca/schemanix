@@ -60,6 +60,7 @@ export interface AidImageLibraryFacets {
 
 export interface AidImageLibrarySnapshot {
   items: AidImageLibraryItem[];
+  dirMap?: ImageDirEntry[];
   endCursor: string | null;
   hasNextPage: boolean;
   limit: number;
@@ -77,6 +78,7 @@ export type AidImageVirtualNode =
   | ({
       kind: "file";
       content: string;
+      size?: number;
       loadBinary?: () => Promise<Uint8Array>;
       mtime?: Date;
       entityId?: string;
@@ -119,10 +121,14 @@ const RESERVED_IMAGE_NAMES = new Set([
   ".",
   "..",
   "facets",
+  "files",
+  "meta",
   "generated",
   "uploaded",
   "favorites",
-  "collections"
+  "collections",
+  "folder.jpg",
+  "folder.gif"
 ]);
 
 const EXTENSION_MIME_MAP: Record<string, string> = {
@@ -218,13 +224,60 @@ export interface UploadedImageResult {
   dailyUploadCount?: number;
 }
 
+export function dedupeUrls(urls: ReadonlyArray<string | null | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of urls) {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 export interface ImageDirEntry {
   dirName: string;
+  fileName: string;
   item: AidImageLibraryItem;
 }
 
+function buildCollisionSafeImageFileName(
+  dirName: string,
+  ext: string,
+  used: Set<string>
+): string {
+  const extSuffix = `.${ext.toLowerCase()}`;
+  let candidate: string;
+  const dupMatch = dirName.match(/^(.*?)(__[0-9]+)$/);
+  if (dirName.toLowerCase().endsWith(extSuffix)) {
+    candidate = dirName;
+  } else if (dupMatch && dupMatch[1].toLowerCase().endsWith(extSuffix)) {
+    const stem = dupMatch[1].slice(0, -extSuffix.length);
+    candidate = `${stem}${dupMatch[2]}${extSuffix}`;
+  } else {
+    const stem = dirName.endsWith(".") && !dirName.endsWith("..") ? dirName.slice(0, -1) : dirName;
+    candidate = `${stem || dirName}${extSuffix}`;
+  }
+
+  if (!used.has(candidate)) {
+    used.add(candidate);
+    return candidate;
+  }
+
+  const baseStem = candidate.slice(0, -extSuffix.length);
+  let suffix = 2;
+  while (used.has(`${baseStem}__${suffix}${extSuffix}`)) {
+    suffix += 1;
+  }
+  const unique = `${baseStem}__${suffix}${extSuffix}`;
+  used.add(unique);
+  return unique;
+}
+
 export function buildImageDirMap(items: ReadonlyArray<AidImageLibraryItem>): ImageDirEntry[] {
-  const used = new Set<string>();
+  const usedDirs = new Set<string>();
+  const usedFiles = new Set<string>();
   const result: ImageDirEntry[] = [];
 
   for (const item of items) {
@@ -233,15 +286,17 @@ export function buildImageDirMap(items: ReadonlyArray<AidImageLibraryItem>): Ima
       base = `${base}_item`;
     }
     let candidate = base;
-    if (used.has(candidate)) {
+    if (usedDirs.has(candidate)) {
       let suffix = 2;
-      while (used.has(`${base}__${suffix}`)) {
+      while (usedDirs.has(`${base}__${suffix}`)) {
         suffix += 1;
       }
       candidate = `${base}__${suffix}`;
     }
-    used.add(candidate);
-    result.push({ dirName: candidate, item });
+    usedDirs.add(candidate);
+    const { extension } = inferImageMimeType(item.extension, item.url);
+    const fileName = buildCollisionSafeImageFileName(candidate, extension, usedFiles);
+    result.push({ dirName: candidate, fileName, item });
   }
 
   return result;
@@ -289,6 +344,7 @@ export interface AidImageLibraryServiceOptions {
   sdk?: AIDGraphQLClient;
   http: HttpTransport;
   cacheTtlMs: number;
+  cacheMaxEntries?: number;
   imageLibraryLimit: number;
   getWebOrigin?: () => string | undefined;
   now?: () => number;
@@ -312,7 +368,7 @@ export class AidImageLibraryService {
     this.imageLibraryLimit = Math.max(1, options.imageLibraryLimit);
     this.getWebOrigin = options.getWebOrigin;
     this.cache = new InodeCache({
-      maxEntries: 512,
+      maxEntries: Math.max(64, options.cacheMaxEntries ?? 2048),
       ttlMs: options.cacheTtlMs,
       now: options.now
     });
@@ -432,7 +488,8 @@ export class AidImageLibraryService {
     }
     this.recentUploads.unshift(item);
     this.cache.clear();
-    this.cache.set(`blob:${item.id}`, bytes);
+    this.cache.set(`url-blob:${item.url}`, bytes);
+    this.cache.set(`url-size:${item.url}`, bytes.byteLength);
     return item;
   }
 
@@ -462,6 +519,7 @@ export class AidImageLibraryService {
       ];
       return {
         items: merged,
+        dirMap: buildImageDirMap(merged),
         endCursor: collected.endCursor,
         hasNextPage: collected.hasNextPage,
         limit: this.imageLibraryLimit
@@ -476,29 +534,201 @@ export class AidImageLibraryService {
     });
   }
 
+  async loadUrlBytes(
+    urls: ReadonlyArray<string | null | undefined>,
+    cacheKey: string,
+    virtualPath: string,
+    signal?: AbortSignal
+  ): Promise<Uint8Array> {
+    const candidates = dedupeUrls(urls);
+    const primaryHit = candidates[0] ? this.cache.get<Uint8Array>(`url-blob:${candidates[0]}`) : undefined;
+    if (primaryHit) return primaryHit;
+    const inflightKey = candidates[0] ? `url-blob:${candidates[0]}` : `blob:${cacheKey}`;
+    return this.cache.getOrLoad(inflightKey, async () => {
+      const result = await fetchBinaryAsset(this.http, candidates, signal, virtualPath);
+      const winnerUrl = result.url || candidates[0];
+      if (winnerUrl) {
+        this.cache.set(`url-blob:${winnerUrl}`, result.bytes);
+        this.cache.set(`url-size:${winnerUrl}`, result.bytes.byteLength);
+      }
+      return result.bytes;
+    });
+  }
+
+  /**
+   * Resolves an arbitrary image URL list's byte length without forcing a full body download when
+   * known up front or when the CDN returns `Content-Length` on a fast `HEAD` probe.
+   */
+  async getUrlByteLength(
+    urls: ReadonlyArray<string | null | undefined>,
+    cacheKey: string,
+    virtualPath: string,
+    signal?: AbortSignal,
+    options: { knownBytes?: number | null; headOnly?: boolean } = {}
+  ): Promise<number> {
+    const headOnly = options.headOnly ?? true;
+    const candidates = dedupeUrls(urls);
+    if (candidates[0]) {
+      const cachedBlob = this.cache.get<Uint8Array>(`url-blob:${candidates[0]}`);
+      if (cachedBlob) return cachedBlob.byteLength;
+      const cachedSize = this.cache.get<number>(`url-size:${candidates[0]}`);
+      if (typeof cachedSize === "number" && cachedSize > 0) return cachedSize;
+    }
+
+    if (typeof options.knownBytes === "number" && options.knownBytes > 0) {
+      if (candidates[0]) {
+        this.cache.set(`url-size:${candidates[0]}`, options.knownBytes);
+      }
+      return options.knownBytes;
+    }
+
+    if (candidates.length === 0) return 0;
+
+    const inflightKey = `url-size:${candidates[0]}`;
+    return this.cache.getOrLoad(inflightKey, async () => {
+      for (const url of candidates) {
+        try {
+          const res = await this.http.fetch(url, { method: "HEAD", signal });
+          if (res.ok) {
+            const lenRaw = res.headers.get("content-length");
+            const len = lenRaw ? Number.parseInt(lenRaw, 10) : NaN;
+            if (Number.isFinite(len) && len > 0) {
+              this.cache.set(`url-size:${url}`, len);
+              return len;
+            }
+          }
+        } catch (err) {
+          if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+            throw err;
+          }
+        }
+      }
+
+      if (headOnly) {
+        return 0;
+      }
+
+      try {
+        const bytes = await this.loadUrlBytes(candidates, cacheKey, virtualPath, signal);
+        return bytes.byteLength;
+      } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+          throw err;
+        }
+        return 0;
+      }
+    });
+  }
+
+  private getThumbnailCacheKey(item: AidImageLibraryItem): string {
+    if (!item.thumbnailUrl || item.thumbnailUrl === item.url) {
+      return item.id;
+    }
+    return `thumb:${item.id}`;
+  }
+
   async loadImageBytes(
     item: AidImageLibraryItem,
     virtualPath: string,
     signal?: AbortSignal
   ): Promise<Uint8Array> {
-    return this.cache.getOrLoad(`blob:${item.id}`, async () => {
-      const urls = [item.url, ...(item.fallbackUrls ?? []), item.thumbnailUrl].filter(Boolean);
-      const result = await fetchBinaryAsset(this.http, urls, signal, virtualPath);
-      return result.bytes;
-    });
+    return this.loadUrlBytes(
+      [item.url, ...(item.fallbackUrls ?? []), item.thumbnailUrl],
+      item.id,
+      virtualPath,
+      signal
+    );
+  }
+
+  async loadThumbnailBytes(
+    item: AidImageLibraryItem,
+    virtualPath: string,
+    signal?: AbortSignal
+  ): Promise<Uint8Array> {
+    return this.loadUrlBytes(
+      [item.thumbnailUrl, item.url, ...(item.fallbackUrls ?? [])],
+      this.getThumbnailCacheKey(item),
+      virtualPath,
+      signal
+    );
+  }
+
+  /**
+   * Resolves an image's byte length without forcing a full body download when `item.bytes`
+   * is populated or the CDN returns `Content-Length` on a fast `HEAD` probe.
+   */
+  async getImageByteLength(
+    item: AidImageLibraryItem,
+    virtualPath: string,
+    signal?: AbortSignal,
+    options: { headOnly?: boolean } = {}
+  ): Promise<number> {
+    return this.getUrlByteLength(
+      [item.url, ...(item.fallbackUrls ?? []), item.thumbnailUrl],
+      item.id,
+      virtualPath,
+      signal,
+      { knownBytes: item.bytes, headOnly: options.headOnly }
+    );
+  }
+
+  async getThumbnailByteLength(
+    item: AidImageLibraryItem,
+    virtualPath: string,
+    signal?: AbortSignal,
+    options: { headOnly?: boolean } = {}
+  ): Promise<number> {
+    const thumbKey = this.getThumbnailCacheKey(item);
+    return this.getUrlByteLength(
+      [item.thumbnailUrl, item.url, ...(item.fallbackUrls ?? [])],
+      thumbKey,
+      virtualPath,
+      signal,
+      {
+        knownBytes: thumbKey === item.id ? item.bytes : undefined,
+        headOnly: options.headOnly
+      }
+    );
+  }
+
+  async prefetchByteLengths(
+    entries: ReadonlyArray<ImageDirEntry>,
+    fullPathPrefix: string,
+    signal?: AbortSignal,
+    concurrency = 16
+  ): Promise<number[]> {
+    const results = new Array<number>(entries.length).fill(0);
+    let idx = 0;
+    const workerCount = Math.max(1, Math.min(concurrency, entries.length));
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (idx < entries.length) {
+          const cur = idx++;
+          const entry = entries[cur];
+          results[cur] = await this.getImageByteLength(
+            entry.item,
+            `${fullPathPrefix.replace(/\/+$/, "")}/${entry.fileName}`,
+            signal,
+            { headOnly: true }
+          );
+        }
+      })
+    );
+    return results;
   }
 
   async resolveItemBySegment(
     ownerId: string,
     segment: string,
     signal?: AbortSignal
-  ): Promise<{ dirName: string; item: AidImageLibraryItem } | undefined> {
+  ): Promise<ImageDirEntry | undefined> {
     const snapshot = await this.listLibrary(ownerId, signal);
-    const dirMap = buildImageDirMap(snapshot.items);
-    const direct = dirMap.find((entry) => entry.dirName === segment);
-    if (direct) return direct;
-    const byId = dirMap.find((entry) => entry.item.id === segment);
-    return byId;
+    const dirMap = snapshot.dirMap ?? buildImageDirMap(snapshot.items);
+    return (
+      dirMap.find((entry) => entry.dirName === segment) ??
+      dirMap.find((entry) => entry.fileName === segment) ??
+      dirMap.find((entry) => entry.item.id === segment)
+    );
   }
 
   async updateImageMetadata(
@@ -580,16 +810,109 @@ export class AidImageLibraryService {
     this.invalidateAll();
   }
 
+  private async resolveViewSubtree(
+    ownerId: string,
+    ownerUsername: string,
+    entriesInView: ImageDirEntry[],
+    viewSubSegments: string[],
+    rootPrefix: string,
+    fullPath: string,
+    followFinalSymlink: boolean,
+    unbounded: boolean,
+    signal?: AbortSignal,
+    skipDirEntrySizes = false
+  ): Promise<AidImageVirtualNode> {
+    if (viewSubSegments.length === 0) {
+      return {
+        kind: "dir",
+        modeTag: "d:dir",
+        unbounded,
+        owner: ownerUsername,
+        metadata: { folderCover: false },
+        entries: [
+          { name: "files", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } },
+          { name: "meta", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } }
+        ]
+      };
+    }
+
+    const bucketKind = viewSubSegments[0];
+    if (bucketKind !== "files" && bucketKind !== "meta") {
+      throw VFSError.enoent(fullPath);
+    }
+
+    if (viewSubSegments.length === 1) {
+      if (bucketKind === "files" && !skipDirEntrySizes && entriesInView.length > 0) {
+        await this.prefetchByteLengths(entriesInView, fullPath, signal);
+      }
+      return {
+        kind: "dir",
+        modeTag: "d:dir",
+        unbounded,
+        owner: ownerUsername,
+        metadata: { folderCover: false },
+        entries: entriesInView.map((entry) => {
+          const item = entry.item;
+          const name = bucketKind === "files" ? entry.fileName : entry.dirName;
+          return {
+            name,
+            type: "symlink",
+            target: `${rootPrefix}${bucketKind}/${name}`,
+            mtime: parseDate(item.createdAt),
+            modeTag: "link",
+            owner: ownerUsername,
+            entityId: item.id
+          };
+        })
+      };
+    }
+
+    const itemSeg = viewSubSegments[1];
+    const match =
+      bucketKind === "files"
+        ? entriesInView.find((entry) => entry.fileName === itemSeg) ??
+          entriesInView.find((entry) => entry.dirName === itemSeg || entry.item.id === itemSeg)
+        : entriesInView.find((entry) => entry.dirName === itemSeg) ??
+          entriesInView.find((entry) => entry.item.id === itemSeg);
+
+    if (!match) {
+      throw VFSError.enoent(fullPath);
+    }
+
+    const canonicalSeg = bucketKind === "files" ? match.fileName : match.dirName;
+    if (viewSubSegments.length === 2 && !followFinalSymlink) {
+      return {
+        kind: "symlink",
+        target: `${rootPrefix}${bucketKind}/${canonicalSeg}`,
+        mtime: parseDate(match.item.createdAt),
+        modeTag: "link",
+        owner: ownerUsername,
+        entityId: match.item.id
+      };
+    }
+
+    return this.resolveNode(
+      ownerId,
+      ownerUsername,
+      [bucketKind, canonicalSeg, ...viewSubSegments.slice(2)],
+      fullPath,
+      followFinalSymlink,
+      signal,
+      skipDirEntrySizes
+    );
+  }
+
   async resolveNode(
     ownerId: string,
     ownerUsername: string,
     subSegments: string[],
     fullPath: string,
     followFinalSymlink: boolean,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    skipDirEntrySizes = false
   ): Promise<AidImageVirtualNode> {
     const snapshot = await this.listLibrary(ownerId, signal);
-    const dirMap = buildImageDirMap(snapshot.items);
+    const dirMap = snapshot.dirMap ?? buildImageDirMap(snapshot.items);
     const webOrigin = this.getWebOrigin?.();
 
     const makeFacetsJson = async (): Promise<string> => {
@@ -604,29 +927,20 @@ export class AidImageLibraryService {
 
     if (subSegments.length === 0) {
       const entries: VFSDirEntry[] = [
-        { name: "collections", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername },
+        { name: "collections", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } },
         { name: "facets", type: "file", size: 0, modeTag: "j:ro", owner: ownerUsername },
-        { name: "favorites", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername },
-        { name: "generated", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername },
-        { name: "uploaded", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername },
-        ...dirMap.map(({ dirName, item }): VFSDirEntry => {
-          const jsonText = toJsonText(projectImageJson(item, webOrigin));
-          return {
-            name: dirName,
-            type: "directory",
-            size: byteLength(jsonText),
-            mtime: parseDate(item.createdAt),
-            modeTag: "j:rw",
-            owner: ownerUsername,
-            entityId: item.id
-          };
-        })
+        { name: "favorites", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } },
+        { name: "files", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } },
+        { name: "generated", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } },
+        { name: "meta", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } },
+        { name: "uploaded", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } }
       ];
       return {
         kind: "dir",
         modeTag: "d:dir",
         unbounded: snapshot.hasNextPage,
         owner: ownerUsername,
+        metadata: { folderCover: false },
         entries
       };
     }
@@ -648,43 +962,17 @@ export class AidImageLibraryService {
         if (head === "uploaded") return item.source === "UPLOADED";
         return Boolean(item.favorite);
       });
-      if (subSegments.length === 1) {
-        return {
-          kind: "dir",
-          modeTag: "d:dir",
-          owner: ownerUsername,
-          entries: filtered.map(({ dirName, item }) => ({
-            name: dirName,
-            type: "symlink",
-            target: `../${dirName}`,
-            mtime: parseDate(item.createdAt),
-            modeTag: "link",
-            owner: ownerUsername,
-            entityId: item.id
-          }))
-        };
-      }
-      const match = filtered.find((entry) => entry.dirName === subSegments[1]);
-      if (!match) {
-        throw VFSError.enoent(fullPath);
-      }
-      if (subSegments.length === 2 && !followFinalSymlink) {
-        return {
-          kind: "symlink",
-          target: `../${match.dirName}`,
-          mtime: parseDate(match.item.createdAt),
-          modeTag: "link",
-          owner: ownerUsername,
-          entityId: match.item.id
-        };
-      }
-      return this.resolveNode(
+      return this.resolveViewSubtree(
         ownerId,
         ownerUsername,
-        [match.dirName, ...subSegments.slice(2)],
+        filtered,
+        subSegments.slice(1),
+        "../../",
         fullPath,
         followFinalSymlink,
-        signal
+        snapshot.hasNextPage,
+        signal,
+        skipDirEntrySizes
       );
     }
 
@@ -717,119 +1005,216 @@ export class AidImageLibraryService {
       if (!bucket) {
         throw VFSError.enoent(fullPath);
       }
-      if (subSegments.length === 2) {
-        return {
-          kind: "dir",
-          modeTag: "d:dir",
-          owner: ownerUsername,
-          entries: bucket.map(({ dirName, item }) => ({
-            name: dirName,
-            type: "symlink",
-            target: `../../${dirName}`,
-            mtime: parseDate(item.createdAt),
-            modeTag: "link",
-            owner: ownerUsername,
-            entityId: item.id
-          }))
-        };
-      }
-      const match = bucket.find((entry) => entry.dirName === subSegments[2]);
-      if (!match) {
-        throw VFSError.enoent(fullPath);
-      }
-      if (subSegments.length === 3 && !followFinalSymlink) {
-        return {
-          kind: "symlink",
-          target: `../../${match.dirName}`,
-          mtime: parseDate(match.item.createdAt),
-          modeTag: "link",
-          owner: ownerUsername,
-          entityId: match.item.id
-        };
-      }
-      return this.resolveNode(
+      return this.resolveViewSubtree(
         ownerId,
         ownerUsername,
-        [match.dirName, ...subSegments.slice(3)],
+        bucket,
+        subSegments.slice(2),
+        "../../../",
         fullPath,
         followFinalSymlink,
-        signal
+        false,
+        signal,
+        skipDirEntrySizes
       );
     }
 
-    const match = dirMap.find((entry) => entry.dirName === head) ?? dirMap.find((e) => e.item.id === head);
-    if (!match) {
-      throw VFSError.enoent(fullPath);
+    if (head === "files") {
+      if (subSegments.length === 1) {
+        const sizes = skipDirEntrySizes
+          ? dirMap.map(() => 0)
+          : await this.prefetchByteLengths(dirMap, fullPath, signal);
+        return {
+          kind: "dir",
+          modeTag: "d:dir",
+          unbounded: snapshot.hasNextPage,
+          owner: ownerUsername,
+          entries: dirMap.map(({ fileName, item }, idx): VFSDirEntry => {
+            const { extension, mimeType } = inferImageMimeType(item.extension, item.url);
+            return {
+              name: fileName,
+              type: "file",
+              size: sizes[idx] ?? 0,
+              mtime: parseDate(item.createdAt),
+              modeTag: "f:ro",
+              owner: ownerUsername,
+              entityId: item.id,
+              metadata: { extension, mimeType, binary: true }
+            };
+          })
+        };
+      }
+
+      if (subSegments.length === 2) {
+        const seg = subSegments[1];
+        const match =
+          dirMap.find((entry) => entry.fileName === seg) ??
+          dirMap.find((entry) => entry.dirName === seg || entry.item.id === seg);
+        if (!match) {
+          throw VFSError.enoent(fullPath);
+        }
+        const item = match.item;
+        const { extension, mimeType } = inferImageMimeType(item.extension, item.url);
+        const fileSize = await this.getImageByteLength(item, fullPath, signal);
+        return {
+          kind: "file",
+          content: "",
+          size: fileSize,
+          loadBinary: () => this.loadImageBytes(item, fullPath, signal),
+          mtime: parseDate(item.createdAt),
+          modeTag: "f:ro",
+          owner: ownerUsername,
+          entityId: item.id,
+          metadata: { extension, mimeType, binary: true }
+        };
+      }
+
+      throw VFSError.enotdir(fullPath);
     }
 
-    const item = match.item;
-    const mtime = parseDate(item.createdAt);
-    const projected = projectImageJson(item, webOrigin);
-    const jsonText = toJsonText(projected);
-    const { extension, mimeType } = inferImageMimeType(item.extension, item.url);
+    if (head === "meta") {
+      if (subSegments.length === 1) {
+        const entries: VFSDirEntry[] = dirMap.map(({ dirName, item }): VFSDirEntry => {
+          const jsonText = toJsonText(projectImageJson(item, webOrigin));
+          return {
+            name: dirName,
+            type: "directory",
+            size: byteLength(jsonText),
+            mtime: parseDate(item.createdAt),
+            modeTag: "j:rw",
+            owner: ownerUsername,
+            entityId: item.id,
+            metadata: {
+              folderCover: Boolean(item.thumbnailUrl || item.url)
+            }
+          };
+        });
+        return {
+          kind: "dir",
+          modeTag: "d:dir",
+          unbounded: snapshot.hasNextPage,
+          owner: ownerUsername,
+          metadata: { folderCover: false },
+          entries
+        };
+      }
 
-    if (subSegments.length === 1) {
-      const scalarEntries: VFSDirEntry[] = [
-        {
-          name: "file",
-          type: "file",
-          size: item.bytes ?? 0,
+      const itemSeg = subSegments[1];
+      const match =
+        dirMap.find((entry) => entry.dirName === itemSeg) ??
+        dirMap.find((e) => e.item.id === itemSeg);
+      if (!match) {
+        throw VFSError.enoent(fullPath);
+      }
+
+      const item = match.item;
+      const mtime = parseDate(item.createdAt);
+      const projected = projectImageJson(item, webOrigin);
+      const jsonText = toJsonText(projected);
+      const { extension, mimeType } = inferImageMimeType(item.extension, item.url);
+      const thumbMime = inferImageMimeType(item.extension, item.thumbnailUrl || item.url).mimeType;
+
+      if (subSegments.length === 2) {
+        const [fileSize, thumbSize] = skipDirEntrySizes
+          ? [0, 0]
+          : await Promise.all([
+              this.getImageByteLength(item, `${fullPath.replace(/\/+$/, "")}/file`, signal),
+              this.getThumbnailByteLength(item, `${fullPath.replace(/\/+$/, "")}/folder.jpg`, signal)
+            ]);
+        const scalarEntries: VFSDirEntry[] = [
+          {
+            name: "file",
+            type: "file",
+            size: fileSize,
+            mtime,
+            modeTag: "f:ro",
+            owner: ownerUsername,
+            entityId: item.id,
+            metadata: { extension, mimeType, binary: true }
+          },
+          {
+            name: "folder.jpg",
+            type: "file",
+            size: thumbSize,
+            mtime,
+            modeTag: "f:ro",
+            owner: ownerUsername,
+            entityId: item.id,
+            metadata: { extension: "jpg", mimeType: thumbMime, binary: true }
+          },
+          ...Object.entries(projected).map(([key, val]): VFSDirEntry => {
+            const isObj = typeof val === "object" && val !== null;
+            const isWritable = MUTABLE_IMAGE_FIELDS.has(key);
+            const serialized = isObj ? toJsonText(val) : String(val ?? "");
+            return {
+              name: key,
+              type: "file",
+              size: byteLength(serialized),
+              mtime,
+              modeTag: isObj ? (isWritable ? "j:rw" : "j:ro") : isWritable ? "f:rw" : "f:ro",
+              owner: ownerUsername
+            };
+          })
+        ];
+        return {
+          kind: "dir",
+          modeTag: "j:rw",
+          jsonContent: jsonText,
+          mtime,
+          owner: ownerUsername,
+          entityId: item.id,
+          metadata: {
+            folderCover: Boolean(item.thumbnailUrl || item.url)
+          },
+          entries: scalarEntries
+        };
+      }
+
+      const child = subSegments[2];
+      if (child === "file" && subSegments.length === 3) {
+        const fileSize = await this.getImageByteLength(item, fullPath, signal);
+        return {
+          kind: "file",
+          content: "",
+          size: fileSize,
+          loadBinary: () => this.loadImageBytes(item, fullPath, signal),
           mtime,
           modeTag: "f:ro",
           owner: ownerUsername,
           entityId: item.id,
           metadata: { extension, mimeType, binary: true }
-        },
-        ...Object.entries(projected).map(([key, val]): VFSDirEntry => {
-          const isObj = typeof val === "object" && val !== null;
-          const isWritable = MUTABLE_IMAGE_FIELDS.has(key);
-          const serialized = isObj ? toJsonText(val) : String(val ?? "");
-          return {
-            name: key,
-            type: "file",
-            size: byteLength(serialized),
-            mtime,
-            modeTag: isObj ? (isWritable ? "j:rw" : "j:ro") : isWritable ? "f:rw" : "f:ro",
-            owner: ownerUsername
-          };
-        })
-      ];
-      return {
-        kind: "dir",
-        modeTag: "j:rw",
-        jsonContent: jsonText,
-        mtime,
-        owner: ownerUsername,
-        entityId: item.id,
-        entries: scalarEntries
-      };
-    }
+        };
+      }
 
-    const child = subSegments[1];
-    if (child === "file" && subSegments.length === 2) {
-      return {
-        kind: "file",
-        content: "",
-        loadBinary: () => this.loadImageBytes(item, fullPath, signal),
-        mtime,
-        modeTag: "f:ro",
-        owner: ownerUsername,
-        entityId: item.id,
-        metadata: { extension, mimeType, binary: true }
-      };
-    }
+      if (child === "folder.jpg" && subSegments.length === 3) {
+        const thumbSize = await this.getThumbnailByteLength(item, fullPath, signal);
+        return {
+          kind: "file",
+          content: "",
+          size: thumbSize,
+          loadBinary: () => this.loadThumbnailBytes(item, fullPath, signal),
+          mtime,
+          modeTag: "f:ro",
+          owner: ownerUsername,
+          entityId: item.id,
+          metadata: { extension: "jpg", mimeType: thumbMime, binary: true }
+        };
+      }
 
-    if (subSegments.length === 2 && child in projected) {
-      const val = projected[child];
-      const isObj = typeof val === "object" && val !== null;
-      const isWritable = MUTABLE_IMAGE_FIELDS.has(child);
-      return {
-        kind: "file",
-        content: isObj ? toJsonText(val) : String(val ?? ""),
-        mtime,
-        modeTag: isObj ? (isWritable ? "j:rw" : "j:ro") : isWritable ? "f:rw" : "f:ro",
-        owner: ownerUsername
-      };
+      if (subSegments.length === 3 && child in projected) {
+        const val = projected[child];
+        const isObj = typeof val === "object" && val !== null;
+        const isWritable = MUTABLE_IMAGE_FIELDS.has(child);
+        return {
+          kind: "file",
+          content: isObj ? toJsonText(val) : String(val ?? ""),
+          mtime,
+          modeTag: isObj ? (isWritable ? "j:rw" : "j:ro") : isWritable ? "f:rw" : "f:ro",
+          owner: ownerUsername
+        };
+      }
+
+      throw VFSError.enoent(fullPath);
     }
 
     throw VFSError.enoent(fullPath);

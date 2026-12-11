@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Schemanix Terminal for AI Dungeon
-// @version      0.6.3
+// @version      0.6.4
 // @description  Lazy-loaded scoped Xterm.js POSIX & JSON-tree virtual filesystem shell over AI Dungeon (companion to AID-QoL-Tool or standalone).
 // @author       Randy Viosca
 // @match        https://aidungeon.com/*
@@ -61,6 +61,11 @@
         shortId
         title
       }
+      followingUsernames
+      followers(limit: 100, offset: 0) {
+        id
+        title
+      }
     }
   }
 `;
@@ -85,6 +90,7 @@
         shortId
         title
         description
+        image
         contentType
         createdAt
         updatedAt
@@ -10204,7 +10210,7 @@ WARNING: This link could potentially be dangerous`)) {
         if (response.ok) {
           const buffer = await response.arrayBuffer();
           const contentType = response.headers.get("content-type")?.trim() || void 0;
-          return { bytes: new Uint8Array(buffer), contentType };
+          return { bytes: new Uint8Array(buffer), contentType, url };
         }
         if (response.status === 404 || response.status === 410) {
           lastError = VFSError.enoent(virtualPath || url);
@@ -14571,10 +14577,14 @@ WARNING: This link could potentially be dangerous`)) {
     ".",
     "..",
     "facets",
+    "files",
+    "meta",
     "generated",
     "uploaded",
     "favorites",
-    "collections"
+    "collections",
+    "folder.jpg",
+    "folder.gif"
   ]);
   var EXTENSION_MIME_MAP = {
     png: "image/png",
@@ -14620,8 +14630,46 @@ WARNING: This link could potentially be dangerous`)) {
     }
     return null;
   }
+  function dedupeUrls(urls) {
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const raw of urls) {
+      const trimmed = typeof raw === "string" ? raw.trim() : "";
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+    return out;
+  }
+  function buildCollisionSafeImageFileName(dirName, ext, used) {
+    const extSuffix = `.${ext.toLowerCase()}`;
+    let candidate;
+    const dupMatch = dirName.match(/^(.*?)(__[0-9]+)$/);
+    if (dirName.toLowerCase().endsWith(extSuffix)) {
+      candidate = dirName;
+    } else if (dupMatch && dupMatch[1].toLowerCase().endsWith(extSuffix)) {
+      const stem = dupMatch[1].slice(0, -extSuffix.length);
+      candidate = `${stem}${dupMatch[2]}${extSuffix}`;
+    } else {
+      const stem = dirName.endsWith(".") && !dirName.endsWith("..") ? dirName.slice(0, -1) : dirName;
+      candidate = `${stem || dirName}${extSuffix}`;
+    }
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      return candidate;
+    }
+    const baseStem = candidate.slice(0, -extSuffix.length);
+    let suffix = 2;
+    while (used.has(`${baseStem}__${suffix}${extSuffix}`)) {
+      suffix += 1;
+    }
+    const unique = `${baseStem}__${suffix}${extSuffix}`;
+    used.add(unique);
+    return unique;
+  }
   function buildImageDirMap(items) {
-    const used = /* @__PURE__ */ new Set();
+    const usedDirs = /* @__PURE__ */ new Set();
+    const usedFiles = /* @__PURE__ */ new Set();
     const result = [];
     for (const item of items) {
       let base = sanitizeSegment(item.title, item.id);
@@ -14629,15 +14677,17 @@ WARNING: This link could potentially be dangerous`)) {
         base = `${base}_item`;
       }
       let candidate = base;
-      if (used.has(candidate)) {
+      if (usedDirs.has(candidate)) {
         let suffix = 2;
-        while (used.has(`${base}__${suffix}`)) {
+        while (usedDirs.has(`${base}__${suffix}`)) {
           suffix += 1;
         }
         candidate = `${base}__${suffix}`;
       }
-      used.add(candidate);
-      result.push({ dirName: candidate, item });
+      usedDirs.add(candidate);
+      const { extension } = inferImageMimeType(item.extension, item.url);
+      const fileName = buildCollisionSafeImageFileName(candidate, extension, usedFiles);
+      result.push({ dirName: candidate, fileName, item });
     }
     return result;
   }
@@ -14687,7 +14737,7 @@ WARNING: This link could potentially be dangerous`)) {
       this.imageLibraryLimit = Math.max(1, options.imageLibraryLimit);
       this.getWebOrigin = options.getWebOrigin;
       this.cache = new InodeCache({
-        maxEntries: 512,
+        maxEntries: Math.max(64, options.cacheMaxEntries ?? 2048),
         ttlMs: options.cacheTtlMs,
         now: options.now
       });
@@ -14792,7 +14842,8 @@ WARNING: This link could potentially be dangerous`)) {
       }
       this.recentUploads.unshift(item);
       this.cache.clear();
-      this.cache.set(`blob:${item.id}`, bytes);
+      this.cache.set(`url-blob:${item.url}`, bytes);
+      this.cache.set(`url-size:${item.url}`, bytes.byteLength);
       return item;
     }
     async listLibrary(ownerId, signal) {
@@ -14821,6 +14872,7 @@ WARNING: This link could potentially be dangerous`)) {
         ];
         return {
           items: merged,
+          dirMap: buildImageDirMap(merged),
           endCursor: collected.endCursor,
           hasNextPage: collected.hasNextPage,
           limit: this.imageLibraryLimit
@@ -14833,20 +14885,146 @@ WARNING: This link could potentially be dangerous`)) {
         return facets ?? null;
       });
     }
-    async loadImageBytes(item, virtualPath, signal) {
-      return this.cache.getOrLoad(`blob:${item.id}`, async () => {
-        const urls = [item.url, ...item.fallbackUrls ?? [], item.thumbnailUrl].filter(Boolean);
-        const result = await fetchBinaryAsset(this.http, urls, signal, virtualPath);
+    async loadUrlBytes(urls, cacheKey, virtualPath, signal) {
+      const candidates = dedupeUrls(urls);
+      const primaryHit = candidates[0] ? this.cache.get(`url-blob:${candidates[0]}`) : void 0;
+      if (primaryHit) return primaryHit;
+      const inflightKey = candidates[0] ? `url-blob:${candidates[0]}` : `blob:${cacheKey}`;
+      return this.cache.getOrLoad(inflightKey, async () => {
+        const result = await fetchBinaryAsset(this.http, candidates, signal, virtualPath);
+        const winnerUrl = result.url || candidates[0];
+        if (winnerUrl) {
+          this.cache.set(`url-blob:${winnerUrl}`, result.bytes);
+          this.cache.set(`url-size:${winnerUrl}`, result.bytes.byteLength);
+        }
         return result.bytes;
       });
     }
+    /**
+     * Resolves an arbitrary image URL list's byte length without forcing a full body download when
+     * known up front or when the CDN returns `Content-Length` on a fast `HEAD` probe.
+     */
+    async getUrlByteLength(urls, cacheKey, virtualPath, signal, options = {}) {
+      const headOnly = options.headOnly ?? true;
+      const candidates = dedupeUrls(urls);
+      if (candidates[0]) {
+        const cachedBlob = this.cache.get(`url-blob:${candidates[0]}`);
+        if (cachedBlob) return cachedBlob.byteLength;
+        const cachedSize = this.cache.get(`url-size:${candidates[0]}`);
+        if (typeof cachedSize === "number" && cachedSize > 0) return cachedSize;
+      }
+      if (typeof options.knownBytes === "number" && options.knownBytes > 0) {
+        if (candidates[0]) {
+          this.cache.set(`url-size:${candidates[0]}`, options.knownBytes);
+        }
+        return options.knownBytes;
+      }
+      if (candidates.length === 0) return 0;
+      const inflightKey = `url-size:${candidates[0]}`;
+      return this.cache.getOrLoad(inflightKey, async () => {
+        for (const url of candidates) {
+          try {
+            const res = await this.http.fetch(url, { method: "HEAD", signal });
+            if (res.ok) {
+              const lenRaw = res.headers.get("content-length");
+              const len = lenRaw ? Number.parseInt(lenRaw, 10) : NaN;
+              if (Number.isFinite(len) && len > 0) {
+                this.cache.set(`url-size:${url}`, len);
+                return len;
+              }
+            }
+          } catch (err) {
+            if (signal?.aborted || err instanceof Error && err.name === "AbortError") {
+              throw err;
+            }
+          }
+        }
+        if (headOnly) {
+          return 0;
+        }
+        try {
+          const bytes = await this.loadUrlBytes(candidates, cacheKey, virtualPath, signal);
+          return bytes.byteLength;
+        } catch (err) {
+          if (signal?.aborted || err instanceof Error && err.name === "AbortError") {
+            throw err;
+          }
+          return 0;
+        }
+      });
+    }
+    getThumbnailCacheKey(item) {
+      if (!item.thumbnailUrl || item.thumbnailUrl === item.url) {
+        return item.id;
+      }
+      return `thumb:${item.id}`;
+    }
+    async loadImageBytes(item, virtualPath, signal) {
+      return this.loadUrlBytes(
+        [item.url, ...item.fallbackUrls ?? [], item.thumbnailUrl],
+        item.id,
+        virtualPath,
+        signal
+      );
+    }
+    async loadThumbnailBytes(item, virtualPath, signal) {
+      return this.loadUrlBytes(
+        [item.thumbnailUrl, item.url, ...item.fallbackUrls ?? []],
+        this.getThumbnailCacheKey(item),
+        virtualPath,
+        signal
+      );
+    }
+    /**
+     * Resolves an image's byte length without forcing a full body download when `item.bytes`
+     * is populated or the CDN returns `Content-Length` on a fast `HEAD` probe.
+     */
+    async getImageByteLength(item, virtualPath, signal, options = {}) {
+      return this.getUrlByteLength(
+        [item.url, ...item.fallbackUrls ?? [], item.thumbnailUrl],
+        item.id,
+        virtualPath,
+        signal,
+        { knownBytes: item.bytes, headOnly: options.headOnly }
+      );
+    }
+    async getThumbnailByteLength(item, virtualPath, signal, options = {}) {
+      const thumbKey = this.getThumbnailCacheKey(item);
+      return this.getUrlByteLength(
+        [item.thumbnailUrl, item.url, ...item.fallbackUrls ?? []],
+        thumbKey,
+        virtualPath,
+        signal,
+        {
+          knownBytes: thumbKey === item.id ? item.bytes : void 0,
+          headOnly: options.headOnly
+        }
+      );
+    }
+    async prefetchByteLengths(entries, fullPathPrefix, signal, concurrency = 16) {
+      const results = new Array(entries.length).fill(0);
+      let idx = 0;
+      const workerCount = Math.max(1, Math.min(concurrency, entries.length));
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (idx < entries.length) {
+            const cur = idx++;
+            const entry = entries[cur];
+            results[cur] = await this.getImageByteLength(
+              entry.item,
+              `${fullPathPrefix.replace(/\/+$/, "")}/${entry.fileName}`,
+              signal,
+              { headOnly: true }
+            );
+          }
+        })
+      );
+      return results;
+    }
     async resolveItemBySegment(ownerId, segment, signal) {
       const snapshot = await this.listLibrary(ownerId, signal);
-      const dirMap = buildImageDirMap(snapshot.items);
-      const direct = dirMap.find((entry) => entry.dirName === segment);
-      if (direct) return direct;
-      const byId = dirMap.find((entry) => entry.item.id === segment);
-      return byId;
+      const dirMap = snapshot.dirMap ?? buildImageDirMap(snapshot.items);
+      return dirMap.find((entry) => entry.dirName === segment) ?? dirMap.find((entry) => entry.fileName === segment) ?? dirMap.find((entry) => entry.item.id === segment);
     }
     async updateImageMetadata(ownerId, item, patch, signal) {
       const hasTitleOrFav = patch.title !== void 0 || patch.favorite !== void 0;
@@ -14910,9 +15088,78 @@ WARNING: This link could potentially be dangerous`)) {
       await this.sdk.deleteImageLibraryCollection(ownerId, name, void 0, signal);
       this.invalidateAll();
     }
-    async resolveNode(ownerId, ownerUsername, subSegments, fullPath, followFinalSymlink, signal) {
+    async resolveViewSubtree(ownerId, ownerUsername, entriesInView, viewSubSegments, rootPrefix, fullPath, followFinalSymlink, unbounded, signal, skipDirEntrySizes = false) {
+      if (viewSubSegments.length === 0) {
+        return {
+          kind: "dir",
+          modeTag: "d:dir",
+          unbounded,
+          owner: ownerUsername,
+          metadata: { folderCover: false },
+          entries: [
+            { name: "files", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } },
+            { name: "meta", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } }
+          ]
+        };
+      }
+      const bucketKind = viewSubSegments[0];
+      if (bucketKind !== "files" && bucketKind !== "meta") {
+        throw VFSError.enoent(fullPath);
+      }
+      if (viewSubSegments.length === 1) {
+        if (bucketKind === "files" && !skipDirEntrySizes && entriesInView.length > 0) {
+          await this.prefetchByteLengths(entriesInView, fullPath, signal);
+        }
+        return {
+          kind: "dir",
+          modeTag: "d:dir",
+          unbounded,
+          owner: ownerUsername,
+          metadata: { folderCover: false },
+          entries: entriesInView.map((entry) => {
+            const item = entry.item;
+            const name = bucketKind === "files" ? entry.fileName : entry.dirName;
+            return {
+              name,
+              type: "symlink",
+              target: `${rootPrefix}${bucketKind}/${name}`,
+              mtime: parseDate(item.createdAt),
+              modeTag: "link",
+              owner: ownerUsername,
+              entityId: item.id
+            };
+          })
+        };
+      }
+      const itemSeg = viewSubSegments[1];
+      const match = bucketKind === "files" ? entriesInView.find((entry) => entry.fileName === itemSeg) ?? entriesInView.find((entry) => entry.dirName === itemSeg || entry.item.id === itemSeg) : entriesInView.find((entry) => entry.dirName === itemSeg) ?? entriesInView.find((entry) => entry.item.id === itemSeg);
+      if (!match) {
+        throw VFSError.enoent(fullPath);
+      }
+      const canonicalSeg = bucketKind === "files" ? match.fileName : match.dirName;
+      if (viewSubSegments.length === 2 && !followFinalSymlink) {
+        return {
+          kind: "symlink",
+          target: `${rootPrefix}${bucketKind}/${canonicalSeg}`,
+          mtime: parseDate(match.item.createdAt),
+          modeTag: "link",
+          owner: ownerUsername,
+          entityId: match.item.id
+        };
+      }
+      return this.resolveNode(
+        ownerId,
+        ownerUsername,
+        [bucketKind, canonicalSeg, ...viewSubSegments.slice(2)],
+        fullPath,
+        followFinalSymlink,
+        signal,
+        skipDirEntrySizes
+      );
+    }
+    async resolveNode(ownerId, ownerUsername, subSegments, fullPath, followFinalSymlink, signal, skipDirEntrySizes = false) {
       const snapshot = await this.listLibrary(ownerId, signal);
-      const dirMap = buildImageDirMap(snapshot.items);
+      const dirMap = snapshot.dirMap ?? buildImageDirMap(snapshot.items);
       const webOrigin = this.getWebOrigin?.();
       const makeFacetsJson = async () => {
         const facets = await this.getFacets(ownerId, signal);
@@ -14925,29 +15172,20 @@ WARNING: This link could potentially be dangerous`)) {
       };
       if (subSegments.length === 0) {
         const entries = [
-          { name: "collections", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername },
+          { name: "collections", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } },
           { name: "facets", type: "file", size: 0, modeTag: "j:ro", owner: ownerUsername },
-          { name: "favorites", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername },
-          { name: "generated", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername },
-          { name: "uploaded", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername },
-          ...dirMap.map(({ dirName, item: item2 }) => {
-            const jsonText2 = toJsonText(projectImageJson(item2, webOrigin));
-            return {
-              name: dirName,
-              type: "directory",
-              size: byteLength(jsonText2),
-              mtime: parseDate(item2.createdAt),
-              modeTag: "j:rw",
-              owner: ownerUsername,
-              entityId: item2.id
-            };
-          })
+          { name: "favorites", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } },
+          { name: "files", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } },
+          { name: "generated", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } },
+          { name: "meta", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } },
+          { name: "uploaded", type: "directory", size: 0, modeTag: "d:dir", owner: ownerUsername, metadata: { folderCover: false } }
         ];
         return {
           kind: "dir",
           modeTag: "d:dir",
           unbounded: snapshot.hasNextPage,
           owner: ownerUsername,
+          metadata: { folderCover: false },
           entries
         };
       }
@@ -14961,48 +15199,22 @@ WARNING: This link could potentially be dangerous`)) {
         };
       }
       if (head === "generated" || head === "uploaded" || head === "favorites") {
-        const filtered = dirMap.filter(({ item: item2 }) => {
-          if (head === "generated") return item2.source === "GENERATED";
-          if (head === "uploaded") return item2.source === "UPLOADED";
-          return Boolean(item2.favorite);
+        const filtered = dirMap.filter(({ item }) => {
+          if (head === "generated") return item.source === "GENERATED";
+          if (head === "uploaded") return item.source === "UPLOADED";
+          return Boolean(item.favorite);
         });
-        if (subSegments.length === 1) {
-          return {
-            kind: "dir",
-            modeTag: "d:dir",
-            owner: ownerUsername,
-            entries: filtered.map(({ dirName, item: item2 }) => ({
-              name: dirName,
-              type: "symlink",
-              target: `../${dirName}`,
-              mtime: parseDate(item2.createdAt),
-              modeTag: "link",
-              owner: ownerUsername,
-              entityId: item2.id
-            }))
-          };
-        }
-        const match2 = filtered.find((entry) => entry.dirName === subSegments[1]);
-        if (!match2) {
-          throw VFSError.enoent(fullPath);
-        }
-        if (subSegments.length === 2 && !followFinalSymlink) {
-          return {
-            kind: "symlink",
-            target: `../${match2.dirName}`,
-            mtime: parseDate(match2.item.createdAt),
-            modeTag: "link",
-            owner: ownerUsername,
-            entityId: match2.item.id
-          };
-        }
-        return this.resolveNode(
+        return this.resolveViewSubtree(
           ownerId,
           ownerUsername,
-          [match2.dirName, ...subSegments.slice(2)],
+          filtered,
+          subSegments.slice(1),
+          "../../",
           fullPath,
           followFinalSymlink,
-          signal
+          snapshot.hasNextPage,
+          signal,
+          skipDirEntrySizes
         );
       }
       if (head === "collections") {
@@ -15030,114 +15242,197 @@ WARNING: This link could potentially be dangerous`)) {
         if (!bucket) {
           throw VFSError.enoent(fullPath);
         }
-        if (subSegments.length === 2) {
+        return this.resolveViewSubtree(
+          ownerId,
+          ownerUsername,
+          bucket,
+          subSegments.slice(2),
+          "../../../",
+          fullPath,
+          followFinalSymlink,
+          false,
+          signal,
+          skipDirEntrySizes
+        );
+      }
+      if (head === "files") {
+        if (subSegments.length === 1) {
+          const sizes = skipDirEntrySizes ? dirMap.map(() => 0) : await this.prefetchByteLengths(dirMap, fullPath, signal);
           return {
             kind: "dir",
             modeTag: "d:dir",
+            unbounded: snapshot.hasNextPage,
             owner: ownerUsername,
-            entries: bucket.map(({ dirName, item: item2 }) => ({
-              name: dirName,
-              type: "symlink",
-              target: `../../${dirName}`,
-              mtime: parseDate(item2.createdAt),
-              modeTag: "link",
-              owner: ownerUsername,
-              entityId: item2.id
-            }))
+            entries: dirMap.map(({ fileName, item }, idx) => {
+              const { extension, mimeType } = inferImageMimeType(item.extension, item.url);
+              return {
+                name: fileName,
+                type: "file",
+                size: sizes[idx] ?? 0,
+                mtime: parseDate(item.createdAt),
+                modeTag: "f:ro",
+                owner: ownerUsername,
+                entityId: item.id,
+                metadata: { extension, mimeType, binary: true }
+              };
+            })
           };
         }
-        const match2 = bucket.find((entry) => entry.dirName === subSegments[2]);
-        if (!match2) {
+        if (subSegments.length === 2) {
+          const seg = subSegments[1];
+          const match = dirMap.find((entry) => entry.fileName === seg) ?? dirMap.find((entry) => entry.dirName === seg || entry.item.id === seg);
+          if (!match) {
+            throw VFSError.enoent(fullPath);
+          }
+          const item = match.item;
+          const { extension, mimeType } = inferImageMimeType(item.extension, item.url);
+          const fileSize = await this.getImageByteLength(item, fullPath, signal);
+          return {
+            kind: "file",
+            content: "",
+            size: fileSize,
+            loadBinary: () => this.loadImageBytes(item, fullPath, signal),
+            mtime: parseDate(item.createdAt),
+            modeTag: "f:ro",
+            owner: ownerUsername,
+            entityId: item.id,
+            metadata: { extension, mimeType, binary: true }
+          };
+        }
+        throw VFSError.enotdir(fullPath);
+      }
+      if (head === "meta") {
+        if (subSegments.length === 1) {
+          const entries = dirMap.map(({ dirName, item: item2 }) => {
+            const jsonText2 = toJsonText(projectImageJson(item2, webOrigin));
+            return {
+              name: dirName,
+              type: "directory",
+              size: byteLength(jsonText2),
+              mtime: parseDate(item2.createdAt),
+              modeTag: "j:rw",
+              owner: ownerUsername,
+              entityId: item2.id,
+              metadata: {
+                folderCover: Boolean(item2.thumbnailUrl || item2.url)
+              }
+            };
+          });
+          return {
+            kind: "dir",
+            modeTag: "d:dir",
+            unbounded: snapshot.hasNextPage,
+            owner: ownerUsername,
+            metadata: { folderCover: false },
+            entries
+          };
+        }
+        const itemSeg = subSegments[1];
+        const match = dirMap.find((entry) => entry.dirName === itemSeg) ?? dirMap.find((e) => e.item.id === itemSeg);
+        if (!match) {
           throw VFSError.enoent(fullPath);
         }
-        if (subSegments.length === 3 && !followFinalSymlink) {
+        const item = match.item;
+        const mtime = parseDate(item.createdAt);
+        const projected = projectImageJson(item, webOrigin);
+        const jsonText = toJsonText(projected);
+        const { extension, mimeType } = inferImageMimeType(item.extension, item.url);
+        const thumbMime = inferImageMimeType(item.extension, item.thumbnailUrl || item.url).mimeType;
+        if (subSegments.length === 2) {
+          const [fileSize, thumbSize] = skipDirEntrySizes ? [0, 0] : await Promise.all([
+            this.getImageByteLength(item, `${fullPath.replace(/\/+$/, "")}/file`, signal),
+            this.getThumbnailByteLength(item, `${fullPath.replace(/\/+$/, "")}/folder.jpg`, signal)
+          ]);
+          const scalarEntries = [
+            {
+              name: "file",
+              type: "file",
+              size: fileSize,
+              mtime,
+              modeTag: "f:ro",
+              owner: ownerUsername,
+              entityId: item.id,
+              metadata: { extension, mimeType, binary: true }
+            },
+            {
+              name: "folder.jpg",
+              type: "file",
+              size: thumbSize,
+              mtime,
+              modeTag: "f:ro",
+              owner: ownerUsername,
+              entityId: item.id,
+              metadata: { extension: "jpg", mimeType: thumbMime, binary: true }
+            },
+            ...Object.entries(projected).map(([key, val]) => {
+              const isObj = typeof val === "object" && val !== null;
+              const isWritable = MUTABLE_IMAGE_FIELDS.has(key);
+              const serialized = isObj ? toJsonText(val) : String(val ?? "");
+              return {
+                name: key,
+                type: "file",
+                size: byteLength(serialized),
+                mtime,
+                modeTag: isObj ? isWritable ? "j:rw" : "j:ro" : isWritable ? "f:rw" : "f:ro",
+                owner: ownerUsername
+              };
+            })
+          ];
           return {
-            kind: "symlink",
-            target: `../../${match2.dirName}`,
-            mtime: parseDate(match2.item.createdAt),
-            modeTag: "link",
+            kind: "dir",
+            modeTag: "j:rw",
+            jsonContent: jsonText,
+            mtime,
             owner: ownerUsername,
-            entityId: match2.item.id
+            entityId: item.id,
+            metadata: {
+              folderCover: Boolean(item.thumbnailUrl || item.url)
+            },
+            entries: scalarEntries
           };
         }
-        return this.resolveNode(
-          ownerId,
-          ownerUsername,
-          [match2.dirName, ...subSegments.slice(3)],
-          fullPath,
-          followFinalSymlink,
-          signal
-        );
-      }
-      const match = dirMap.find((entry) => entry.dirName === head) ?? dirMap.find((e) => e.item.id === head);
-      if (!match) {
-        throw VFSError.enoent(fullPath);
-      }
-      const item = match.item;
-      const mtime = parseDate(item.createdAt);
-      const projected = projectImageJson(item, webOrigin);
-      const jsonText = toJsonText(projected);
-      const { extension, mimeType } = inferImageMimeType(item.extension, item.url);
-      if (subSegments.length === 1) {
-        const scalarEntries = [
-          {
-            name: "file",
-            type: "file",
-            size: item.bytes ?? 0,
+        const child = subSegments[2];
+        if (child === "file" && subSegments.length === 3) {
+          const fileSize = await this.getImageByteLength(item, fullPath, signal);
+          return {
+            kind: "file",
+            content: "",
+            size: fileSize,
+            loadBinary: () => this.loadImageBytes(item, fullPath, signal),
             mtime,
             modeTag: "f:ro",
             owner: ownerUsername,
             entityId: item.id,
             metadata: { extension, mimeType, binary: true }
-          },
-          ...Object.entries(projected).map(([key, val]) => {
-            const isObj = typeof val === "object" && val !== null;
-            const isWritable = MUTABLE_IMAGE_FIELDS.has(key);
-            const serialized = isObj ? toJsonText(val) : String(val ?? "");
-            return {
-              name: key,
-              type: "file",
-              size: byteLength(serialized),
-              mtime,
-              modeTag: isObj ? isWritable ? "j:rw" : "j:ro" : isWritable ? "f:rw" : "f:ro",
-              owner: ownerUsername
-            };
-          })
-        ];
-        return {
-          kind: "dir",
-          modeTag: "j:rw",
-          jsonContent: jsonText,
-          mtime,
-          owner: ownerUsername,
-          entityId: item.id,
-          entries: scalarEntries
-        };
-      }
-      const child = subSegments[1];
-      if (child === "file" && subSegments.length === 2) {
-        return {
-          kind: "file",
-          content: "",
-          loadBinary: () => this.loadImageBytes(item, fullPath, signal),
-          mtime,
-          modeTag: "f:ro",
-          owner: ownerUsername,
-          entityId: item.id,
-          metadata: { extension, mimeType, binary: true }
-        };
-      }
-      if (subSegments.length === 2 && child in projected) {
-        const val = projected[child];
-        const isObj = typeof val === "object" && val !== null;
-        const isWritable = MUTABLE_IMAGE_FIELDS.has(child);
-        return {
-          kind: "file",
-          content: isObj ? toJsonText(val) : String(val ?? ""),
-          mtime,
-          modeTag: isObj ? isWritable ? "j:rw" : "j:ro" : isWritable ? "f:rw" : "f:ro",
-          owner: ownerUsername
-        };
+          };
+        }
+        if (child === "folder.jpg" && subSegments.length === 3) {
+          const thumbSize = await this.getThumbnailByteLength(item, fullPath, signal);
+          return {
+            kind: "file",
+            content: "",
+            size: thumbSize,
+            loadBinary: () => this.loadThumbnailBytes(item, fullPath, signal),
+            mtime,
+            modeTag: "f:ro",
+            owner: ownerUsername,
+            entityId: item.id,
+            metadata: { extension: "jpg", mimeType: thumbMime, binary: true }
+          };
+        }
+        if (subSegments.length === 3 && child in projected) {
+          const val = projected[child];
+          const isObj = typeof val === "object" && val !== null;
+          const isWritable = MUTABLE_IMAGE_FIELDS.has(child);
+          return {
+            kind: "file",
+            content: isObj ? toJsonText(val) : String(val ?? ""),
+            mtime,
+            modeTag: isObj ? isWritable ? "j:rw" : "j:ro" : isWritable ? "f:rw" : "f:ro",
+            owner: ownerUsername
+          };
+        }
+        throw VFSError.enoent(fullPath);
       }
       throw VFSError.enoent(fullPath);
     }
@@ -15460,6 +15755,7 @@ WARNING: This link could potentially be dangerous`)) {
     getActiveAdventureShortIdFn;
     onMutation;
     allowPublishOpt;
+    contentRatingFiltersOpt;
     envGetter;
     cacheTtlMs;
     searchLimit;
@@ -15524,10 +15820,19 @@ WARNING: This link could potentially be dangerous`)) {
         sdk: this.sdk,
         http: this.httpTransport,
         cacheTtlMs: this.cacheTtlMs,
+        cacheMaxEntries: options.cacheMaxEntries,
         imageLibraryLimit: this.imageLibraryLimit,
         getWebOrigin: this.getWebOriginFn,
         now: this.now
       });
+      for (const raw of options.extraCreators ?? []) {
+        const trimmed = raw.trim();
+        if (trimmed) this.visitedCreators.add(trimmed);
+      }
+      const explicitRatings = (options.contentRatingFilters ?? []).map((s) => s.trim()).filter(Boolean);
+      if (explicitRatings.length > 0) {
+        this.contentRatingFiltersOpt = Array.from(new Set(explicitRatings));
+      }
     }
     bindEnv(getEnv) {
       this.envGetter = getEnv;
@@ -15756,6 +16061,16 @@ WARNING: This link could potentially be dangerous`)) {
       const hit = this.getCached(this.userCache);
       if (hit !== void 0) return hit;
       const user = await this.sdk.getCurrentUser(signal);
+      if (user) {
+        for (const name of user.followingUsernames ?? []) {
+          const trimmed = name?.trim();
+          if (trimmed) this.visitedCreators.add(trimmed);
+        }
+        for (const follower of user.followers ?? []) {
+          const trimmed = follower?.title?.trim();
+          if (trimmed) this.visitedCreators.add(trimmed);
+        }
+      }
       this.userCache = this.makeTimed(user ?? null);
       return user ?? null;
     }
@@ -15856,10 +16171,44 @@ WARNING: This link could potentially be dangerous`)) {
       }
       return items;
     }
+    async resolveContentRatingFilters(signal) {
+      if (this.contentRatingFiltersOpt && this.contentRatingFiltersOpt.length > 0) {
+        return this.contentRatingFiltersOpt;
+      }
+      const envRaw = this.envGetter?.("SNX_AID_CONTENT_RATINGS") ?? this.envGetter?.("AID_CONTENT_RATINGS");
+      if (envRaw && envRaw.trim()) {
+        const parsed = envRaw.split(/[,;]+/).map((s) => s.trim()).filter(Boolean);
+        if (parsed.length > 0) {
+          return Array.from(new Set(parsed));
+        }
+      }
+      const user = await this.getUser(signal).catch(() => null);
+      const settings = user?.settings;
+      if (!settings || typeof settings !== "object") {
+        return void 0;
+      }
+      const rawFilters = Array.isArray(settings.contentRatingFilters) ? settings.contentRatingFilters.map((v) => String(v).trim()).filter(Boolean) : [];
+      const safeMode = typeof settings.safeModeSetting === "string" ? settings.safeModeSetting.toLowerCase() : "";
+      const pref = typeof settings.contentRatingPreference === "string" ? settings.contentRatingPreference.toLowerCase() : "";
+      const safeSearch = settings.safeSearch;
+      if (rawFilters.length === 0 && safeMode !== "mature" && safeSearch !== false && pref !== "unrated") {
+        return void 0;
+      }
+      const out = /* @__PURE__ */ new Set(["Everyone", "Teen"]);
+      for (const r of rawFilters) out.add(r);
+      if (safeMode === "mature" || safeSearch === false || pref === "unrated") {
+        out.add("Mature");
+      }
+      if (safeSearch === false || pref === "unrated") {
+        out.add("Unrated");
+      }
+      return Array.from(out);
+    }
     async listCreatorCatalog(username, contentType, signal) {
       const cacheKey = `${username.toLowerCase()}:${contentType}`;
       const hit = this.getCached(this.creatorCatalogCache.get(cacheKey));
       if (hit !== void 0) return hit;
+      const contentRatingFilters = await this.resolveContentRatingFilters(signal);
       const searchRes = await this.sdk.searchContent(
         {
           username,
@@ -15867,7 +16216,8 @@ WARNING: This link could potentially be dangerous`)) {
           published: true,
           contentType,
           limit: this.searchLimit,
-          offset: 0
+          offset: 0,
+          ...contentRatingFilters ? { contentRatingFilters } : {}
         },
         signal
       );
@@ -15880,12 +16230,14 @@ WARNING: This link could potentially be dangerous`)) {
     async listSearchLane(cacheKey, input, signal) {
       const hit = this.getCached(this.searchLaneCache.get(cacheKey));
       if (hit !== void 0) return hit;
+      const contentRatingFilters = await this.resolveContentRatingFilters(signal);
       const searchRes = await this.sdk.searchContent(
         {
           contentType: "scenario",
           published: true,
           limit: this.searchLimit,
           offset: 0,
+          ...contentRatingFilters ? { contentRatingFilters } : {},
           ...input
         },
         signal
@@ -16034,7 +16386,8 @@ WARNING: This link could potentially be dangerous`)) {
             saves: item.saveCount ?? void 0,
             comments: item.commentCount ?? void 0,
             deletedAt: item.deletedAt ?? void 0,
-            tags: item.tags && item.tags.length > 0 ? item.tags : void 0
+            tags: item.tags && item.tags.length > 0 ? item.tags : void 0,
+            ...item.image !== void 0 ? { folderCover: Boolean(item.image?.trim()) } : {}
           },
           entityId: item.shortId
         };
@@ -16065,7 +16418,8 @@ WARNING: This link could potentially be dangerous`)) {
           saves: item?.saveCount ?? void 0,
           comments: item?.commentCount ?? void 0,
           deletedAt: item?.deletedAt ?? void 0,
-          tags: item?.tags && item.tags.length > 0 ? item.tags : void 0
+          tags: item?.tags && item.tags.length > 0 ? item.tags : void 0,
+          ...item?.image !== void 0 ? { folderCover: Boolean(item.image?.trim()) } : {}
         }
       };
     }
@@ -16263,7 +16617,75 @@ WARNING: This link could potentially be dangerous`)) {
       }
       throw VFSError.enoent(fullPath);
     }
-    async resolveAdventureSubtreeByShortId(shortId, subSegments, fullPath, readOnly, catalogItem, signal, fallbackOwner) {
+    buildCoverCacheKey(rawImageUrl) {
+      const resolvedUrl = resolveImageOriginUrl(rawImageUrl.trim(), this.getWebOriginFn?.());
+      const mimeType = inferImageMimeType(void 0, resolvedUrl).mimeType;
+      return {
+        resolvedUrl,
+        cacheKey: `cover:${resolvedUrl}`,
+        mimeType
+      };
+    }
+    async buildFolderCoverEntry(rawImageUrl, fullPath, owner, mtime, skipDirEntrySizes, signal) {
+      const { resolvedUrl, cacheKey, mimeType } = this.buildCoverCacheKey(rawImageUrl);
+      const size = skipDirEntrySizes ? 0 : await this.imageService.getUrlByteLength(
+        [resolvedUrl],
+        cacheKey,
+        `${fullPath.replace(/\/+$/, "")}/folder.jpg`,
+        signal,
+        { headOnly: true }
+      );
+      return {
+        name: "folder.jpg",
+        type: "file",
+        size,
+        mtime,
+        modeTag: "f:ro",
+        owner,
+        metadata: { extension: "jpg", mimeType, binary: true }
+      };
+    }
+    async buildFolderCoverNode(rawImageUrl, fullPath, owner, mtime, signal) {
+      const { resolvedUrl, cacheKey, mimeType } = this.buildCoverCacheKey(rawImageUrl);
+      const size = await this.imageService.getUrlByteLength([resolvedUrl], cacheKey, fullPath, signal);
+      return {
+        kind: "file",
+        content: "",
+        size,
+        loadBinary: () => this.imageService.loadUrlBytes([resolvedUrl], cacheKey, fullPath, signal),
+        mtime,
+        modeTag: "f:ro",
+        owner,
+        metadata: { extension: "jpg", mimeType, binary: true }
+      };
+    }
+    async resolveAdventureSubtreeByShortId(shortId, subSegments, fullPath, readOnly, catalogItem, signal, fallbackOwner, skipDirEntrySizes = false, shallowContainerDir = false) {
+      if (subSegments.length === 0 && shallowContainerDir && catalogItem) {
+        const owner2 = catalogItem.user?.username ?? fallbackOwner;
+        return {
+          kind: "dir",
+          mtime: parseDate2(catalogItem.deletedAt ?? catalogItem.editedAt ?? catalogItem.createdAt),
+          entityId: catalogItem.shortId,
+          ...this.buildContainerNodeMeta(
+            catalogItem,
+            catalogItem.shortId,
+            false,
+            catalogItem.published,
+            catalogItem.unlisted,
+            owner2
+          ),
+          entries: []
+        };
+      }
+      if (subSegments.length === 1 && subSegments[0] === "folder.jpg" && catalogItem && "image" in catalogItem) {
+        const catCover = (catalogItem.image ?? "").trim();
+        if (!catCover) {
+          throw VFSError.enoent(fullPath);
+        }
+        const catOwner = catalogItem.user?.username ?? fallbackOwner;
+        const catMtime = parseDate2(catalogItem.editedAt ?? catalogItem.updatedAt ?? catalogItem.createdAt);
+        return this.buildFolderCoverNode(catCover, fullPath, catOwner, catMtime, signal);
+      }
       const adv = await this.getAdventure(shortId, signal);
       if (!adv) {
         throw VFSError.enoent(fullPath);
@@ -16291,7 +16713,8 @@ WARNING: This link could potentially be dangerous`)) {
       metaProps.metadata = {
         ...metaProps.metadata,
         canonicalPath: advCanonicalPath,
-        originId: adv.scenario?.shortId ?? void 0
+        originId: adv.scenario?.shortId ?? void 0,
+        folderCover: Boolean(adv.image?.trim())
       };
       const instructionsText = extractInstructionsText(adv.state?.instructions, adv.instructions);
       const scalarFiles = {
@@ -16333,27 +16756,34 @@ WARNING: This link could potentially be dangerous`)) {
           deletedAt: adv.deletedAt ?? null,
           tags: adv.tags ?? []
         });
+        const coverUrl = (adv.image ?? "").trim();
+        const entries = [
+          ...Object.entries(scalarFiles).map(([name, text]) => ({
+            name,
+            type: "file",
+            size: byteLength2(text),
+            mtime,
+            modeTag: scalarMode,
+            owner
+          })),
+          { name: "act", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
+          { name: "gameState", type: "file", size: byteLength2(gameStateText), mtime, modeTag: jsonMode, owner },
+          { name: "storyCards", type: "directory", size: 0, mtime, modeTag: jsonMode, owner },
+          { name: "scripts", type: "file", size: 0, mtime, modeTag: jsonMode, owner },
+          { name: "actionWindow", type: "file", size: byteLength2(actionWindowText), mtime, modeTag: "j:ro", owner }
+        ];
+        if (coverUrl) {
+          entries.push(
+            await this.buildFolderCoverEntry(coverUrl, fullPath, owner, mtime, skipDirEntrySizes, signal)
+          );
+        }
         return {
           kind: "dir",
           mtime,
           entityId: adv.shortId,
           jsonContent: adventureJson,
           ...metaProps,
-          entries: [
-            ...Object.entries(scalarFiles).map(([name, text]) => ({
-              name,
-              type: "file",
-              size: byteLength2(text),
-              mtime,
-              modeTag: scalarMode,
-              owner
-            })),
-            { name: "act", type: "directory", size: 0, mtime, modeTag: "d:dir", owner },
-            { name: "gameState", type: "file", size: byteLength2(gameStateText), mtime, modeTag: jsonMode, owner },
-            { name: "storyCards", type: "directory", size: 0, mtime, modeTag: jsonMode, owner },
-            { name: "scripts", type: "file", size: 0, mtime, modeTag: jsonMode, owner },
-            { name: "actionWindow", type: "file", size: byteLength2(actionWindowText), mtime, modeTag: "j:ro", owner }
-          ]
+          entries
         };
       }
       const section = subSegments[0];
@@ -16455,6 +16885,13 @@ WARNING: This link could potentially be dangerous`)) {
         }
         throw VFSError.enotdir(fullPath);
       }
+      if (section === "folder.jpg" && subSegments.length === 1) {
+        const coverUrl = (adv.image ?? "").trim();
+        if (!coverUrl) {
+          throw VFSError.enoent(fullPath);
+        }
+        return this.buildFolderCoverNode(coverUrl, fullPath, owner, mtime, signal);
+      }
       if (section === "gameState" && subSegments.length === 1) {
         return { kind: "file", content: gameStateText, mtime, modeTag: jsonMode, owner };
       }
@@ -16473,7 +16910,33 @@ WARNING: This link could potentially be dangerous`)) {
       }
       throw VFSError.enoent(fullPath);
     }
-    async resolveScenarioSubtreeByShortId(shortId, subSegments, fullPath, readOnly, viewPublished, catalogItem, signal, fallbackOwner) {
+    async resolveScenarioSubtreeByShortId(shortId, subSegments, fullPath, readOnly, viewPublished, catalogItem, signal, fallbackOwner, skipDirEntrySizes = false, shallowContainerDir = false) {
+      if (subSegments.length === 0 && shallowContainerDir && !viewPublished && catalogItem) {
+        const owner2 = catalogItem.user?.username ?? fallbackOwner;
+        return {
+          kind: "dir",
+          mtime: parseDate2(catalogItem.deletedAt ?? catalogItem.updatedAt ?? catalogItem.editedAt ?? catalogItem.createdAt),
+          entityId: catalogItem.shortId,
+          ...this.buildContainerNodeMeta(
+            catalogItem,
+            catalogItem.shortId,
+            true,
+            catalogItem.published,
+            catalogItem.unlisted,
+            owner2
+          ),
+          entries: []
+        };
+      }
+      if (subSegments.length === 1 && subSegments[0] === "folder.jpg" && !viewPublished && catalogItem && "image" in catalogItem) {
+        const catCover = (catalogItem.image ?? "").trim();
+        if (!catCover) {
+          throw VFSError.enoent(fullPath);
+        }
+        const catOwner = catalogItem.user?.username ?? fallbackOwner;
+        const catMtime = parseDate2(catalogItem.updatedAt ?? catalogItem.editedAt ?? catalogItem.createdAt);
+        return this.buildFolderCoverNode(catCover, fullPath, catOwner, catMtime, signal);
+      }
       const scn = await this.getScenario(shortId, viewPublished, signal);
       if (!scn) {
         throw VFSError.enoent(fullPath);
@@ -16503,7 +16966,8 @@ WARNING: This link could potentially be dangerous`)) {
         ...metaProps.metadata,
         canonicalPath: scnCanonicalPath,
         isScript: scn.isScript ?? void 0,
-        hasUnpublishedChanges: scn.hasUnpublishedChanges ?? void 0
+        hasUnpublishedChanges: scn.hasUnpublishedChanges ?? void 0,
+        folderCover: Boolean(scn.image?.trim())
       };
       const instructionsText = extractInstructionsText(state.instructions);
       const scalarFiles = {
@@ -16583,6 +17047,12 @@ WARNING: This link could potentially be dangerous`)) {
           { name: "storyCards", type: "directory", size: 0, mtime, modeTag: jsonMode, owner },
           { name: "scripts", type: "directory", size: 0, mtime, modeTag: jsonMode, owner }
         ];
+        const coverUrl = (scn.image ?? "").trim();
+        if (coverUrl) {
+          dirEntries.push(
+            await this.buildFolderCoverEntry(coverUrl, fullPath, owner, mtime, skipDirEntrySizes, signal)
+          );
+        }
         if (!viewPublished) {
           dirEntries.push({
             name: "publish",
@@ -16633,8 +17103,16 @@ WARNING: This link could potentially be dangerous`)) {
           true,
           catalogItem,
           signal,
-          fallbackOwner
+          fallbackOwner,
+          skipDirEntrySizes
         );
+      }
+      if (section === "folder.jpg" && subSegments.length === 1) {
+        const coverUrl = (scn.image ?? "").trim();
+        if (!coverUrl) {
+          throw VFSError.enoent(fullPath);
+        }
+        return this.buildFolderCoverNode(coverUrl, fullPath, owner, mtime, signal);
       }
       if (section === "attachedScripts" && subSegments.length === 1) {
         const scripts = await this.getScenarioScripts(scn.shortId, signal).catch(() => []);
@@ -16727,7 +17205,7 @@ WARNING: This link could potentially be dangerous`)) {
       }
       throw VFSError.enoent(fullPath);
     }
-    async resolveNode(rawPath, followFinalSymlink, signal, depth = 0) {
+    async resolveNode(rawPath, followFinalSymlink, signal, depth = 0, skipDirEntrySizes = false, shallowContainerDir = false) {
       if (depth > 16) {
         throw VFSError.eloop(rawPath);
       }
@@ -16748,13 +17226,20 @@ WARNING: This link could potentially be dangerous`)) {
       if (rootSection === "home") {
         const currentUsername = await this.getCurrentUsername(signal);
         if (segments.length === 1) {
-          const names = /* @__PURE__ */ new Set([currentUsername, ...this.visitedCreators]);
+          const seenLower = /* @__PURE__ */ new Set([currentUsername.toLowerCase()]);
+          const names = [currentUsername];
+          for (const creator of this.visitedCreators) {
+            const lower = creator.toLowerCase();
+            if (seenLower.has(lower)) continue;
+            seenLower.add(lower);
+            names.push(creator);
+          }
           return {
             kind: "dir",
             modeTag: "d:dir",
             unbounded: true,
             owner: "root",
-            entries: Array.from(names).sort((a, b) => a.localeCompare(b)).map((name) => ({ name, type: "directory", size: 0, modeTag: "d:dir", owner: name }))
+            entries: names.sort((a, b) => a.localeCompare(b)).map((name) => ({ name, type: "directory", size: 0, modeTag: "d:dir", owner: name }))
           };
         }
         const targetUserSeg = segments[1];
@@ -16809,7 +17294,8 @@ WARNING: This link could potentially be dangerous`)) {
               segments.slice(3),
               norm,
               followFinalSymlink,
-              signal
+              signal,
+              skipDirEntrySizes
             );
           }
           if (area2 === "trash") {
@@ -16911,7 +17397,9 @@ WARNING: This link could potentially be dangerous`)) {
                 false,
                 catItem2,
                 signal,
-                currentUsername
+                currentUsername,
+                skipDirEntrySizes,
+                shallowContainerDir
               ) : await this.resolveAdventureSubtreeByShortId(
                 shortId2,
                 segments.slice(5),
@@ -16919,11 +17407,20 @@ WARNING: This link could potentially be dangerous`)) {
                 false,
                 catItem2,
                 signal,
-                currentUsername
+                currentUsername,
+                skipDirEntrySizes,
+                shallowContainerDir
               );
               if (resolvedSub2.kind === "symlink" && followFinalSymlink) {
                 const targetAbs = resolvedSub2.target.startsWith("/") ? normalizePath(resolvedSub2.target) : joinPath(dirname(norm), resolvedSub2.target);
-                return this.resolveNode(targetAbs, true, signal, depth + 1);
+                return this.resolveNode(
+                  targetAbs,
+                  true,
+                  signal,
+                  depth + 1,
+                  skipDirEntrySizes,
+                  shallowContainerDir
+                );
               }
               return resolvedSub2;
             }
@@ -16990,7 +17487,9 @@ WARNING: This link could potentially be dangerous`)) {
               false,
               catItem,
               signal,
-              currentUsername
+              currentUsername,
+              skipDirEntrySizes,
+              shallowContainerDir
             ) : await this.resolveAdventureSubtreeByShortId(
               shortId,
               segments.slice(4),
@@ -16998,11 +17497,20 @@ WARNING: This link could potentially be dangerous`)) {
               false,
               catItem,
               signal,
-              currentUsername
+              currentUsername,
+              skipDirEntrySizes,
+              shallowContainerDir
             );
             if (resolvedSub.kind === "symlink" && followFinalSymlink) {
               const targetAbs = resolvedSub.target.startsWith("/") ? normalizePath(resolvedSub.target) : joinPath(dirname(norm), resolvedSub.target);
-              return this.resolveNode(targetAbs, true, signal, depth + 1);
+              return this.resolveNode(
+                targetAbs,
+                true,
+                signal,
+                depth + 1,
+                skipDirEntrySizes,
+                shallowContainerDir
+              );
             }
             return resolvedSub;
           }
@@ -17067,7 +17575,8 @@ WARNING: This link could potentially be dangerous`)) {
             true,
             catItem,
             signal,
-            canonicalUser
+            canonicalUser,
+            skipDirEntrySizes
           ) : await this.resolveAdventureSubtreeByShortId(
             shortId,
             segments.slice(4),
@@ -17075,7 +17584,8 @@ WARNING: This link could potentially be dangerous`)) {
             true,
             catItem,
             signal,
-            canonicalUser
+            canonicalUser,
+            skipDirEntrySizes
           );
           if (resolvedSub.kind === "symlink" && followFinalSymlink) {
             const targetAbs = resolvedSub.target.startsWith("/") ? normalizePath(resolvedSub.target) : joinPath(dirname(norm), resolvedSub.target);
@@ -17113,7 +17623,9 @@ WARNING: This link could potentially be dangerous`)) {
               true,
               true,
               void 0,
-              signal
+              signal,
+              void 0,
+              skipDirEntrySizes
             );
             if (resolved.kind === "symlink" && followFinalSymlink) {
               const targetAbs = resolved.target.startsWith("/") ? normalizePath(resolved.target) : joinPath(dirname(norm), resolved.target);
@@ -17129,7 +17641,9 @@ WARNING: This link could potentially be dangerous`)) {
               norm,
               true,
               void 0,
-              signal
+              signal,
+              void 0,
+              skipDirEntrySizes
             );
             if (resolved.kind === "symlink" && followFinalSymlink) {
               const targetAbs = resolved.target.startsWith("/") ? normalizePath(resolved.target) : joinPath(dirname(norm), resolved.target);
@@ -17215,7 +17729,9 @@ WARNING: This link could potentially be dangerous`)) {
             true,
             true,
             catItem,
-            signal
+            signal,
+            void 0,
+            skipDirEntrySizes
           );
           if (resolved.kind === "symlink" && followFinalSymlink) {
             const targetAbs = resolved.target.startsWith("/") ? normalizePath(resolved.target) : joinPath(dirname(norm), resolved.target);
@@ -17261,26 +17777,78 @@ WARNING: This link could potentially be dangerous`)) {
         if (imgSeg === "facets") {
           throw VFSError.erofs(rawPath);
         }
-        if (imgSeg === "favorites") {
+        if (imgSeg === "meta") {
+          if (segments.length === 4) {
+            throw VFSError.enotsup("mutate images meta", rawPath);
+          }
           if (segments.length === 5) {
-            return { kind: "imageFavorite", segment: segments[4] };
+            return { kind: "imageItem", segment: segments[4] };
+          }
+          if (segments.length === 6) {
+            if (segments[5] === "folder.jpg" || segments[5] === "file") {
+              throw VFSError.erofs(rawPath);
+            }
+            return { kind: "imageItemField", segment: segments[4], field: segments[5] };
+          }
+          throw VFSError.enotsup("mutate images meta", rawPath);
+        }
+        if (imgSeg === "files") {
+          if (segments.length === 5) {
+            return { kind: "imageFile", segment: segments[4], uploadAllowed: true };
+          }
+          throw VFSError.enotsup("mutate images files", rawPath);
+        }
+        if (imgSeg === "favorites") {
+          if (segments.length === 6 && (segments[4] === "meta" || segments[4] === "files")) {
+            return { kind: "imageFavorite", segment: segments[5] };
+          }
+          if (segments.length === 7 && segments[4] === "meta") {
+            if (segments[6] === "folder.jpg" || segments[6] === "file") {
+              throw VFSError.erofs(rawPath);
+            }
+            return { kind: "imageItemField", segment: segments[5], field: segments[6] };
           }
           throw VFSError.enotsup("mutate images favorites", rawPath);
+        }
+        if (imgSeg === "generated" || imgSeg === "uploaded") {
+          if (segments.length === 6 && segments[4] === "meta") {
+            return { kind: "imageItem", segment: segments[5] };
+          }
+          if (segments.length === 7 && segments[4] === "meta") {
+            if (segments[6] === "folder.jpg" || segments[6] === "file") {
+              throw VFSError.erofs(rawPath);
+            }
+            return { kind: "imageItemField", segment: segments[5], field: segments[6] };
+          }
+          if (segments.length === 6 && segments[4] === "files") {
+            return {
+              kind: "imageFile",
+              segment: segments[5],
+              uploadAllowed: imgSeg === "uploaded"
+            };
+          }
+          throw VFSError.enotsup(`mutate images ${imgSeg}`, rawPath);
         }
         if (imgSeg === "collections") {
           if (segments.length === 5) {
             return { kind: "imageCollection", collection: segments[4] };
           }
+          if (segments.length === 7 && segments[5] === "meta") {
+            return { kind: "imageItem", segment: segments[6] };
+          }
+          if (segments.length === 8 && segments[5] === "meta") {
+            if (segments[7] === "folder.jpg" || segments[7] === "file") {
+              throw VFSError.erofs(rawPath);
+            }
+            return { kind: "imageItemField", segment: segments[6], field: segments[7] };
+          }
+          if (segments.length === 7 && segments[5] === "files") {
+            return { kind: "imageFile", segment: segments[6], uploadAllowed: false };
+          }
           throw VFSError.enotsup("mutate images collections", rawPath);
         }
-        if (imgSeg === "generated" || imgSeg === "uploaded") {
-          throw VFSError.enotsup(`mutate images ${imgSeg}`, rawPath);
-        }
         if (segments.length === 4) {
-          return { kind: "imageItem", segment: imgSeg };
-        }
-        if (segments.length === 5) {
-          return { kind: "imageItemField", segment: imgSeg, field: segments[4] };
+          return { kind: "imageFile", segment: imgSeg, uploadAllowed: true };
         }
         throw VFSError.enotsup("mutate images", rawPath);
       }
@@ -17337,6 +17905,9 @@ WARNING: This link could potentially be dangerous`)) {
         return { kind: "container", contentType, shortId, rawSegment, inTrash };
       }
       const section = rest[0];
+      if (section === "folder.jpg") {
+        throw VFSError.erofs(rawPath);
+      }
       if (contentType === "adventure" && section === "actionWindow") {
         throw VFSError.erofs(rawPath);
       }
@@ -17518,29 +18089,29 @@ WARNING: This link could potentially be dangerous`)) {
       }
       return {
         type: "file",
-        size: byteLength2(node.content),
+        size: node.size ?? byteLength2(node.content),
         mtime,
         entityId: node.entityId,
         ...extra
       };
     }
     async stat(path, signal) {
-      const node = await this.resolveNode(path, true, signal);
+      const node = await this.resolveNode(path, true, signal, 0, true, false);
       return this.nodeToStat(node);
     }
     async lstat(path, signal) {
-      const node = await this.resolveNode(path, false, signal);
+      const node = await this.resolveNode(path, false, signal, 0, true, true);
       return this.nodeToStat(node);
     }
     async readdir(path, signal) {
-      const node = await this.resolveNode(path, true, signal);
+      const node = await this.resolveNode(path, true, signal, 0, false, false);
       if (node.kind !== "dir") {
         throw VFSError.enotdir(path);
       }
       return node.entries;
     }
     async readFile(path, encoding = "utf-8", signal) {
-      const node = await this.resolveNode(path, true, signal);
+      const node = await this.resolveNode(path, true, signal, 0, true, false);
       if (node.kind === "dir") {
         if (node.jsonContent !== void 0) {
           return encoding === "binary" ? textEncoder22.encode(node.jsonContent) : node.jsonContent;
@@ -17645,14 +18216,22 @@ WARNING: This link could potentially be dangerous`)) {
         }
         return;
       }
-      if (target.kind === "imageItem") {
+      if (target.kind === "imageFile") {
         const user = await this.getUser(signal);
         if (!user?.id) throw VFSError.eacces(path);
         if (content instanceof Uint8Array && (detectImageBytes(content) !== null || !text.trim().startsWith("{"))) {
+          if (!target.uploadAllowed) {
+            throw VFSError.erofs(path);
+          }
           const uploaded = await this.imageService.uploadBinaryImage(content, target.segment, path, signal);
           this.imageService.recordUploadedImage(target.segment, uploaded, content);
           return;
         }
+        throw VFSError.erofs(path);
+      }
+      if (target.kind === "imageItem") {
+        const user = await this.getUser(signal);
+        if (!user?.id) throw VFSError.eacces(path);
         const match = await this.imageService.resolveItemBySegment(user.id, target.segment, signal);
         if (!match) throw VFSError.enoent(path);
         let parsed;
@@ -18290,7 +18869,7 @@ WARNING: This link could potentially be dangerous`)) {
         this.emitMutation(target.contentType, target.shortId, "card", "unlink", path);
         return;
       }
-      if (target.kind === "imageItem") {
+      if (target.kind === "imageItem" || target.kind === "imageFile") {
         const user = await this.getUser(signal);
         if (!user?.id) throw VFSError.eacces(path);
         const match = await this.imageService.resolveItemBySegment(user.id, target.segment, signal);
@@ -18330,6 +18909,10 @@ WARNING: This link could potentially be dangerous`)) {
         await this.imageService.deleteCollection(user.id, unsanitizeSegment(target.collection), signal);
         return;
       }
+      if (target.kind === "imageItem") {
+        await this.unlink(path, signal);
+        return;
+      }
       if (target.kind === "container" && !target.inTrash) {
         await this.unlink(path, signal);
         return;
@@ -18344,6 +18927,22 @@ WARNING: This link could potentially be dangerous`)) {
       }
       if (segments.length >= 2 && segments[0] === "home") {
         const currentUsername = await this.getCurrentUsername(signal);
+        if (segments.length === 2) {
+          const rawUser = unsanitizeSegment(segments[1]).trim();
+          if (!rawUser) {
+            throw VFSError.einval(rawPath, "EINVAL: expected non-empty creator username");
+          }
+          const lower = rawUser.toLowerCase();
+          if (lower === currentUsername.toLowerCase() || Array.from(this.visitedCreators).some((c) => c.toLowerCase() === lower)) {
+            throw VFSError.eexist(rawPath);
+          }
+          const pubUser = await this.getPublicUser(rawUser, signal);
+          if (!pubUser) {
+            throw VFSError.enoent(rawPath, `ENOENT: AI Dungeon user '${rawUser}' not found`);
+          }
+          this.visitedCreators.add(pubUser.username?.trim() || rawUser);
+          return;
+        }
         if (segments[1].toLowerCase() !== currentUsername.toLowerCase()) {
           throw VFSError.erofs(rawPath);
         }
@@ -36295,7 +36894,7 @@ ${completions.join("  ")}\r
   };
 
   // src/index.ts
-  var SCHEMANIX_WEB_VERSION = "0.6.3";
+  var SCHEMANIX_WEB_VERSION = "0.6.4";
   var DEFAULT_TOGGLE_HOTKEY = "Alt+Ctrl+`";
   function resolveWebConfig(config = {}) {
     return {

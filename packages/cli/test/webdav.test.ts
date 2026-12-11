@@ -12,6 +12,7 @@ import {
   decodeWinSegment,
   encodeWinSegment,
   inferContentType,
+  isFolderCoverProbeFilename,
   isOsProbeFilename,
   isTempSaveFilename
 } from "@schemanix/cli";
@@ -344,7 +345,6 @@ describe("@schemanix/cli WebDAV server", () => {
       "/desktop.ini",
       "/home/viosca/Thumbs.db",
       "/home/viosca/autorun.inf",
-      "/home/viosca/Folder.jpg",
       "/home/viosca/.DS_Store",
       "/home/viosca/._Molly.json"
     ];
@@ -355,6 +355,9 @@ describe("@schemanix/cli WebDAV server", () => {
       const getRes = await fetch(`${url}${p}`, { method: "GET" });
       expect(getRes.status).toBe(404);
     }
+    expect(isFolderCoverProbeFilename("Folder.jpg")).toBe(true);
+    expect(isOsProbeFilename("Folder.jpg")).toBe(true);
+    expect(isOsProbeFilename("Folder.jpg", { allowFolderCover: true })).toBe(false);
     const putProbe = await fetch(`${url}/home/viosca/._Molly.json`, {
       method: "PUT",
       body: "junk"
@@ -362,6 +365,8 @@ describe("@schemanix/cli WebDAV server", () => {
     expect(putProbe.status).toBe(403);
     expect(statSpy.mock.calls.length).toBe(statCallsBefore);
     expect(readdirSpy.mock.calls.length).toBe(readdirCallsBefore);
+    const folderProbeRes = await fetch(`${url}/home/viosca/Folder.jpg`, { method: "GET" });
+    expect(folderProbeRes.status).toBe(404);
 
     // 3. PROPFIND Depth: infinity rejected with 403 propfind-finite-depth
     const infRes = await fetch(`${url}/`, { method: "PROPFIND", headers: { Depth: "infinity" } });
@@ -1170,5 +1175,202 @@ describe("@schemanix/cli WebDAV server", () => {
         metadata: { mimeType: "text/markdown" }
       })
     ).toBe("text/markdown; charset=utf-8");
+  });
+
+  it("resolves non-zero getcontentlength in PROPFIND and HEAD for binary files whose readdir entry reports size 0", async () => {
+    const imgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0x03, 0x04]);
+    const mockVfs = {
+      async stat(p: string) {
+        if (p === "/" || p === "/images") {
+          return { type: "directory", size: 0, mtime: new Date("2026-12-01T00:00:00Z"), modeTag: "d:dir" };
+        }
+        if (p === "/images/Sunset") {
+          return { type: "directory", size: 0, mtime: new Date("2026-12-01T00:00:00Z"), modeTag: "j:rw" };
+        }
+        if (p === "/images/Sunset/file") {
+          return {
+            type: "file",
+            size: imgBytes.byteLength,
+            mtime: new Date("2026-12-01T00:00:00Z"),
+            modeTag: "f:ro",
+            metadata: { extension: "jpg", mimeType: "image/jpeg", binary: true }
+          };
+        }
+        throw new Error(`Unexpected stat: ${p}`);
+      },
+      async lstat(p: string) {
+        return this.stat(p);
+      },
+      async readdir(p: string) {
+        if (p === "/") {
+          return [{ name: "images", type: "directory", size: 0, mtime: new Date("2026-12-01T00:00:00Z"), modeTag: "d:dir" }];
+        }
+        if (p === "/images") {
+          return [{ name: "Sunset", type: "directory", size: 0, mtime: new Date("2026-12-01T00:00:00Z"), modeTag: "j:rw" }];
+        }
+        if (p === "/images/Sunset") {
+          return [
+            {
+              name: "file",
+              type: "file",
+              size: 0,
+              mtime: new Date("2026-12-01T00:00:00Z"),
+              modeTag: "f:ro",
+              metadata: { extension: "jpg", mimeType: "image/jpeg", binary: true }
+            }
+          ];
+        }
+        return [];
+      },
+      async readFile(p: string) {
+        if (p === "/images/Sunset/file") return imgBytes;
+        throw new Error(`Unexpected readFile: ${p}`);
+      },
+      async writeFile() {},
+      async mkdir() {},
+      async unlink() {},
+      async rmdir() {},
+      async rename() {},
+      async readlink() { return ""; },
+      async symlink() {}
+    } as any;
+
+    const srv = createWebDavServer({ vfs: mockVfs, port: 0, osExtensions: true });
+    serversToClose.push(srv);
+    const { url } = await srv.start();
+
+    const propRes = await fetch(`${url}/images/Sunset/`, {
+      method: "PROPFIND",
+      headers: { Depth: "1" }
+    });
+    expect(propRes.status).toBe(207);
+    const xml = await propRes.text();
+    expect(xml).toContain("file.jpg");
+    expect(xml).toContain(`<D:getcontentlength>${imgBytes.byteLength}</D:getcontentlength>`);
+
+    const headRes = await fetch(`${url}/images/Sunset/file.jpg`, { method: "HEAD" });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("content-type")).toBe("image/jpeg");
+    expect(headRes.headers.get("content-length")).toBe(String(imgBytes.byteLength));
+
+    const getRes = await fetch(`${url}/images/Sunset/file.jpg`);
+    expect(getRes.status).toBe(200);
+    const body = new Uint8Array(await getRes.arrayBuffer());
+    expect(Array.from(body)).toEqual(Array.from(imgBytes));
+  });
+
+  it("allows folder.jpg in directories that expose it without renaming .png covers to folder.jpg.png", async () => {
+    const pngCover = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const statCalls: string[] = [];
+    const mockVfs = {
+      async stat(p: string) {
+        statCalls.push(p);
+        if (p === "/") {
+          return {
+            type: "directory",
+            size: 0,
+            mtime: new Date("2026-12-01T00:00:00Z"),
+            modeTag: "d:dir",
+            metadata: { folderCover: false }
+          };
+        }
+        if (p === "/CoverScen") {
+          return {
+            type: "directory",
+            size: 0,
+            mtime: new Date("2026-12-01T00:00:00Z"),
+            modeTag: "j:prv",
+            metadata: { folderCover: true }
+          };
+        }
+        if (p === "/PlainScen") {
+          return {
+            type: "directory",
+            size: 0,
+            mtime: new Date("2026-12-01T00:00:00Z"),
+            modeTag: "j:prv",
+            metadata: { folderCover: false }
+          };
+        }
+        if (p === "/CoverScen/folder.jpg") {
+          return {
+            type: "file",
+            size: pngCover.byteLength,
+            mtime: new Date("2026-12-01T00:00:00Z"),
+            modeTag: "f:ro",
+            metadata: { extension: "jpg", mimeType: "image/png", binary: true }
+          };
+        }
+        throw new Error(`Unexpected stat: ${p}`);
+      },
+      async lstat(p: string) {
+        return this.stat(p);
+      },
+      async readdir(p: string) {
+        if (p === "/") {
+          return [
+            {
+              name: "CoverScen",
+              type: "directory",
+              size: 0,
+              mtime: new Date("2026-12-01T00:00:00Z"),
+              modeTag: "j:prv",
+              metadata: { folderCover: true }
+            },
+            {
+              name: "PlainScen",
+              type: "directory",
+              size: 0,
+              mtime: new Date("2026-12-01T00:00:00Z"),
+              modeTag: "j:prv",
+              metadata: { folderCover: false }
+            }
+          ];
+        }
+        if (p === "/CoverScen") {
+          return [
+            {
+              name: "folder.jpg",
+              type: "file",
+              size: pngCover.byteLength,
+              mtime: new Date("2026-12-01T00:00:00Z"),
+              modeTag: "f:ro",
+              metadata: { extension: "jpg", mimeType: "image/png", binary: true }
+            }
+          ];
+        }
+        return [];
+      },
+      async readFile(p: string) {
+        if (p === "/CoverScen/folder.jpg") return pngCover;
+        throw new Error(`Unexpected readFile: ${p}`);
+      },
+      async writeFile() {},
+      async mkdir() {},
+      async unlink() {},
+      async rmdir() {},
+      async rename() {},
+      async readlink() { return ""; },
+      async symlink() {}
+    } as any;
+
+    const srv = createWebDavServer({ vfs: mockVfs, port: 0, osExtensions: true });
+    serversToClose.push(srv);
+    const { url } = await srv.start();
+
+    const propRes = await fetch(`${url}/CoverScen/`, { method: "PROPFIND", headers: { Depth: "1" } });
+    expect(propRes.status).toBe(207);
+    const xml = await propRes.text();
+    expect(xml).toContain("<D:displayname>folder.jpg</D:displayname>");
+    expect(xml).not.toContain("folder.jpg.png");
+
+    const getRes = await fetch(`${url}/CoverScen/folder.jpg`);
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers.get("content-type")).toBe("image/png");
+    expect(new Uint8Array(await getRes.arrayBuffer())).toEqual(pngCover);
+
+    const plainRes = await fetch(`${url}/PlainScen/folder.jpg`);
+    expect(plainRes.status).toBe(404);
+    expect(statCalls).not.toContain("/PlainScen/folder.jpg");
   });
 });

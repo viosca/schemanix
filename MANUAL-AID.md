@@ -220,6 +220,78 @@ Example — mount scenarios with Story Cards & JSON nodes projected as directori
 npx snx mount S: --records-as dirs --json-as dirs -r
 ```
 
+### Desktop Shortcut (One-Click Mount & Open Explorer)
+If you want a Desktop icon that mounts `S:` (if not already mounted) and opens File Explorer straight to it:
+
+1. Save a small launcher script (for example `C:\Users\<you>\bin\Mount-Schemanix-AID.ps1`):
+   ```powershell
+   $drive = "S:"
+   $localBin = "C:\git\schemanix\packages\cli\dist\bin.js"
+   if (-not (Test-Path "$drive\")) {
+     if (Get-Command snx -ErrorAction SilentlyContinue) {
+       $cmd = "snx mount $drive"
+     } elseif (Test-Path $localBin) {
+       $cmd = "node `"$localBin`" mount $drive"
+     } else {
+       $cmd = "npx schemanix mount $drive"
+     }
+     Start-Process powershell -ArgumentList "-NoExit", "-Command", $cmd -WindowStyle Minimized
+     for ($i = 0; $i -lt 30; $i++) {
+       if (Test-Path "$drive\") { break }
+       Start-Sleep -Milliseconds 500
+     }
+   }
+   if (Test-Path "$drive\home") {
+     Start-Process explorer.exe "$drive\home"
+   } else {
+     Start-Process explorer.exe "$drive\"
+   }
+   ```
+   *(Prefers a global `snx` install if present, otherwise runs your local built repo `C:\git\schemanix\packages\cli\dist\bin.js`, and falls back to `npx schemanix`—note the npm package name is `schemanix`, not `snx`. To unmount later, restore the minimized PowerShell window and press `Ctrl+C`.)*
+
+2. Create the Desktop shortcut (`.lnk`) with PowerShell:
+   ```powershell
+   $desktop = [Environment]::GetFolderPath("Desktop")
+   $ws = New-Object -ComObject WScript.Shell
+   $sc = $ws.CreateShortcut("$desktop\Schemanix AID.lnk")
+   $sc.TargetPath = "powershell.exe"
+   $sc.Arguments = "-ExecutionPolicy Bypass -WindowStyle Hidden -File `"$env:USERPROFILE\bin\Mount-Schemanix-AID.ps1`""
+   $sc.IconLocation = "$env:SystemRoot\System32\shell32.dll,9"
+   $sc.Description = "Mount AI Dungeon WebDAV drive (S:) and open Explorer"
+   $sc.Save()
+   ```
+
+### Image CDN & `rclone` Caching (`~/.config/schemanix/.env`)
+WebDAV/Explorer thumbnail previews (`folder.jpg`, `~/images/files/`) can be cached on disk in `~/.config/schemanix/.env` so repeated folder openings and server restarts stay fast:
+
+```env
+# Schemanix CDN disk cache: off | meta | full (default: full)
+#   meta = cache HEAD sizes & MIME only (tiny JSON index)
+#   full = cache HEAD metadata + 200 OK CDN image bytes across restarts
+SNX_IMAGE_CACHE=full
+# SNX_IMAGE_CACHE_DIR=~/.config/schemanix/cache/images
+# SNX_IMAGE_CACHE_TTL_MS=0
+# Cache 404/410 HEAD probes for 1h (0 disables) so dead primary URLs aren't re-probed
+# SNX_IMAGE_CACHE_NEGATIVE_TTL_MS=3600000
+
+# rclone mount VFS cache mode: off | minimal | writes | full (default: writes)
+SNX_RCLONE_CACHE_MODE=writes
+SNX_RCLONE_DIR_CACHE_TIME=5s
+
+# In-memory GraphQL / stat TTL in ms (default: 30000) and image cache capacity (default: 2048)
+# SNX_AID_CACHE_TTL_MS=30000
+# SNX_AID_CACHE_MAX_ENTRIES=2048
+# Optional comma-separated extra AID creators pinned under /home/ (followed & followers appear automatically)
+# SNX_AID_CREATORS=
+# Optional comma-separated content rating filters for creator/search queries (defaults to user.settings)
+# SNX_AID_CONTENT_RATINGS=Everyone,Teen,Mature,Unrated
+```
+
+> [!NOTE]
+> Avoid setting **both** `SNX_IMAGE_CACHE=full` and `SNX_RCLONE_CACHE_MODE=full` at the same time—they work together without errors, but store duplicate copies of image bytes on disk. The recommended pairing is `SNX_IMAGE_CACHE=full` + `SNX_RCLONE_CACHE_MODE=writes` (or `meta` + `full`).
+>
+> For visualizing live WebDAV (`mitmweb`) and outbound AID/CDN (`chrome://inspect`) traffic, see [DEBUGGING-WEBDAV.md](./DEBUGGING-WEBDAV.md).
+
 ---
 
 ## 6. Environment Variables, `$PATH` Scripts & Self-Describing `/bin`

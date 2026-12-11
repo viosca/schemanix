@@ -206,6 +206,7 @@ export class FetchHttpTransport implements HttpTransport {
 export interface BinaryAssetResult {
   bytes: Uint8Array;
   contentType?: string;
+  url?: string;
 }
 
 /**
@@ -234,7 +235,7 @@ export async function fetchBinaryAsset(
       if (response.ok) {
         const buffer = await response.arrayBuffer();
         const contentType = response.headers.get("content-type")?.trim() || undefined;
-        return { bytes: new Uint8Array(buffer), contentType };
+        return { bytes: new Uint8Array(buffer), contentType, url };
       }
       if (response.status === 404 || response.status === 410) {
         lastError = VFSError.enoent(virtualPath || url);

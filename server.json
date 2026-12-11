@@ -9,13 +9,13 @@
     "subfolder": "packages/mcp"
   },
   "websiteUrl": "https://github.com/viosca/schemanix#readme",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@schemanix/mcp",
-      "version": "0.6.3",
+      "version": "0.6.4",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

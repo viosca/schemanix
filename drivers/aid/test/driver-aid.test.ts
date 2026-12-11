@@ -1534,17 +1534,54 @@ describe("@schemanix/driver-aid", () => {
             }
           } as T;
         }
+        if (operationName === "ImageLibrary") {
+          return {
+            imageLibrary: {
+              items: [
+                {
+                  id: "img-scn-cover",
+                  url: "https://images.aidungeon.com/covers/scn.jpg",
+                  thumbnailUrl: "https://images.aidungeon.com/covers/scn.jpg",
+                  fallbackUrls: [],
+                  title: "scn-cover",
+                  description: null,
+                  createdAt: "2026-11-12T02:55:19.716Z",
+                  source: "UPLOADED",
+                  favorite: false,
+                  origin: null,
+                  usageType: "other",
+                  usageLabel: "Use not recorded",
+                  width: null,
+                  height: null,
+                  bytes: null,
+                  extension: "jpg",
+                  model: null,
+                  collections: [],
+                  field: null
+                }
+              ],
+              endCursor: null,
+              hasNextPage: false
+            }
+          } as T;
+        }
         throw new Error(`Unexpected GraphQL op: ${operationName}`);
       }
     };
 
     const http = new FetchHttpTransport({
-      fetchImpl: async (input) => {
+      fetchImpl: async (input, init) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if ((init?.method ?? "GET") === "HEAD") {
+          return new Response(null, {
+            status: 200,
+            headers: { "content-type": "image/png", "content-length": "4" }
+          });
+        }
         httpCalls.push(url);
         return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
           status: 200,
-          headers: { "content-type": "image/png" }
+          headers: { "content-type": "image/png", "content-length": "4" }
         });
       }
     });
@@ -1563,21 +1600,24 @@ describe("@schemanix/driver-aid", () => {
 
     const imageEntries = await vfs.readdir("/home/Random_Variable/images");
     const names = imageEntries.map((e) => e.name);
-    expect(names).toEqual(
-      expect.arrayContaining([
-        "collections",
-        "facets",
-        "favorites",
-        "generated",
-        "uploaded",
-        "hero-banner.png",
-        "hero-banner.png__2"
-      ])
-    );
+    expect(names).toEqual([
+      "collections",
+      "facets",
+      "favorites",
+      "files",
+      "generated",
+      "meta",
+      "uploaded"
+    ]);
+    const metaRootEntries = await vfs.readdir("/home/Random_Variable/images/meta");
+    expect(metaRootEntries.map((e) => e.name)).toEqual(["hero-banner.png", "hero-banner.png__2"]);
     // Bounded by imageLibraryLimit: 2 (img-3 is not loaded)
-    expect(names).not.toContain("Extra Image");
-    // Listing /images must NOT download binary image bytes
+    expect(metaRootEntries.map((e) => e.name)).not.toContain("Extra Image");
+    // Listing /images and /images/meta must NOT download binary image bytes
     expect(httpCalls).toEqual([]);
+
+    const filesRootEntries = await vfs.readdir("/home/Random_Variable/images/files");
+    expect(filesRootEntries.map((e) => e.name)).toEqual(["hero-banner.png", "hero-banner.png__2.jpg"]);
 
     const facets = JSON.parse((await vfs.readFile("/home/Random_Variable/images/facets", "utf-8")) as string);
     expect(facets.total).toBe(3);
@@ -1586,46 +1626,74 @@ describe("@schemanix/driver-aid", () => {
     expect(facets.limit).toBe(2);
 
     const favEntries = await vfs.readdir("/home/Random_Variable/images/favorites");
-    expect(favEntries.map((e) => e.name)).toEqual(["hero-banner.png"]);
-    expect(await vfs.readlink("/home/Random_Variable/images/favorites/hero-banner.png")).toBe("../hero-banner.png");
+    expect(favEntries.map((e) => e.name)).toEqual(["files", "meta"]);
+    const favMetaEntries = await vfs.readdir("/home/Random_Variable/images/favorites/meta");
+    expect(favMetaEntries.map((e) => e.name)).toEqual(["hero-banner.png"]);
+    expect(await vfs.readlink("/home/Random_Variable/images/favorites/meta/hero-banner.png")).toBe(
+      "../../meta/hero-banner.png"
+    );
+    expect(await vfs.readlink("/home/Random_Variable/images/favorites/files/hero-banner.png")).toBe(
+      "../../files/hero-banner.png"
+    );
 
     const genEntries = await vfs.readdir("/home/Random_Variable/images/generated");
-    expect(genEntries.map((e) => e.name)).toEqual(["hero-banner.png__2"]);
+    expect(genEntries.map((e) => e.name)).toEqual(["files", "meta"]);
+    const genMetaEntries = await vfs.readdir("/home/Random_Variable/images/generated/meta");
+    expect(genMetaEntries.map((e) => e.name)).toEqual(["hero-banner.png__2"]);
+    const genFileEntries = await vfs.readdir("/home/Random_Variable/images/generated/files");
+    expect(genFileEntries.map((e) => e.name)).toEqual(["hero-banner.png__2.jpg"]);
 
-    const colEntries = await vfs.readdir("/home/Random_Variable/images/collections/Featured");
+    const colEntries = await vfs.readdir("/home/Random_Variable/images/collections/Featured/meta");
     expect(colEntries.map((e) => e.name)).toEqual(["hero-banner.png", "hero-banner.png__2"]);
+    expect(
+      await vfs.readlink("/home/Random_Variable/images/collections/Featured/meta/hero-banner.png")
+    ).toBe("../../../meta/hero-banner.png");
+    expect(
+      await vfs.readlink("/home/Random_Variable/images/collections/Featured/files/hero-banner.png")
+    ).toBe("../../../files/hero-banner.png");
 
     // Origin URL uses getWebOrigin (beta.aidungeon.com), never hardcoded play.aidungeon.com
     const meta = JSON.parse(
-      (await vfs.readFile("/home/Random_Variable/images/hero-banner.png", "utf-8")) as string
+      (await vfs.readFile("/home/Random_Variable/images/meta/hero-banner.png", "utf-8")) as string
     );
     expect(meta.origin.url).toBe("https://beta.aidungeon.com/scenario/SCN-1/inner-entity");
 
-    // Lazy binary download + blob caching
-    const fileStat = await vfs.stat("/home/Random_Variable/images/hero-banner.png/file");
+    // Lazy binary download + blob caching + folder.jpg thumbnail
+    const fileStat = await vfs.stat("/home/Random_Variable/images/meta/hero-banner.png/file");
     expect(fileStat.metadata).toEqual({ extension: "png", mimeType: "image/png", binary: true });
-    expect((await vfs.stat("/home/Random_Variable/images/hero-banner.png/title")).modeTag).toBe("f:rw");
-    expect((await vfs.stat("/home/Random_Variable/images/hero-banner.png/favorite")).modeTag).toBe("f:rw");
-    expect((await vfs.stat("/home/Random_Variable/images/hero-banner.png/collections")).modeTag).toBe("j:rw");
-    expect((await vfs.stat("/home/Random_Variable/images/hero-banner.png/url")).modeTag).toBe("f:ro");
+    const thumbStat = await vfs.stat("/home/Random_Variable/images/meta/hero-banner.png/folder.jpg");
+    expect(thumbStat.modeTag).toBe("f:ro");
+    expect(thumbStat.metadata).toEqual({ extension: "jpg", mimeType: "image/png", binary: true });
+    expect((await vfs.stat("/home/Random_Variable/images/meta/hero-banner.png/title")).modeTag).toBe("f:rw");
+    expect((await vfs.stat("/home/Random_Variable/images/meta/hero-banner.png/favorite")).modeTag).toBe("f:rw");
+    expect((await vfs.stat("/home/Random_Variable/images/meta/hero-banner.png/collections")).modeTag).toBe("j:rw");
+    expect((await vfs.stat("/home/Random_Variable/images/meta/hero-banner.png/url")).modeTag).toBe("f:ro");
     expect(httpCalls).toEqual([]);
 
     const bytes1 = (await vfs.readFile(
-      "/home/Random_Variable/images/hero-banner.png/file",
+      "/home/Random_Variable/images/meta/hero-banner.png/file",
       "binary"
     )) as Uint8Array;
     const bytes2 = (await vfs.readFile(
-      "/home/Random_Variable/images/hero-banner.png/file",
+      "/home/Random_Variable/images/files/hero-banner.png",
+      "binary"
+    )) as Uint8Array;
+    const thumbBytes = (await vfs.readFile(
+      "/home/Random_Variable/images/meta/hero-banner.png/folder.jpg",
       "binary"
     )) as Uint8Array;
     expect(Array.from(bytes1)).toEqual([0x89, 0x50, 0x4e, 0x47]);
     expect(Array.from(bytes2)).toEqual([0x89, 0x50, 0x4e, 0x47]);
-    expect(httpCalls).toEqual(["https://images.aidungeon.com/user_content/u1/hero.png"]);
+    expect(Array.from(thumbBytes)).toEqual([0x89, 0x50, 0x4e, 0x47]);
+    expect(httpCalls).toEqual([
+      "https://images.aidungeon.com/user_content/u1/hero.png",
+      "https://images.aidungeon.com/user_content/u1/hero_thumb.png"
+    ]);
 
     // Cache invalidation re-fetches on next read
     driver.invalidatePath("/home/Random_Variable/images");
-    await vfs.readFile("/home/Random_Variable/images/hero-banner.png/file", "binary");
-    expect(httpCalls.length).toBe(2);
+    await vfs.readFile("/home/Random_Variable/images/meta/hero-banner.png/file", "binary");
+    expect(httpCalls.length).toBe(3);
   });
 
   it("supports ~/images rename, favorite toggle, collection diffing, soft-remove, and collection rmdir", async () => {
@@ -1723,6 +1791,37 @@ describe("@schemanix/driver-aid", () => {
             deleteImageLibraryCollection: { code: 200, success: true, message: "OK", updatedCount: 1, continueAfter: null }
           } as T;
         }
+        if (operationName === "ImageLibrary") {
+          return {
+            imageLibrary: {
+              items: [
+                {
+                  id: "img-scn-cover",
+                  url: "https://images.aidungeon.com/covers/scn.jpg",
+                  thumbnailUrl: "https://images.aidungeon.com/covers/scn.jpg",
+                  fallbackUrls: [],
+                  title: "scn-cover",
+                  description: null,
+                  createdAt: "2026-11-12T02:55:19.716Z",
+                  source: "UPLOADED",
+                  favorite: false,
+                  origin: null,
+                  usageType: "other",
+                  usageLabel: "Use not recorded",
+                  width: null,
+                  height: null,
+                  bytes: null,
+                  extension: "jpg",
+                  model: null,
+                  collections: [],
+                  field: null
+                }
+              ],
+              endCursor: null,
+              hasNextPage: false
+            }
+          } as T;
+        }
         throw new Error(`Unexpected GraphQL op: ${operationName}`);
       }
     };
@@ -1732,23 +1831,23 @@ describe("@schemanix/driver-aid", () => {
     vfs.mount("/", driver);
 
     // 1. Atomic rename preserves id
-    await vfs.rename("/home/Random_Variable/images/Castle", "/home/Random_Variable/images/Dark Keep");
-    const afterRename = await vfs.readdir("/home/Random_Variable/images");
+    await vfs.rename("/home/Random_Variable/images/meta/Castle", "/home/Random_Variable/images/meta/Dark Keep");
+    const afterRename = await vfs.readdir("/home/Random_Variable/images/meta");
     expect(afterRename.map((e) => e.name)).toContain("Dark Keep");
     expect(afterRename.map((e) => e.name)).not.toContain("Castle");
 
-    // 2. Un-favorite via favorites/ unlink
-    await vfs.unlink("/home/Random_Variable/images/favorites/Dark Keep");
-    expect(await vfs.readdir("/home/Random_Variable/images/favorites")).toEqual([]);
+    // 2. Un-favorite via favorites/meta unlink
+    await vfs.unlink("/home/Random_Variable/images/favorites/meta/Dark Keep");
+    expect(await vfs.readdir("/home/Random_Variable/images/favorites/meta")).toEqual([]);
     expect(images[0].favorite).toBe(false);
 
     // 3. Re-favorite via scalar field write
-    await vfs.writeFile("/home/Random_Variable/images/Dark Keep/favorite", "true\n");
+    await vfs.writeFile("/home/Random_Variable/images/meta/Dark Keep/favorite", "true\n");
     expect(images[0].favorite).toBe(true);
 
     // 4. Update collections via JSON writeFile
     await vfs.writeFile(
-      "/home/Random_Variable/images/Dark Keep",
+      "/home/Random_Variable/images/meta/Dark Keep",
       JSON.stringify({ collections: ["KeepCol", "NewCol"] })
     );
     expect(images[0].collections).toEqual(["KeepCol", "NewCol"]);
@@ -1757,8 +1856,8 @@ describe("@schemanix/driver-aid", () => {
     await vfs.rmdir("/home/Random_Variable/images/collections/NewCol");
     expect(images[0].collections).toEqual(["KeepCol"]);
 
-    // 6. Soft-remove image via unlink
-    await vfs.unlink("/home/Random_Variable/images/Dark Keep");
+    // 6. Soft-remove image via unlink on files/ (or meta/)
+    await vfs.unlink("/home/Random_Variable/images/files/Dark Keep.png");
     expect(images).toEqual([]);
     const removeCall = gqlCalls.find((c) => c.operationName === "SetImageLibraryRemoved");
     expect(removeCall?.variables).toEqual({ id: "img-10", ownerId: "user-524", removed: true });
@@ -1906,6 +2005,37 @@ describe("@schemanix/driver-aid", () => {
             getImage: { code: 200, success: true, message: "Retrieved image successfully", action: updated }
           } as T;
         }
+        if (operationName === "ImageLibrary") {
+          return {
+            imageLibrary: {
+              items: [
+                {
+                  id: "img-scn-cover",
+                  url: "https://images.aidungeon.com/covers/scn.jpg",
+                  thumbnailUrl: "https://images.aidungeon.com/covers/scn.jpg",
+                  fallbackUrls: [],
+                  title: "scn-cover",
+                  description: null,
+                  createdAt: "2026-11-12T02:55:19.716Z",
+                  source: "UPLOADED",
+                  favorite: false,
+                  origin: null,
+                  usageType: "other",
+                  usageLabel: "Use not recorded",
+                  width: null,
+                  height: null,
+                  bytes: null,
+                  extension: "jpg",
+                  model: null,
+                  collections: [],
+                  field: null
+                }
+              ],
+              endCursor: null,
+              hasNextPage: false
+            }
+          } as T;
+        }
         throw new Error(`Unexpected GraphQL op: ${operationName}`);
       }
     };
@@ -1941,8 +2071,8 @@ describe("@schemanix/driver-aid", () => {
     const vfs = new SchemanixVFS({ disableRateLimiting: true });
     vfs.mount("/", driver);
 
-    // 1. Binary upload into ~/images/<name> uses uploadAllowance + PUT (Content-Type: image/png)
-    await vfs.writeFile("/home/Random_Variable/images/banner.png", PNG_BYTES);
+    // 1. Binary upload into ~/images/files/<name> uses uploadAllowance + PUT (Content-Type: image/png)
+    await vfs.writeFile("/home/Random_Variable/images/files/banner.png", PNG_BYTES);
     expect(putCalls[0]).toEqual({
       url: "https://api.aidungeon.com/asset-image-upload?grant=mock-grant",
       method: "PUT",
@@ -1950,11 +2080,11 @@ describe("@schemanix/driver-aid", () => {
       byteLength: PNG_BYTES.byteLength
     });
     const uploadedMeta = JSON.parse(
-      (await vfs.readFile("/home/Random_Variable/images/banner.png", "utf-8")) as string
+      (await vfs.readFile("/home/Random_Variable/images/meta/banner.png", "utf-8")) as string
     );
     expect(uploadedMeta.id).toBe("up-74");
     expect(uploadedMeta.url).toBe("https://images.aidungeon.com/user_content/user-524/images/uploads/probe.png");
-    const cachedBytes = (await vfs.readFile("/home/Random_Variable/images/banner.png/file", "binary")) as Uint8Array;
+    const cachedBytes = (await vfs.readFile("/home/Random_Variable/images/files/banner.png", "binary")) as Uint8Array;
     expect(Array.from(cachedBytes)).toEqual(Array.from(PNG_BYTES));
 
     // 2. Binary upload + URL assignment on scenario/image and adventure/image
@@ -2006,5 +2136,401 @@ describe("@schemanix/driver-aid", () => {
     );
     expect(regenLast.imageText).toBe("A glowing brass lantern on a wooden pier");
     expect(regenLast.imageUrl).toBe("https://images.aidungeon.com/generated_content/user-524/images/generated/lantern-v2.jpg");
+  });
+
+  it("resolves real byte length for ~/images/<Title>/file via HEAD/cache when item.bytes is null", async () => {
+    const httpMethods: Array<{ method: string; url: string }> = [];
+    const JPG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+
+    const graphql: GraphQLTransport = {
+      async request<T>(operationName: string): Promise<T> {
+        if (operationName === "UserContextGetUser") {
+          return {
+            user: { id: "user-524", username: "Random_Variable", createdAt: "2026-01-01T00:00:00.000Z" }
+          } as T;
+        }
+        if (operationName === "ImageLibrary") {
+          return {
+            imageLibrary: {
+              items: [
+                {
+                  id: "img-null-bytes",
+                  url: "https://images.aidungeon.com/user_content/u1/pic.jpg",
+                  thumbnailUrl: "https://images.aidungeon.com/user_content/u1/pic_thumb.jpg",
+                  fallbackUrls: [],
+                  title: "Sunset",
+                  description: null,
+                  createdAt: "2026-11-12T02:55:19.716Z",
+                  source: "UPLOADED",
+                  favorite: false,
+                  origin: null,
+                  usageType: "other",
+                  usageLabel: "Use not recorded",
+                  width: null,
+                  height: null,
+                  bytes: null,
+                  extension: "jpg",
+                  model: null,
+                  collections: [],
+                  field: null
+                }
+              ],
+              endCursor: null,
+              hasNextPage: false
+            }
+          } as T;
+        }
+        if (operationName === "ImageLibrary") {
+          return {
+            imageLibrary: {
+              items: [
+                {
+                  id: "img-scn-cover",
+                  url: "https://images.aidungeon.com/covers/scn.jpg",
+                  thumbnailUrl: "https://images.aidungeon.com/covers/scn.jpg",
+                  fallbackUrls: [],
+                  title: "scn-cover",
+                  description: null,
+                  createdAt: "2026-11-12T02:55:19.716Z",
+                  source: "UPLOADED",
+                  favorite: false,
+                  origin: null,
+                  usageType: "other",
+                  usageLabel: "Use not recorded",
+                  width: null,
+                  height: null,
+                  bytes: null,
+                  extension: "jpg",
+                  model: null,
+                  collections: [],
+                  field: null
+                }
+              ],
+              endCursor: null,
+              hasNextPage: false
+            }
+          } as T;
+        }
+        throw new Error(`Unexpected GraphQL op: ${operationName}`);
+      }
+    };
+
+    const http = new FetchHttpTransport({
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const method = init?.method ?? "GET";
+        httpMethods.push({ method, url });
+        if (method === "HEAD") {
+          return new Response(null, {
+            status: 200,
+            headers: { "content-type": "image/jpeg", "content-length": String(JPG_BYTES.byteLength) }
+          });
+        }
+        return new Response(JPG_BYTES, {
+          status: 200,
+          headers: { "content-type": "image/jpeg", "content-length": String(JPG_BYTES.byteLength) }
+        });
+      }
+    });
+
+    const driver = new AidDriver({ transport: graphql, httpTransport: http });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    // Listing ~/images/, ~/images/meta, or stating ~/images/meta/Sunset must NOT trigger HEAD probes
+    const rootEntries = await vfs.readdir("/home/Random_Variable/images");
+    expect(rootEntries.some((e) => e.name === "meta")).toBe(true);
+    const metaRootEntries = await vfs.readdir("/home/Random_Variable/images/meta");
+    expect(metaRootEntries.some((e) => e.name === "Sunset")).toBe(true);
+    const sunsetStat = await vfs.stat("/home/Random_Variable/images/meta/Sunset");
+    expect(sunsetStat.metadata?.folderCover).toBe(true);
+    expect(httpMethods).toHaveLength(0);
+
+    // Listing ~/images/meta/Sunset or stating Sunset/file resolves byte length via HEAD without downloading body
+    const itemEntries = await vfs.readdir("/home/Random_Variable/images/meta/Sunset");
+    const fileEntry = itemEntries.find((e) => e.name === "file");
+    const thumbEntry = itemEntries.find((e) => e.name === "folder.jpg");
+    expect(fileEntry?.size).toBe(JPG_BYTES.byteLength);
+    expect(thumbEntry?.size).toBe(JPG_BYTES.byteLength);
+    expect(httpMethods).toEqual([
+      { method: "HEAD", url: "https://images.aidungeon.com/user_content/u1/pic.jpg" },
+      { method: "HEAD", url: "https://images.aidungeon.com/user_content/u1/pic_thumb.jpg" }
+    ]);
+
+    const fileStat = await vfs.stat("/home/Random_Variable/images/files/Sunset.jpg");
+    expect(fileStat.size).toBe(JPG_BYTES.byteLength);
+    expect(httpMethods).toHaveLength(2); // cached after first HEAD
+
+    const loaded = (await vfs.readFile("/home/Random_Variable/images/meta/Sunset/file", "binary")) as Uint8Array;
+    expect(Array.from(loaded)).toEqual(Array.from(JPG_BYTES));
+  });
+
+  it("exposes read-only folder.jpg thumbnails on scenarios and adventures using SearchMyContent image fast path", async () => {
+    const gqlCalls: string[] = [];
+    const SCN_COVER = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22]);
+    const ADV_COVER = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+    const graphql: GraphQLTransport = {
+      async request<T>(operationName: string, _query: string, variables: Record<string, unknown> = {}): Promise<T> {
+        gqlCalls.push(operationName);
+        if (operationName === "UserContextGetUser") {
+          return {
+            user: { id: "user-524", username: "Random_Variable", createdAt: "2026-01-01T00:00:00.000Z" }
+          } as T;
+        }
+        if (operationName === "SearchMyContent") {
+          const rawCt = (variables.input as { contentType?: string | string[] })?.contentType;
+          const ct = Array.isArray(rawCt) ? rawCt[0] : rawCt;
+          if (ct === "scenario") {
+            return {
+              search: {
+                total: 2,
+                hasMore: false,
+                items: [
+                  {
+                    id: "1",
+                    shortId: "SCN-IMG",
+                    title: "Cover Scenario",
+                    contentType: "scenario",
+                    image: "https://images.aidungeon.com/covers/scn.jpg",
+                    user: { id: "user-524", username: "Random_Variable" }
+                  },
+                  {
+                    id: "2",
+                    shortId: "SCN-NOIMG",
+                    title: "Plain Scenario",
+                    contentType: "scenario",
+                    image: null,
+                    user: { id: "user-524", username: "Random_Variable" }
+                  }
+                ]
+              }
+            } as T;
+          }
+          return {
+            search: {
+              total: 1,
+              hasMore: false,
+              items: [
+                {
+                  id: "3",
+                  shortId: "ADV-IMG",
+                  title: "Cover Adventure",
+                  contentType: "adventure",
+                  image: "https://images.aidungeon.com/covers/adv.png",
+                  user: { id: "user-524", username: "Random_Variable" }
+                }
+              ]
+            }
+          } as T;
+        }
+        if (operationName === "ImageLibrary") {
+          return {
+            imageLibrary: {
+              items: [
+                {
+                  id: "img-scn-cover",
+                  url: "https://images.aidungeon.com/covers/scn.jpg",
+                  thumbnailUrl: "https://images.aidungeon.com/covers/scn.jpg",
+                  fallbackUrls: [],
+                  title: "scn-cover",
+                  description: null,
+                  createdAt: "2026-11-12T02:55:19.716Z",
+                  source: "UPLOADED",
+                  favorite: false,
+                  origin: null,
+                  usageType: "other",
+                  usageLabel: "Use not recorded",
+                  width: null,
+                  height: null,
+                  bytes: null,
+                  extension: "jpg",
+                  model: null,
+                  collections: [],
+                  field: null
+                }
+              ],
+              endCursor: null,
+              hasNextPage: false
+            }
+          } as T;
+        }
+        throw new Error(`Unexpected GraphQL op: ${operationName}`);
+      }
+    };
+
+    const httpCalls: string[] = [];
+    const http = new FetchHttpTransport({
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        httpCalls.push(`${(init?.method ?? "GET").toUpperCase()} ${url}`);
+        const body = url.endsWith("adv.png") ? ADV_COVER : SCN_COVER;
+        const mime = url.endsWith("adv.png") ? "image/png" : "image/jpeg";
+        if ((init?.method ?? "GET") === "HEAD") {
+          return new Response(null, {
+            status: 200,
+            headers: { "content-type": mime, "content-length": String(body.byteLength) }
+          });
+        }
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": mime, "content-length": String(body.byteLength) }
+        });
+      }
+    });
+
+    const driver = new AidDriver({ transport: graphql, httpTransport: http });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    const scnDirs = await vfs.readdir("/home/Random_Variable/scenarios");
+    expect(scnDirs.find((e) => e.name === "Cover Scenario")?.metadata?.folderCover).toBe(true);
+    expect(scnDirs.find((e) => e.name === "Plain Scenario")?.metadata?.folderCover).toBe(false);
+
+    // Loading ~/images/files/scn-cover.jpg warms the shared URL-keyed RAM cache for scenarios/Cover Scenario/folder.jpg
+    const libBytes = (await vfs.readFile("/home/Random_Variable/images/files/scn-cover.jpg", "binary")) as Uint8Array;
+    expect(Array.from(libBytes)).toEqual(Array.from(SCN_COVER));
+    const httpCountAfterLib = httpCalls.length;
+
+    // Direct folder.jpg stat & readFile use SearchMyContent image without calling GetScenarioDetails / GetGameplayAdventure or extra HTTP calls
+    const scnCover = (await vfs.readFile(
+      "/home/Random_Variable/scenarios/Cover Scenario/folder.jpg",
+      "binary"
+    )) as Uint8Array;
+    expect(Array.from(scnCover)).toEqual(Array.from(SCN_COVER));
+    expect(httpCalls).toHaveLength(httpCountAfterLib);
+
+    const advCover = (await vfs.readFile(
+      "/home/Random_Variable/adventures/Cover Adventure/folder.jpg",
+      "binary"
+    )) as Uint8Array;
+    expect(Array.from(advCover)).toEqual(Array.from(ADV_COVER));
+    const advCoverStat = await vfs.stat("/home/Random_Variable/adventures/Cover Adventure/folder.jpg");
+    expect(advCoverStat.metadata).toEqual({ extension: "jpg", mimeType: "image/png", binary: true });
+
+    await expect(
+      vfs.stat("/home/Random_Variable/scenarios/Plain Scenario/folder.jpg")
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(
+      vfs.writeFile("/home/Random_Variable/scenarios/Cover Scenario/folder.jpg", SCN_COVER)
+    ).rejects.toMatchObject({ code: "EROFS" });
+
+    expect(gqlCalls).not.toContain("GetScenarioDetails");
+    expect(gqlCalls).not.toContain("GetGameplayAdventure");
+  });
+
+  it("populates /home with followingUsernames, followers, extraCreators, and supports mkdir /home/<username> pin", async () => {
+    const graphql: GraphQLTransport = {
+      async request<T>(operationName: string, _query: string, variables: Record<string, unknown> = {}): Promise<T> {
+        if (operationName === "UserContextGetUser") {
+          return {
+            user: {
+              id: "user-524",
+              username: "Random_Variable",
+              createdAt: "2026-01-01T00:00:00.000Z",
+              followingUsernames: ["LewdLeah", "random_variable"],
+              followers: [{ id: "f1", title: "Ashantikari" }]
+            }
+          } as T;
+        }
+        if (operationName === "GetPublicUser") {
+          if (variables.username === "FreshCreator") {
+            return {
+              user: { id: "u-99", username: "FreshCreator", createdAt: "2026-01-01T00:00:00.000Z" }
+            } as T;
+          }
+          return { user: null } as T;
+        }
+        throw new Error(`Unexpected GraphQL op: ${operationName}`);
+      }
+    };
+
+    const driver = new AidDriver({
+      transport: graphql,
+      extraCreators: ["PinnedAuthor"]
+    });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    const homeNames = (await vfs.readdir("/home")).map((e) => e.name);
+    expect(homeNames).toEqual(["Ashantikari", "LewdLeah", "PinnedAuthor", "Random_Variable"]);
+
+    await vfs.mkdir("/home/FreshCreator");
+    const afterPin = (await vfs.readdir("/home")).map((e) => e.name);
+    expect(afterPin).toEqual([
+      "Ashantikari",
+      "FreshCreator",
+      "LewdLeah",
+      "PinnedAuthor",
+      "Random_Variable"
+    ]);
+
+    await expect(vfs.mkdir("/home/LewdLeah")).rejects.toMatchObject({ code: "EEXIST" });
+    await expect(vfs.mkdir("/home/NoSuchUser")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("applies user.settings.contentRatingFilters and SNX_AID_CONTENT_RATINGS override to creator/search queries", async () => {
+    const searchInputs: Array<Record<string, unknown>> = [];
+    const graphql: GraphQLTransport = {
+      async request<T>(operationName: string, _query: string, variables: Record<string, unknown> = {}): Promise<T> {
+        if (operationName === "UserContextGetUser") {
+          return {
+            user: {
+              id: "user-524",
+              username: "Random_Variable",
+              settings: {
+                safeSearch: false,
+                safeModeSetting: "mature",
+                contentRatingFilters: ["Unrated", "Mature"]
+              }
+            }
+          } as T;
+        }
+        if (operationName === "GetPublicUser") {
+          return { user: { id: "u-noctys", username: "Noctys" } } as T;
+        }
+        if (operationName === "SearchMyContent") {
+          const input = (variables.input ?? {}) as Record<string, unknown>;
+          searchInputs.push(input);
+          const ratings = (input.contentRatingFilters as string[]) ?? [];
+          if (!ratings.includes("Unrated")) {
+            return { search: { total: 0, hasMore: false, items: [] } } as T;
+          }
+          return {
+            search: {
+              total: 1,
+              hasMore: false,
+              items: [
+                {
+                  id: "7839889",
+                  shortId: "NuZgqqqtQXjD",
+                  title: "The Host",
+                  contentType: "scenario",
+                  user: { id: "u-noctys", username: "Noctys" }
+                }
+              ]
+            }
+          } as T;
+        }
+        throw new Error(`Unexpected GraphQL op: ${operationName}`);
+      }
+    };
+
+    const driver = new AidDriver({ transport: graphql });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    const creatorScns = await vfs.readdir("/home/Noctys/scenarios");
+    expect(creatorScns.map((e) => e.name)).toEqual(["The Host"]);
+    expect(searchInputs[0].contentRatingFilters).toEqual(["Everyone", "Teen", "Unrated", "Mature"]);
+
+    // Explicit SNX_AID_CONTENT_RATINGS override via bindEnv
+    const envDriver = new AidDriver({ transport: graphql });
+    envDriver.bindEnv((k) => (k === "SNX_AID_CONTENT_RATINGS" ? "Everyone,Teen" : undefined));
+    const vfs2 = new SchemanixVFS({ disableRateLimiting: true });
+    vfs2.mount("/", envDriver);
+    const filteredScns = await vfs2.readdir("/home/Noctys/scenarios");
+    expect(filteredScns).toEqual([]);
+    expect(searchInputs[1].contentRatingFilters).toEqual(["Everyone", "Teen"]);
   });
 });

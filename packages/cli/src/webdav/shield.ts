@@ -5,14 +5,12 @@
  *   editors performing write-temp + MOVE commit cleanly as one atomic VFS writeFile.
  */
 
-const EXACT_OS_PROBES = new Set([
+const UNCONDITIONAL_OS_PROBES = new Set([
   "desktop.ini",
   "thumbs.db",
   "ehthumbs.db",
   "ehthumbs_vista.db",
   "autorun.inf",
-  "folder.jpg",
-  "folder.gif",
   ".ds_store",
   ".localized",
   ".spotlight-v100",
@@ -23,20 +21,44 @@ const EXACT_OS_PROBES = new Set([
   "icon\u240d"
 ]);
 
+const CONDITIONAL_FOLDER_COVER_PROBES = new Set(["folder.jpg", "folder.gif"]);
+
+export interface OsProbeCheckOptions {
+  /**
+   * When true, `folder.jpg` / `folder.gif` are not short-circuited unconditionally so WebDAV
+   * path resolution can serve genuine cover thumbnails in directories that expose them.
+   */
+  allowFolderCover?: boolean;
+}
+
+/**
+ * Returns true if `name` is a conditional Windows Explorer folder cover filename.
+ */
+export function isFolderCoverProbeFilename(name: string): boolean {
+  if (!name) return false;
+  return CONDITIONAL_FOLDER_COVER_PROBES.has(name.toLowerCase());
+}
+
 /**
  * Returns true if `name` is a known Windows/macOS desktop metadata probe filename.
  */
-export function isOsProbeFilename(name: string): boolean {
+export function isOsProbeFilename(name: string, options: OsProbeCheckOptions = {}): boolean {
   if (!name) return false;
   if (name.startsWith("._")) return true;
-  return EXACT_OS_PROBES.has(name.toLowerCase());
+  const lower = name.toLowerCase();
+  if (UNCONDITIONAL_OS_PROBES.has(lower)) return true;
+  if (!options.allowFolderCover && CONDITIONAL_FOLDER_COVER_PROBES.has(lower)) return true;
+  return false;
 }
 
 /**
  * Returns true if any segment in `segments` is a desktop metadata probe filename.
  */
-export function hasOsProbeSegment(segments: ReadonlyArray<string>): boolean {
-  return segments.some((seg) => isOsProbeFilename(seg));
+export function hasOsProbeSegment(
+  segments: ReadonlyArray<string>,
+  options: OsProbeCheckOptions = {}
+): boolean {
+  return segments.some((seg) => isOsProbeFilename(seg, options));
 }
 
 const TEMP_SAVE_PATTERNS: RegExp[] = [
