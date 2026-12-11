@@ -40,6 +40,23 @@ jobs:
           tar xzf "$archive" mcp-publisher
           rm -f "$archive" "$archive.sigstore.json"
 
+      - name: Wait for npm package version
+        run: |
+          set -euo pipefail
+          pkg="$(jq -r '.packages[0].identifier' server.json)"
+          ver="$(jq -r '.packages[0].version' server.json)"
+          url="https://registry.npmjs.org/${pkg}/${ver}"
+          for i in $(seq 1 18); do
+            if curl --fail --silent --output /dev/null "$url"; then
+              echo "Found ${pkg}@${ver} on npm."
+              exit 0
+            fi
+            echo "Waiting for ${pkg}@${ver} on npm (attempt $i/18)..."
+            sleep 10
+          done
+          echo "::error::Timed out waiting for ${pkg}@${ver} on npm ($url)"
+          exit 1
+
       - name: Authenticate via GitHub OIDC
         run: ./mcp-publisher login github-oidc
 
