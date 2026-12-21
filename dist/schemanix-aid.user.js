@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Schemanix Terminal for AI Dungeon
-// @version      0.6.5
+// @version      0.6.6
 // @description  Lazy-loaded scoped Xterm.js POSIX & JSON-tree virtual filesystem shell over AI Dungeon (companion to AID-QoL-Tool or standalone).
 // @author       Randy Viosca
 // @match        https://aidungeon.com/*
@@ -15902,8 +15902,8 @@ WARNING: This link could potentially be dangerous`)) {
           }
           return;
         }
-        if (area === "adventures" || area === "scenarios") {
-          const isScenario = area === "scenarios";
+        if (area === "adventures" || area === "scenarios" || area === "scripts") {
+          const isScenario = area === "scenarios" || area === "scripts";
           if (segments.length === 3) {
             if (isSelf) {
               if (isScenario) this.scenariosCache = void 0;
@@ -16088,6 +16088,41 @@ WARNING: This link could potentially be dangerous`)) {
       const username = raw.replace(/[/\\\0]+/g, "_");
       return { username, homePath: `/home/${username}` };
     }
+    async resolveScriptsSymlinkDir(scriptItems, owner, segments, norm, followFinalSymlink, signal, depth, skipDirEntrySizes) {
+      const mapped = buildContainerDirMap(scriptItems);
+      if (segments.length === 3) {
+        return {
+          kind: "dir",
+          modeTag: "d:dir",
+          owner,
+          entries: mapped.map(({ dirName, item }) => ({
+            name: dirName,
+            type: "symlink",
+            target: `../scenarios/${dirName}`,
+            mtime: parseDate2(item.updatedAt ?? item.createdAt),
+            modeTag: "link",
+            owner,
+            entityId: item.shortId
+          }))
+        };
+      }
+      const match = mapped.find((m) => m.dirName === segments[3]) ?? mapped.find((m) => m.item.shortId === segments[3]);
+      if (!match) {
+        throw VFSError.enoent(norm);
+      }
+      if (segments.length === 4 && !followFinalSymlink) {
+        return {
+          kind: "symlink",
+          target: `../scenarios/${match.dirName}`,
+          mtime: parseDate2(match.item.updatedAt ?? match.item.createdAt),
+          modeTag: "link",
+          owner,
+          entityId: match.item.shortId
+        };
+      }
+      const targetAbs = joinPath(`/home/${owner}/scenarios/${match.dirName}`, ...segments.slice(4));
+      return this.resolveNode(targetAbs, followFinalSymlink, signal, depth + 1, skipDirEntrySizes);
+    }
     async listCatalog(contentType, signal) {
       const cache = contentType === "adventure" ? this.adventuresCache : this.scenariosCache;
       const hit = this.getCached(cache);
@@ -16108,8 +16143,24 @@ WARNING: This link could potentially be dangerous`)) {
       if (currentUsername) {
         input.username = currentUsername;
       }
-      const searchRes = await this.sdk.searchContent(input, signal);
-      const fetchedItems = (searchRes?.items ?? []).filter((item) => {
+      const fetchScenarioWithScripts = async (baseInput) => {
+        const [regRes, scriptRes] = await Promise.all([
+          this.sdk.searchContent(baseInput, signal),
+          this.sdk.searchContent({ ...baseInput, isScript: true }, signal).catch(() => null)
+        ]);
+        const byId = /* @__PURE__ */ new Map();
+        for (const item of regRes?.items ?? []) {
+          if (item?.shortId) byId.set(item.shortId, item);
+        }
+        for (const item of scriptRes?.items ?? []) {
+          if (!item?.shortId) continue;
+          const prev = byId.get(item.shortId);
+          byId.set(item.shortId, prev ? { ...prev, ...item, isScript: true } : { ...item, isScript: true });
+        }
+        return Array.from(byId.values());
+      };
+      const rawItems = contentType === "scenario" ? await fetchScenarioWithScripts(input) : (await this.sdk.searchContent(input, signal))?.items ?? [];
+      const fetchedItems = rawItems.filter((item) => {
         if (!item?.shortId) return false;
         if (contentType === "scenario" && currentUsername && item.user?.username && item.user.username.toLowerCase() !== currentUsername.toLowerCase()) {
           return false;
@@ -16209,19 +16260,36 @@ WARNING: This link could potentially be dangerous`)) {
       const hit = this.getCached(this.creatorCatalogCache.get(cacheKey));
       if (hit !== void 0) return hit;
       const contentRatingFilters = await this.resolveContentRatingFilters(signal);
-      const searchRes = await this.sdk.searchContent(
-        {
-          username,
-          profileSurface: true,
-          published: true,
-          contentType,
-          limit: this.searchLimit,
-          offset: 0,
-          ...contentRatingFilters ? { contentRatingFilters } : {}
-        },
-        signal
-      );
-      const items = (searchRes?.items ?? []).filter(
+      const baseInput = {
+        username,
+        profileSurface: true,
+        published: true,
+        contentType,
+        limit: this.searchLimit,
+        offset: 0,
+        ...contentRatingFilters ? { contentRatingFilters } : {}
+      };
+      let rawItems;
+      if (contentType === "scenario") {
+        const [regRes, scriptRes] = await Promise.all([
+          this.sdk.searchContent(baseInput, signal),
+          this.sdk.searchContent({ ...baseInput, isScript: true }, signal).catch(() => null)
+        ]);
+        const byId = /* @__PURE__ */ new Map();
+        for (const item of regRes?.items ?? []) {
+          if (item?.shortId) byId.set(item.shortId, item);
+        }
+        for (const item of scriptRes?.items ?? []) {
+          if (!item?.shortId) continue;
+          const prev = byId.get(item.shortId);
+          byId.set(item.shortId, prev ? { ...prev, ...item, isScript: true } : { ...item, isScript: true });
+        }
+        rawItems = Array.from(byId.values());
+      } else {
+        const searchRes = await this.sdk.searchContent(baseInput, signal);
+        rawItems = searchRes?.items ?? [];
+      }
+      const items = rawItems.filter(
         (item) => Boolean(item?.shortId && !item.deletedAt)
       );
       this.creatorCatalogCache.set(cacheKey, this.makeTimed(items));
@@ -17272,6 +17340,7 @@ WARNING: This link could potentially be dangerous`)) {
                 { name: "images", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
                 { name: "profile", type: "file", size: byteLength2(profileText2), mtime, modeTag: "j:ro", owner: currentUsername },
                 { name: "scenarios", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
+                { name: "scripts", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
                 { name: "settings", type: "file", size: byteLength2(settingsText), mtime, modeTag: "j:rw", owner: currentUsername },
                 { name: "trash", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername }
               ]
@@ -17322,6 +17391,21 @@ WARNING: This link could potentially be dangerous`)) {
               return this.resolveNode(targetAbs, followFinalSymlink, signal, depth + 1);
             }
             throw VFSError.enoent(norm);
+          }
+          if (area2 === "scripts") {
+            const items = (await this.listCatalog("scenario", signal)).filter(
+              (item) => !item.deletedAt && Boolean(item.isScript)
+            );
+            return this.resolveScriptsSymlinkDir(
+              items,
+              currentUsername,
+              segments,
+              norm,
+              followFinalSymlink,
+              signal,
+              depth,
+              skipDirEntrySizes
+            );
           }
           if (area2 === "adventures" || area2 === "scenarios") {
             const contentType = area2 === "adventures" ? "adventure" : "scenario";
@@ -17541,13 +17625,29 @@ WARNING: This link could potentially be dangerous`)) {
             entries: [
               { name: "adventures", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir", owner: canonicalUser },
               { name: "profile", type: "file", size: byteLength2(profileText), mtime: userMtime, modeTag: "j:ro", owner: canonicalUser },
-              { name: "scenarios", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir", owner: canonicalUser }
+              { name: "scenarios", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir", owner: canonicalUser },
+              { name: "scripts", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir", owner: canonicalUser }
             ]
           };
         }
         const area = segments[2];
         if (area === "profile" && segments.length === 3) {
           return { kind: "file", content: profileText, mtime: userMtime, modeTag: "j:ro", owner: canonicalUser, entityId: pubUser.id };
+        }
+        if (area === "scripts") {
+          const scriptItems = (await this.listCreatorCatalog(canonicalUser, "scenario", signal)).filter(
+            (item) => Boolean(item.isScript)
+          );
+          return this.resolveScriptsSymlinkDir(
+            scriptItems,
+            canonicalUser,
+            segments,
+            norm,
+            followFinalSymlink,
+            signal,
+            depth,
+            skipDirEntrySizes
+          );
         }
         if (area === "adventures" || area === "scenarios") {
           const isScenario = area === "scenarios";
@@ -17604,7 +17704,8 @@ WARNING: This link could potentially be dangerous`)) {
             owner: "root",
             entries: [
               { name: "by-id", type: "directory", size: 0, modeTag: "d:dir", owner: "root" },
-              { name: "scenarios", type: "directory", size: 0, modeTag: "d:dir", owner: "root" }
+              { name: "scenarios", type: "directory", size: 0, modeTag: "d:dir", owner: "root" },
+              { name: "scripts", type: "directory", size: 0, modeTag: "d:dir", owner: "root" }
             ]
           };
         }
@@ -17653,7 +17754,10 @@ WARNING: This link could potentially be dangerous`)) {
           }
           throw VFSError.enoent(norm);
         }
-        if (segments[1] === "scenarios") {
+        if (segments[1] === "scenarios" || segments[1] === "scripts") {
+          const scriptsOnly = segments[1] === "scripts";
+          const lanePrefix = scriptsOnly ? "scripts:" : "";
+          const extraLaneInput = scriptsOnly ? { isScript: true } : {};
           if (segments.length === 2) {
             return {
               kind: "dir",
@@ -17673,7 +17777,7 @@ WARNING: This link could potentially be dangerous`)) {
           let items = null;
           let containerOffset = 3;
           if (lane === "popular" || lane === "trending" || lane === "newest") {
-            items = await this.listSearchLane(`lane:${lane}`, { sortOrder: lane }, signal);
+            items = await this.listSearchLane(`${lanePrefix}lane:${lane}`, { sortOrder: lane, ...extraLaneInput }, signal);
             containerOffset = 3;
           } else if (lane === "by-tag") {
             if (segments.length === 3) {
@@ -17688,8 +17792,8 @@ WARNING: This link could potentially be dangerous`)) {
             const tag = segments[3];
             this.visitedSearchTags.add(tag);
             items = await this.listSearchLane(
-              `tag:${tag}`,
-              { tags: [tag], sortOrder: "popular" },
+              `${lanePrefix}tag:${tag}`,
+              { tags: [tag], sortOrder: "popular", ...extraLaneInput },
               signal
             );
             containerOffset = 4;
@@ -17705,7 +17809,11 @@ WARNING: This link could potentially be dangerous`)) {
             }
             const term = segments[3];
             this.visitedSearchQueries.add(term);
-            items = await this.listSearchLane(`query:${term}`, { searchTerm: term }, signal);
+            items = await this.listSearchLane(
+              `${lanePrefix}query:${term}`,
+              { searchTerm: term, ...extraLaneInput },
+              signal
+            );
             containerOffset = 4;
           }
           if (!items) {
@@ -30497,12 +30605,25 @@ WARNING: This link could potentially be dangerous`)) {
       const normalizedArgs = args.flatMap((a) => /^-\d+$/.test(a) ? ["-n", a.slice(1)] : [a]);
       const parsed = parsePosixFlags(
         normalizedArgs,
-        isHead ? { "lines|n=s": "10" } : { "lines|n=s": "10", "follow|f": false, "sleep-interval|s=s": "3" }
+        isHead ? { "lines|n=s": "10", "bytes|c=s": "" } : { "lines|n=s": "10", "bytes|c=s": "", "follow|f": false, "sleep-interval|s=s": "3" }
       );
       if (parsed.errors.length > 0) {
         ctx.writeErr(`${cmdName}: ${parsed.errors.join("; ")}
 `);
         return 2;
+      }
+      const useBytes = parsed.isPresent("bytes");
+      let byteCount = 0;
+      let fromStartByteOffset = false;
+      if (useBytes) {
+        const rawBytes = String(parsed.flags.bytes || "").trim();
+        fromStartByteOffset = !isHead && rawBytes.startsWith("+");
+        byteCount = Number.parseInt(fromStartByteOffset ? rawBytes.slice(1) : rawBytes, 10);
+        if (!Number.isFinite(byteCount) || byteCount < 0) {
+          ctx.writeErr(`${cmdName}: invalid number of bytes: '${rawBytes}'
+`);
+          return 2;
+        }
       }
       const lineCount = Number.parseInt(String(parsed.flags.lines || "10"), 10);
       if (!Number.isFinite(lineCount) || lineCount < 0) {
@@ -30517,7 +30638,20 @@ WARNING: This link could potentially be dangerous`)) {
 `);
         return 2;
       }
+      const encoder = new TextEncoder();
       const sliceText = (text) => {
+        if (useBytes) {
+          const bytes = encoder.encode(text);
+          if (isHead) {
+            return batchTextDecoder.decode(bytes.slice(0, byteCount));
+          }
+          if (fromStartByteOffset) {
+            const start = Math.max(0, byteCount - 1);
+            return batchTextDecoder.decode(bytes.slice(start));
+          }
+          if (byteCount === 0) return "";
+          return batchTextDecoder.decode(bytes.slice(-byteCount));
+        }
         if (lineCount === 0) return "";
         const hasTrailing = text.endsWith("\n");
         const lines = text.split(/\r?\n/);
@@ -31916,7 +32050,9 @@ No issue/discussion link needed.
         "number|n": false,
         "json|j": false,
         "yaml|y": false,
-        "toon|t": false
+        "toon|t": false,
+        "offset=i": 0,
+        "bytes=i": -1
       });
       if (parsed.errors.length > 0) {
         ctx.writeErr(`cat: ${parsed.errors.join("; ")}
@@ -31927,14 +32063,31 @@ No issue/discussion link needed.
       const asJson = Boolean(parsed.flags.json);
       const asYaml = Boolean(parsed.flags.yaml);
       const asToon = Boolean(parsed.flags.toon);
+      const byteOffset = Number(parsed.flags.offset ?? 0);
+      const byteLength3 = Number(parsed.flags.bytes ?? -1);
+      if (byteOffset < 0 || !Number.isFinite(byteOffset)) {
+        ctx.writeErr("cat: --offset must be a non-negative integer\n");
+        return 2;
+      }
+      if (parsed.isPresent("bytes") && byteLength3 < 0 || !Number.isFinite(byteLength3)) {
+        ctx.writeErr("cat: --bytes must be a non-negative integer\n");
+        return 2;
+      }
       if ([asJson, asYaml, asToon].filter(Boolean).length > 1) {
         ctx.writeErr("cat: cannot combine multiple format flags (-j, -y, -t)\n");
         return 2;
       }
       let lineCounter = 1;
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
       const emitText = (text) => {
         let rendered = text;
-        if (tryParseJsonStructure(text).ok) {
+        if (byteOffset > 0 || byteLength3 >= 0) {
+          const rawBytes = encoder.encode(text);
+          const start = Math.min(rawBytes.byteLength, Math.floor(byteOffset));
+          const end = byteLength3 >= 0 ? Math.min(rawBytes.byteLength, start + Math.floor(byteLength3)) : rawBytes.byteLength;
+          rendered = decoder.decode(rawBytes.subarray(start, end));
+        } else if (tryParseJsonStructure(text).ok) {
           const fmt = asJson ? "json" : asYaml ? "yaml" : asToon ? "toon" : resolveSessionOutputFormat(ctx);
           if (fmt === "yaml") {
             rendered = convertJsonYaml(text, "json", "yaml");
@@ -31984,6 +32137,7 @@ No issue/discussion link needed.
       const parsed = parsePosixFlags(args, {
         "ignore-case|i": false,
         "line-number|n": false,
+        "only-matching|o": false,
         "recursive|r": false,
         "dereference-recursive|R": false,
         "invert-match|v": false,
@@ -32003,6 +32157,7 @@ No issue/discussion link needed.
       const fileArgs = parsed.operands.slice(1);
       const ignoreCase = Boolean(parsed.flags["ignore-case"]);
       const showLineNum = Boolean(parsed.flags["line-number"]);
+      const onlyMatching = Boolean(parsed.flags["only-matching"]);
       const recursive = Boolean(parsed.flags.recursive);
       const derefRecursive = Boolean(parsed.flags["dereference-recursive"]);
       const invert = Boolean(parsed.flags["invert-match"]);
@@ -32040,8 +32195,18 @@ No issue/discussion link needed.
             if (label) prefixParts.push(label);
             if (showLineNum) prefixParts.push(String(i + 1));
             const prefix = prefixParts.length > 0 ? `${prefixParts.join(":")}:` : "";
-            ctx.writeOut(`${prefix}${line}
+            if (onlyMatching && !invert) {
+              const gRegex = new RegExp(regex.source, `${ignoreCase ? "i" : ""}g`);
+              let m;
+              while ((m = gRegex.exec(line)) !== null) {
+                ctx.writeOut(`${prefix}${m[0]}
 `);
+                if (m[0].length === 0) gRegex.lastIndex++;
+              }
+            } else {
+              ctx.writeOut(`${prefix}${line}
+`);
+            }
           }
         }
         if (countOnly) {
@@ -32148,7 +32313,17 @@ No issue/discussion link needed.
       ctx.writeOut("\x1B[2J\x1B[H");
       return 0;
     });
-    map2.set("history", async (_args, ctx) => {
+    map2.set("history", async (args, ctx) => {
+      const parsed = parsePosixFlags(args, { c: { name: "c", hasArg: false } });
+      if (parsed.errors.length > 0) {
+        ctx.writeErr(`history: ${parsed.errors.join("; ")}
+`);
+        return 2;
+      }
+      if (parsed.flags.c) {
+        ctx.session.clearHistory();
+        return 0;
+      }
       const lines = ctx.session.history.map((cmd, idx) => `${String(idx + 1).padStart(5, " ")}  ${cmd}`);
       if (lines.length > 0) {
         ctx.writeOut(lines.join("\n") + "\n");
@@ -33753,6 +33928,8 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
     return map2;
   }
   var textDecoder32 = new TextDecoder();
+  var HISTORY_STORAGE_KEY = "schemanix:history";
+  var MAX_HISTORY_ENTRIES = 500;
   var ShellSession = class {
     vfs;
     env;
@@ -33791,6 +33968,19 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
       this.readPagerActionHook = options.readPagerAction;
       this.confirmHook = options.confirm;
       this.openEditorHook = options.openEditor;
+      if (this.persistence) {
+        try {
+          const rawHistory = this.persistence.getItem(HISTORY_STORAGE_KEY);
+          if (rawHistory) {
+            const parsed = JSON.parse(rawHistory);
+            if (Array.isArray(parsed)) {
+              const entries = parsed.filter((item) => typeof item === "string" && item.trim().length > 0).slice(-MAX_HISTORY_ENTRIES);
+              this.history.push(...entries);
+            }
+          }
+        } catch {
+        }
+      }
       const home = normalizePath(options.home ?? "/");
       this.cwd = normalizePath(options.cwd ?? "/");
       this.env = {
@@ -34556,6 +34746,15 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
 `, signal);
       return { targetPath: rcPath };
     }
+    clearHistory() {
+      this.history.length = 0;
+      if (this.persistence) {
+        try {
+          this.persistence.removeItem?.(HISTORY_STORAGE_KEY);
+        } catch {
+        }
+      }
+    }
     async execute(commandLine, options = {}) {
       const trimmed = commandLine.trim();
       if (!trimmed) {
@@ -34563,6 +34762,15 @@ ${dirCount} director${dirCount === 1 ? "y" : "ies"}, ${fileCount} file${fileCoun
       }
       if (options.recordHistory !== false) {
         this.history.push(trimmed);
+        if (this.history.length > MAX_HISTORY_ENTRIES) {
+          this.history.splice(0, this.history.length - MAX_HISTORY_ENTRIES);
+        }
+        if (this.persistence) {
+          try {
+            this.persistence.setItem(HISTORY_STORAGE_KEY, JSON.stringify(this.history));
+          } catch {
+          }
+        }
       }
       let statements;
       try {
@@ -36894,7 +37102,7 @@ ${completions.join("  ")}\r
   };
 
   // src/index.ts
-  var SCHEMANIX_WEB_VERSION = "0.6.5";
+  var SCHEMANIX_WEB_VERSION = "0.6.6";
   var DEFAULT_TOGGLE_HOTKEY = "Alt+Ctrl+`";
   function resolveWebConfig(config = {}) {
     return {

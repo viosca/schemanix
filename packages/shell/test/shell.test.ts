@@ -2250,4 +2250,63 @@ describe("@schemanix/shell", () => {
     expect(manFb.stdout.toLowerCase()).not.toContain("adventure");
     expect(manFb.stdout.toLowerCase()).not.toContain("wikipedia");
   });
+
+  it("persists command history across ShellSession restarts via KeyValuePersistence and supports history -c", async () => {
+    const store = new Map<string, string>();
+    const persistence = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      }
+    };
+
+    const s1 = new ShellSession({ vfs: createTestSession().vfs, persistence });
+    await s1.execute("pwd");
+    await s1.execute("ls /");
+    expect(s1.history).toEqual(["pwd", "ls /"]);
+
+    // Simulate page reload / new ShellSession sharing same persistence
+    const s2 = new ShellSession({ vfs: createTestSession().vfs, persistence });
+    expect(s2.history).toEqual(["pwd", "ls /"]);
+    const histOut = await s2.execute("history");
+    expect(histOut.stdout).toContain("1  pwd");
+    expect(histOut.stdout).toContain("2  ls /");
+
+    await s2.execute("history -c");
+    expect(s2.history).toEqual([]);
+    expect(store.has("schemanix:history")).toBe(false);
+  });
+
+  it("supports head/tail -c byte slicing, cat --offset/--bytes, and grep -o on single-line minified content", async () => {
+    const base = createTestSession();
+    const localDriver = new MemoryHostDriver();
+    (base.vfs as SchemanixVFS).mount("/local", localDriver);
+    const session = new ShellSession({ vfs: base.vfs, cwd: "/local" });
+
+    const minified = `${"a".repeat(20)}function bv2SyncSettingsCard(a){return a}${ "b".repeat(20)}`;
+    await base.vfs.writeFile("/local/min.js", minified, "utf-8");
+
+    const headC = await session.execute("head -c 10 /local/min.js");
+    expect(headC.exitCode).toBe(0);
+    expect(headC.stdout).toBe("a".repeat(10));
+
+    const tailC = await session.execute("tail -c 10 /local/min.js");
+    expect(tailC.exitCode).toBe(0);
+    expect(tailC.stdout).toBe("b".repeat(10));
+
+    const tailPlus = await session.execute("tail -c +21 /local/min.js");
+    expect(tailPlus.exitCode).toBe(0);
+    expect(tailPlus.stdout.startsWith("function bv2SyncSettingsCard")).toBe(true);
+
+    const catSlice = await session.execute("cat --offset 20 --bytes 28 /local/min.js");
+    expect(catSlice.exitCode).toBe(0);
+    expect(catSlice.stdout).toBe("function bv2SyncSettingsCard");
+
+    const grepO = await session.execute('grep -o "bv2[A-Za-z0-9_]+\\([^)]*\\)" /local/min.js');
+    expect(grepO.exitCode).toBe(0);
+    expect(grepO.stdout).toBe("bv2SyncSettingsCard(a)\n");
+  });
 });

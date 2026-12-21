@@ -2,6 +2,15 @@
 
 All notable changes to Schemanix are documented in this file.
 
+## [0.6.6] - 2026-12-21
+
+### Added
+* **Shell byte-slicing & match-only `grep -o`** (`@schemanix/shell`):
+  * Added `head -c <N>` and `tail -c <N|+N>` byte-level slicing in `live-tools.ts` for single-line/minified files exceeding line output caps.
+  * Added `cat --offset <N> --bytes <N>` slice support and `grep -o` (`--only-matching`) in `builtins.ts`.
+* **`scripts/` symlink lane** (`@schemanix/driver-aid`):
+  * Exposed `/home/<user>/scripts/` as symlinks into `../scenarios/<dirName>` in `AidDriver`.
+
 ## [0.6.5] - 2026-12-10
 
 ### Added

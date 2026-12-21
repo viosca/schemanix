@@ -2531,6 +2531,89 @@ describe("@schemanix/driver-aid", () => {
     vfs2.mount("/", envDriver);
     const filteredScns = await vfs2.readdir("/home/Noctys/scenarios");
     expect(filteredScns).toEqual([]);
-    expect(searchInputs[1].contentRatingFilters).toEqual(["Everyone", "Teen"]);
+    expect(searchInputs.at(-1)?.contentRatingFilters).toEqual(["Everyone", "Teen"]);
+  });
+
+  it("merges isScript: true items into creator scenarios, exposes /home/<user>/scripts, and supports /search/scripts", async () => {
+    const gqlCalls: Array<{ operationName: string; variables: Record<string, unknown> }> = [];
+    const graphql: GraphQLTransport = {
+      async request<T>(operationName: string, _query: string, variables: Record<string, unknown> = {}): Promise<T> {
+        gqlCalls.push({ operationName, variables });
+        if (operationName === "UserContextGetUser") {
+          return {
+            user: {
+              id: "user-1",
+              username: "SelfUser",
+              createdAt: "2026-01-01T00:00:00.000Z"
+            }
+          } as T;
+        }
+        if (operationName === "GetPublicUser") {
+          return {
+            user: {
+              id: "user-2",
+              username: "a_yapper",
+              createdAt: "2026-01-01T00:00:00.000Z"
+            }
+          } as T;
+        }
+        if (operationName === "SearchMyContent") {
+          const input = (variables.input ?? {}) as Record<string, unknown>;
+          if (input.isScript === true) {
+            return {
+              search: {
+                items: [
+                  {
+                    id: "scn-bonds",
+                    shortId: "RepPsnDwdRkg",
+                    title: "BONDS",
+                    contentType: "scenario",
+                    published: true,
+                    user: { id: "user-2", username: "a_yapper" }
+                  }
+                ]
+              }
+            } as T;
+          }
+          return {
+            search: {
+              items: [
+                {
+                  id: "scn-reg",
+                  shortId: "REG-1",
+                  title: "Regular Story",
+                  contentType: "scenario",
+                  published: true,
+                  user: { id: "user-2", username: "a_yapper" }
+                }
+              ]
+            }
+          } as T;
+        }
+        throw new Error(`Unexpected GraphQL op: ${operationName}`);
+      }
+    };
+
+    const driver = new AidDriver({ transport: graphql });
+    const vfs = new SchemanixVFS({ disableRateLimiting: true });
+    vfs.mount("/", driver);
+
+    const creatorScenarios = await vfs.readdir("/home/a_yapper/scenarios");
+    expect(creatorScenarios.map((e) => e.name)).toEqual(["Regular Story", "BONDS"]);
+    const bondsEntry = creatorScenarios.find((e) => e.name === "BONDS");
+    expect(bondsEntry?.metadata?.isScript).toBe(true);
+
+    const creatorScripts = await vfs.readdir("/home/a_yapper/scripts");
+    expect(creatorScripts.map((e) => e.name)).toEqual(["BONDS"]);
+    expect(await vfs.readlink("/home/a_yapper/scripts/BONDS")).toBe("../scenarios/BONDS");
+
+    const searchScripts = await vfs.readdir("/search/scripts/query/BONDS");
+    expect(searchScripts.map((e) => e.name)).toEqual(["BONDS"]);
+    const scriptQueryCall = gqlCalls.find(
+      (c) =>
+        c.operationName === "SearchMyContent" &&
+        (c.variables.input as Record<string, unknown>)?.searchTerm === "BONDS"
+    );
+    expect((scriptQueryCall?.variables.input as Record<string, unknown>)?.isScript).toBe(true);
   });
 });

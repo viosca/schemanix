@@ -287,12 +287,25 @@ export function createTailHandler(isHead: boolean): ShellCommandHandler {
     const parsed = parsePosixFlags(
       normalizedArgs,
       isHead
-        ? { "lines|n=s": "10" }
-        : { "lines|n=s": "10", "follow|f": false, "sleep-interval|s=s": "3" }
+        ? { "lines|n=s": "10", "bytes|c=s": "" }
+        : { "lines|n=s": "10", "bytes|c=s": "", "follow|f": false, "sleep-interval|s=s": "3" }
     );
     if (parsed.errors.length > 0) {
       ctx.writeErr(`${cmdName}: ${parsed.errors.join("; ")}\n`);
       return 2;
+    }
+
+    const useBytes = parsed.isPresent("bytes");
+    let byteCount = 0;
+    let fromStartByteOffset = false;
+    if (useBytes) {
+      const rawBytes = String(parsed.flags.bytes || "").trim();
+      fromStartByteOffset = !isHead && rawBytes.startsWith("+");
+      byteCount = Number.parseInt(fromStartByteOffset ? rawBytes.slice(1) : rawBytes, 10);
+      if (!Number.isFinite(byteCount) || byteCount < 0) {
+        ctx.writeErr(`${cmdName}: invalid number of bytes: '${rawBytes}'\n`);
+        return 2;
+      }
     }
 
     const lineCount = Number.parseInt(String(parsed.flags.lines || "10"), 10);
@@ -308,7 +321,20 @@ export function createTailHandler(isHead: boolean): ShellCommandHandler {
       return 2;
     }
 
+    const encoder = new TextEncoder();
     const sliceText = (text: string): string => {
+      if (useBytes) {
+        const bytes = encoder.encode(text);
+        if (isHead) {
+          return batchTextDecoder.decode(bytes.slice(0, byteCount));
+        }
+        if (fromStartByteOffset) {
+          const start = Math.max(0, byteCount - 1);
+          return batchTextDecoder.decode(bytes.slice(start));
+        }
+        if (byteCount === 0) return "";
+        return batchTextDecoder.decode(bytes.slice(-byteCount));
+      }
       if (lineCount === 0) return "";
       const hasTrailing = text.endsWith("\n");
       const lines = text.split(/\r?\n/);

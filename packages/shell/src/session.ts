@@ -135,6 +135,9 @@ const textDecoder = new TextDecoder();
 /**
  * Stateful POSIX-like shell session executing parsed Shell IR against a SchemanixFileSystem.
  */
+const HISTORY_STORAGE_KEY = "schemanix:history";
+const MAX_HISTORY_ENTRIES = 500;
+
 export class ShellSession {
   readonly vfs: SchemanixFileSystem;
   readonly env: Record<string, string>;
@@ -185,6 +188,23 @@ export class ShellSession {
     this.readPagerActionHook = options.readPagerAction;
     this.confirmHook = options.confirm;
     this.openEditorHook = options.openEditor;
+
+    if (this.persistence) {
+      try {
+        const rawHistory = this.persistence.getItem(HISTORY_STORAGE_KEY);
+        if (rawHistory) {
+          const parsed = JSON.parse(rawHistory);
+          if (Array.isArray(parsed)) {
+            const entries = parsed
+              .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+              .slice(-MAX_HISTORY_ENTRIES);
+            this.history.push(...entries);
+          }
+        }
+      } catch {
+        // Ignore malformed persisted history
+      }
+    }
 
     const home = normalizePath(options.home ?? "/");
     this.cwd = normalizePath(options.cwd ?? "/");
@@ -1127,6 +1147,17 @@ export class ShellSession {
     return { targetPath: rcPath };
   }
 
+  clearHistory(): void {
+    this.history.length = 0;
+    if (this.persistence) {
+      try {
+        this.persistence.removeItem?.(HISTORY_STORAGE_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }
+
   async execute(commandLine: string, options: ShellExecOptions = {}): Promise<ShellExecResult> {
     const trimmed = commandLine.trim();
     if (!trimmed) {
@@ -1135,6 +1166,16 @@ export class ShellSession {
 
     if (options.recordHistory !== false) {
       this.history.push(trimmed);
+      if (this.history.length > MAX_HISTORY_ENTRIES) {
+        this.history.splice(0, this.history.length - MAX_HISTORY_ENTRIES);
+      }
+      if (this.persistence) {
+        try {
+          this.persistence.setItem(HISTORY_STORAGE_KEY, JSON.stringify(this.history));
+        } catch {
+          // Ignore storage quota/serialization errors
+        }
+      }
     }
 
     let statements;

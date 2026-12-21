@@ -1352,7 +1352,9 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
       "number|n": false,
       "json|j": false,
       "yaml|y": false,
-      "toon|t": false
+      "toon|t": false,
+      "offset=i": 0,
+      "bytes=i": -1
     });
 
     if (parsed.errors.length > 0) {
@@ -1364,15 +1366,32 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     const asJson = Boolean(parsed.flags.json);
     const asYaml = Boolean(parsed.flags.yaml);
     const asToon = Boolean(parsed.flags.toon);
+    const byteOffset = Number(parsed.flags.offset ?? 0);
+    const byteLength = Number(parsed.flags.bytes ?? -1);
+    if (byteOffset < 0 || !Number.isFinite(byteOffset)) {
+      ctx.writeErr("cat: --offset must be a non-negative integer\n");
+      return 2;
+    }
+    if ((parsed.isPresent("bytes") && byteLength < 0) || !Number.isFinite(byteLength)) {
+      ctx.writeErr("cat: --bytes must be a non-negative integer\n");
+      return 2;
+    }
     if ([asJson, asYaml, asToon].filter(Boolean).length > 1) {
       ctx.writeErr("cat: cannot combine multiple format flags (-j, -y, -t)\n");
       return 2;
     }
     let lineCounter = 1;
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
 
     const emitText = (text: string) => {
       let rendered = text;
-      if (tryParseJsonStructure(text).ok) {
+      if (byteOffset > 0 || byteLength >= 0) {
+        const rawBytes = encoder.encode(text);
+        const start = Math.min(rawBytes.byteLength, Math.floor(byteOffset));
+        const end = byteLength >= 0 ? Math.min(rawBytes.byteLength, start + Math.floor(byteLength)) : rawBytes.byteLength;
+        rendered = decoder.decode(rawBytes.subarray(start, end));
+      } else if (tryParseJsonStructure(text).ok) {
         const fmt = asJson
           ? "json"
           : asYaml
@@ -1431,6 +1450,7 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     const parsed = parsePosixFlags(args, {
       "ignore-case|i": false,
       "line-number|n": false,
+      "only-matching|o": false,
       "recursive|r": false,
       "dereference-recursive|R": false,
       "invert-match|v": false,
@@ -1452,6 +1472,7 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     const fileArgs = parsed.operands.slice(1);
     const ignoreCase = Boolean(parsed.flags["ignore-case"]);
     const showLineNum = Boolean(parsed.flags["line-number"]);
+    const onlyMatching = Boolean(parsed.flags["only-matching"]);
     const recursive = Boolean(parsed.flags.recursive);
     const derefRecursive = Boolean(parsed.flags["dereference-recursive"]);
     const invert = Boolean(parsed.flags["invert-match"]);
@@ -1492,7 +1513,16 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
           if (label) prefixParts.push(label);
           if (showLineNum) prefixParts.push(String(i + 1));
           const prefix = prefixParts.length > 0 ? `${prefixParts.join(":")}:` : "";
-          ctx.writeOut(`${prefix}${line}\n`);
+          if (onlyMatching && !invert) {
+            const gRegex = new RegExp(regex.source, `${ignoreCase ? "i" : ""}g`);
+            let m: RegExpExecArray | null;
+            while ((m = gRegex.exec(line)) !== null) {
+              ctx.writeOut(`${prefix}${m[0]}\n`);
+              if (m[0].length === 0) gRegex.lastIndex++;
+            }
+          } else {
+            ctx.writeOut(`${prefix}${line}\n`);
+          }
         }
       }
 
@@ -1607,7 +1637,16 @@ export function createDefaultBuiltins(): Map<string, ShellCommandHandler> {
     return 0;
   });
 
-  map.set("history", async (_args, ctx) => {
+  map.set("history", async (args, ctx) => {
+    const parsed = parsePosixFlags(args, { c: { name: "c", hasArg: false } });
+    if (parsed.errors.length > 0) {
+      ctx.writeErr(`history: ${parsed.errors.join("; ")}\n`);
+      return 2;
+    }
+    if (parsed.flags.c) {
+      ctx.session.clearHistory();
+      return 0;
+    }
     const lines = ctx.session.history.map((cmd, idx) => `${String(idx + 1).padStart(5, " ")}  ${cmd}`);
     if (lines.length > 0) {
       ctx.writeOut(lines.join("\n") + "\n");

@@ -932,8 +932,8 @@ export class AidDriver implements SchemanixDriver {
         return;
       }
 
-      if (area === "adventures" || area === "scenarios") {
-        const isScenario = area === "scenarios";
+      if (area === "adventures" || area === "scenarios" || area === "scripts") {
+        const isScenario = area === "scenarios" || area === "scripts";
         if (segments.length === 3) {
           if (isSelf) {
             if (isScenario) this.scenariosCache = undefined;
@@ -1148,6 +1148,53 @@ export class AidDriver implements SchemanixDriver {
     return { username, homePath: `/home/${username}` };
   }
 
+  private async resolveScriptsSymlinkDir(
+    scriptItems: AidSearchItem[],
+    owner: string,
+    segments: string[],
+    norm: string,
+    followFinalSymlink: boolean,
+    signal: AbortSignal | undefined,
+    depth: number,
+    skipDirEntrySizes: boolean
+  ): Promise<VirtualNode> {
+    const mapped = buildContainerDirMap(scriptItems);
+    if (segments.length === 3) {
+      return {
+        kind: "dir",
+        modeTag: "d:dir",
+        owner,
+        entries: mapped.map(({ dirName, item }) => ({
+          name: dirName,
+          type: "symlink",
+          target: `../scenarios/${dirName}`,
+          mtime: parseDate(item.updatedAt ?? item.createdAt),
+          modeTag: "link",
+          owner,
+          entityId: item.shortId
+        }))
+      };
+    }
+    const match =
+      mapped.find((m) => m.dirName === segments[3]) ??
+      mapped.find((m) => m.item.shortId === segments[3]);
+    if (!match) {
+      throw VFSError.enoent(norm);
+    }
+    if (segments.length === 4 && !followFinalSymlink) {
+      return {
+        kind: "symlink",
+        target: `../scenarios/${match.dirName}`,
+        mtime: parseDate(match.item.updatedAt ?? match.item.createdAt),
+        modeTag: "link",
+        owner,
+        entityId: match.item.shortId
+      };
+    }
+    const targetAbs = joinPath(`/home/${owner}/scenarios/${match.dirName}`, ...segments.slice(4));
+    return this.resolveNode(targetAbs, followFinalSymlink, signal, depth + 1, skipDirEntrySizes);
+  }
+
   private async listCatalog(
     contentType: "adventure" | "scenario",
     signal?: AbortSignal
@@ -1174,11 +1221,37 @@ export class AidDriver implements SchemanixDriver {
       input.username = currentUsername;
     }
 
-    const searchRes = (await this.sdk.searchContent(input, signal)) as {
-      items?: AidSearchItem[] | null;
-    } | null;
+    const fetchScenarioWithScripts = async (
+      baseInput: Record<string, unknown>
+    ): Promise<AidSearchItem[]> => {
+      const [regRes, scriptRes] = await Promise.all([
+        this.sdk.searchContent(baseInput, signal) as Promise<{ items?: AidSearchItem[] | null } | null>,
+        this.sdk
+          .searchContent({ ...baseInput, isScript: true }, signal)
+          .catch(() => null) as Promise<{ items?: AidSearchItem[] | null } | null>
+      ]);
+      const byId = new Map<string, AidSearchItem>();
+      for (const item of regRes?.items ?? []) {
+        if (item?.shortId) byId.set(item.shortId, item);
+      }
+      for (const item of scriptRes?.items ?? []) {
+        if (!item?.shortId) continue;
+        const prev = byId.get(item.shortId);
+        byId.set(item.shortId, prev ? { ...prev, ...item, isScript: true } : { ...item, isScript: true });
+      }
+      return Array.from(byId.values());
+    };
 
-    const fetchedItems = (searchRes?.items ?? []).filter((item): item is AidSearchItem => {
+    const rawItems =
+      contentType === "scenario"
+        ? await fetchScenarioWithScripts(input)
+        : ((
+            (await this.sdk.searchContent(input, signal)) as {
+              items?: AidSearchItem[] | null;
+            } | null
+          )?.items ?? []);
+
+    const fetchedItems = rawItems.filter((item): item is AidSearchItem => {
       if (!item?.shortId) return false;
       if (
         contentType === "scenario" &&
@@ -1323,20 +1396,42 @@ export class AidDriver implements SchemanixDriver {
     if (hit !== undefined) return hit;
 
     const contentRatingFilters = await this.resolveContentRatingFilters(signal);
-    const searchRes = (await this.sdk.searchContent(
-      {
-        username,
-        profileSurface: true,
-        published: true,
-        contentType,
-        limit: this.searchLimit,
-        offset: 0,
-        ...(contentRatingFilters ? { contentRatingFilters } : {})
-      },
-      signal
-    )) as { items?: AidSearchItem[] | null } | null;
+    const baseInput: Record<string, unknown> = {
+      username,
+      profileSurface: true,
+      published: true,
+      contentType,
+      limit: this.searchLimit,
+      offset: 0,
+      ...(contentRatingFilters ? { contentRatingFilters } : {})
+    };
 
-    const items = (searchRes?.items ?? []).filter((item): item is AidSearchItem =>
+    let rawItems: AidSearchItem[];
+    if (contentType === "scenario") {
+      const [regRes, scriptRes] = await Promise.all([
+        this.sdk.searchContent(baseInput, signal) as Promise<{ items?: AidSearchItem[] | null } | null>,
+        this.sdk
+          .searchContent({ ...baseInput, isScript: true }, signal)
+          .catch(() => null) as Promise<{ items?: AidSearchItem[] | null } | null>
+      ]);
+      const byId = new Map<string, AidSearchItem>();
+      for (const item of regRes?.items ?? []) {
+        if (item?.shortId) byId.set(item.shortId, item);
+      }
+      for (const item of scriptRes?.items ?? []) {
+        if (!item?.shortId) continue;
+        const prev = byId.get(item.shortId);
+        byId.set(item.shortId, prev ? { ...prev, ...item, isScript: true } : { ...item, isScript: true });
+      }
+      rawItems = Array.from(byId.values());
+    } else {
+      const searchRes = (await this.sdk.searchContent(baseInput, signal)) as {
+        items?: AidSearchItem[] | null;
+      } | null;
+      rawItems = searchRes?.items ?? [];
+    }
+
+    const items = rawItems.filter((item): item is AidSearchItem =>
       Boolean(item?.shortId && !item.deletedAt)
     );
     this.creatorCatalogCache.set(cacheKey, this.makeTimed(items));
@@ -2588,6 +2683,7 @@ export class AidDriver implements SchemanixDriver {
               { name: "images", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
               { name: "profile", type: "file", size: byteLength(profileText), mtime, modeTag: "j:ro", owner: currentUsername },
               { name: "scenarios", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
+              { name: "scripts", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername },
               { name: "settings", type: "file", size: byteLength(settingsText), mtime, modeTag: "j:rw", owner: currentUsername },
               { name: "trash", type: "directory", size: 0, mtime, modeTag: "d:dir", owner: currentUsername }
             ]
@@ -2639,6 +2735,22 @@ export class AidDriver implements SchemanixDriver {
             return this.resolveNode(targetAbs, followFinalSymlink, signal, depth + 1);
           }
           throw VFSError.enoent(norm);
+        }
+
+        if (area === "scripts") {
+          const items = (await this.listCatalog("scenario", signal)).filter(
+            (item) => !item.deletedAt && Boolean(item.isScript)
+          );
+          return this.resolveScriptsSymlinkDir(
+            items,
+            currentUsername,
+            segments,
+            norm,
+            followFinalSymlink,
+            signal,
+            depth,
+            skipDirEntrySizes
+          );
         }
 
         if (area === "adventures" || area === "scenarios") {
@@ -2881,7 +2993,8 @@ export class AidDriver implements SchemanixDriver {
           entries: [
             { name: "adventures", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir", owner: canonicalUser },
             { name: "profile", type: "file", size: byteLength(profileText), mtime: userMtime, modeTag: "j:ro", owner: canonicalUser },
-            { name: "scenarios", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir", owner: canonicalUser }
+            { name: "scenarios", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir", owner: canonicalUser },
+            { name: "scripts", type: "directory", size: 0, mtime: userMtime, modeTag: "d:dir", owner: canonicalUser }
           ]
         };
       }
@@ -2889,6 +3002,22 @@ export class AidDriver implements SchemanixDriver {
       const area = segments[2];
       if (area === "profile" && segments.length === 3) {
         return { kind: "file", content: profileText, mtime: userMtime, modeTag: "j:ro", owner: canonicalUser, entityId: pubUser.id };
+      }
+
+      if (area === "scripts") {
+        const scriptItems = (await this.listCreatorCatalog(canonicalUser, "scenario", signal)).filter((item) =>
+          Boolean(item.isScript)
+        );
+        return this.resolveScriptsSymlinkDir(
+          scriptItems,
+          canonicalUser,
+          segments,
+          norm,
+          followFinalSymlink,
+          signal,
+          depth,
+          skipDirEntrySizes
+        );
       }
 
       if (area === "adventures" || area === "scenarios") {
@@ -2952,7 +3081,8 @@ export class AidDriver implements SchemanixDriver {
           owner: "root",
           entries: [
             { name: "by-id", type: "directory", size: 0, modeTag: "d:dir", owner: "root" },
-            { name: "scenarios", type: "directory", size: 0, modeTag: "d:dir", owner: "root" }
+            { name: "scenarios", type: "directory", size: 0, modeTag: "d:dir", owner: "root" },
+            { name: "scripts", type: "directory", size: 0, modeTag: "d:dir", owner: "root" }
           ]
         };
       }
@@ -3007,7 +3137,10 @@ export class AidDriver implements SchemanixDriver {
         throw VFSError.enoent(norm);
       }
 
-      if (segments[1] === "scenarios") {
+      if (segments[1] === "scenarios" || segments[1] === "scripts") {
+        const scriptsOnly = segments[1] === "scripts";
+        const lanePrefix = scriptsOnly ? "scripts:" : "";
+        const extraLaneInput = scriptsOnly ? { isScript: true } : {};
         if (segments.length === 2) {
           return {
             kind: "dir",
@@ -3029,7 +3162,7 @@ export class AidDriver implements SchemanixDriver {
         let containerOffset = 3;
 
         if (lane === "popular" || lane === "trending" || lane === "newest") {
-          items = await this.listSearchLane(`lane:${lane}`, { sortOrder: lane }, signal);
+          items = await this.listSearchLane(`${lanePrefix}lane:${lane}`, { sortOrder: lane, ...extraLaneInput }, signal);
           containerOffset = 3;
         } else if (lane === "by-tag") {
           if (segments.length === 3) {
@@ -3046,8 +3179,8 @@ export class AidDriver implements SchemanixDriver {
           const tag = segments[3];
           this.visitedSearchTags.add(tag);
           items = await this.listSearchLane(
-            `tag:${tag}`,
-            { tags: [tag], sortOrder: "popular" },
+            `${lanePrefix}tag:${tag}`,
+            { tags: [tag], sortOrder: "popular", ...extraLaneInput },
             signal
           );
           containerOffset = 4;
@@ -3065,7 +3198,11 @@ export class AidDriver implements SchemanixDriver {
           }
           const term = segments[3];
           this.visitedSearchQueries.add(term);
-          items = await this.listSearchLane(`query:${term}`, { searchTerm: term }, signal);
+          items = await this.listSearchLane(
+            `${lanePrefix}query:${term}`,
+            { searchTerm: term, ...extraLaneInput },
+            signal
+          );
           containerOffset = 4;
         }
 
